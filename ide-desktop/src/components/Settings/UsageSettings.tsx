@@ -398,7 +398,15 @@ function UsageTotals({ summary }: { summary: UsageSummary }) {
     <div className="usage-totals">
       <div className="usage-total-card">
         <span className="usage-total-value">{formatTokens(totalWithCache)}</span>
-        <span className="usage-total-label">词元总量</span>
+        <span className="usage-total-label">
+          词元总量
+          {summary.totals.autoCompact ? (
+            <span
+              className="usage-mode-badge usage-auto-compact-badge"
+              title={`其中自动上下文压缩 ${summary.totals.autoCompact.calls} 次：输入 ${formatTokens(summary.totals.autoCompact.input)} / 输出 ${formatTokens(summary.totals.autoCompact.output)}（已包含在总量里）`}
+            >压缩</span>
+          ) : null}
+        </span>
       </div>
       <div className="usage-total-card">
         <span className="usage-total-value">{summary.totals.rounds}</span>

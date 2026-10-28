@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { createUsageStore, parseEntries, summarize, localDateKey, predictCacheHitRate } = require('../electron/usage-store.cjs');
+const { createUsageStore, parseEntries, summarize, summarizeHourly, localDateKey, predictCacheHitRate } = require('../electron/usage-store.cjs');
 
 function iso(daysAgo, hour = 12) {
   const d = new Date();
@@ -261,5 +261,99 @@ test('randomized: parseEntries totals always equal the sum of finite non-negativ
     assert.equal(entries.length, 1, `trial ${trial}: real spend must be kept`);
     assert.equal(entries[0].input, expectedIn, `trial ${trial}: input`);
     assert.equal(entries[0].output, expectedOut, `trial ${trial}: output`);
+  }
+});
+
+test('the summary names compaction spend in the totals, models and hourly view', () => {
+  /*
+   * The per-record badge says "this turn was expensive because it compacted".
+   * Without the same figure on the aggregate, the only way to learn that a
+   * window's spend is mostly compaction is to page through records and add them
+   * up. The number is a BREAKDOWN of the total, never an addition to it — a UI
+   * that added it again would double count, so that is asserted here too.
+   */
+  // A minute ago, not noon: the hourly window ends at the next whole hour, so
+  // the fixed 12:00 in `iso` would sit outside it whenever the suite runs in
+  // the morning.
+  const recent = new Date(Date.now() - 60_000).toISOString();
+  const entries = parseEntries([
+    JSON.stringify({
+      ts: recent, model: 'gpt-5.5', provider: 'openai', inputTokens: 100, outputTokens: 20,
+      autoCompact: { calls: 2, inputTokens: 700, outputTokens: 30, outcome: 'completed' },
+    }),
+    JSON.stringify({ ts: recent, model: 'gpt-5.5', provider: 'openai', inputTokens: 60, outputTokens: 10 }),
+  ].join('\n'));
+
+  const summary = summarize(entries, 7, new Date());
+  assert.equal(summary.totals.input, 860);
+  assert.equal(summary.totals.tokens, 920);
+  assert.deepEqual(summary.totals.autoCompact, { calls: 2, input: 700, output: 30 });
+  assert.ok(summary.totals.autoCompact.input < summary.totals.input, 'it is a breakDOWN, not an extra');
+
+  const model = summary.models.find((m) => m.model === 'gpt-5.5');
+  assert.deepEqual(model.autoCompact, { calls: 2, input: 700, output: 30 });
+
+  const hourly = summarizeHourly(entries, 24, new Date());
+  assert.deepEqual(hourly.totals.autoCompact, { calls: 2, input: 700, output: 30 });
+});
+
+test('a window with no compaction omits the field rather than reporting zeros', () => {
+  // `{calls: 0}` would render a "压缩" badge on every window that never
+  // compacted, which reads as a permanent warning.
+  const entries = parseEntries(JSON.stringify({
+    ts: iso(0), model: 'a', provider: 'p', inputTokens: 10, outputTokens: 5,
+  }));
+  const summary = summarize(entries, 7, new Date());
+  assert.equal(summary.totals.autoCompact, undefined);
+});
+
+test('compaction totals stay exact across randomized mixed windows', () => {
+  let seed = 0x0badc0de;
+  const random = () => {
+    seed = (seed + 0x6d2b79f5) >>> 0;
+    let t = seed;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+  for (let trial = 0; trial < 150; trial += 1) {
+    let expectedIn = 0;
+    let expectedOut = 0;
+    let expectedCalls = 0;
+    let expectedCompactIn = 0;
+    let expectedCompactOut = 0;
+    const lines = [];
+    const rows = 1 + Math.floor(random() * 6);
+    for (let i = 0; i < rows; i += 1) {
+      const mainIn = Math.floor(random() * 1000);
+      const mainOut = Math.floor(random() * 1000);
+      const hasCompact = random() < 0.5;
+      const calls = hasCompact ? 1 + Math.floor(random() * 3) : 0;
+      const cIn = hasCompact ? Math.floor(random() * 1000) : 0;
+      const cOut = hasCompact ? Math.floor(random() * 1000) : 0;
+      expectedIn += mainIn + cIn;
+      expectedOut += mainOut + cOut;
+      if (hasCompact) {
+        expectedCalls += calls;
+        expectedCompactIn += cIn;
+        expectedCompactOut += cOut;
+      }
+      lines.push(JSON.stringify({
+        ts: iso(0), model: 'm', provider: 'p', inputTokens: mainIn, outputTokens: mainOut,
+        ...(hasCompact ? { autoCompact: { calls, inputTokens: cIn, outputTokens: cOut, outcome: 'completed' } } : {}),
+      }));
+    }
+    const summary = summarize(parseEntries(lines.join('\n')), 7, new Date());
+    assert.equal(summary.totals.input, expectedIn, `trial ${trial}: input`);
+    assert.equal(summary.totals.output, expectedOut, `trial ${trial}: output`);
+    if (expectedCalls === 0) {
+      assert.equal(summary.totals.autoCompact, undefined, `trial ${trial}: no compaction ⇒ no field`);
+    } else {
+      assert.deepEqual(
+        summary.totals.autoCompact,
+        { calls: expectedCalls, input: expectedCompactIn, output: expectedCompactOut },
+        `trial ${trial}: compaction breakdown`,
+      );
+    }
   }
 });

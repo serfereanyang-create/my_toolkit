@@ -855,6 +855,12 @@ export type UsageTotals = {
   output: number;
   cacheRead: number;
   cacheCreation: number;
+  /**
+   * Automatic context compaction folded into the numbers above (not additional
+   * to them). Present only when at least one compaction was billed in the
+   * window.
+   */
+  autoCompact?: { calls: number; input: number; output: number };
   source?: UsageSource;
 };
 

@@ -200,6 +200,13 @@ function createMetrics() {
     cacheRead: 0,
     cacheCreation: 0,
     rounds: 0,
+    // Compaction spend, already folded into `input`/`output`/`total` by
+    // parseEntries. Tracked separately as well because it is the one part of a
+    // turn's cost the user did not ask for directly and cannot see in the
+    // transcript, so the summary has to be able to name it.
+    autoCompactCalls: 0,
+    autoCompactInput: 0,
+    autoCompactOutput: 0,
     lastUsed: undefined,
     source: undefined,
   };
@@ -213,6 +220,11 @@ function addMetrics(target, entry) {
   target.cacheRead += entry.cacheRead || 0;
   target.cacheCreation += entry.cacheCreation || 0;
   target.rounds += 1;
+  if (entry.autoCompact) {
+    target.autoCompactCalls += entry.autoCompact.calls;
+    target.autoCompactInput += entry.autoCompact.input;
+    target.autoCompactOutput += entry.autoCompact.output;
+  }
   target.lastUsed = target.lastUsed === undefined ? entry.ts : Math.max(target.lastUsed, entry.ts);
   target.source = mergeSource(target.source, entry.source);
 }
@@ -267,6 +279,9 @@ function modelStats(model) {
     cacheRead: model.cacheRead,
     cacheCreation: model.cacheCreation,
     rounds: model.rounds,
+    ...(model.autoCompactCalls > 0
+      ? { autoCompact: { calls: model.autoCompactCalls, input: model.autoCompactInput, output: model.autoCompactOutput } }
+      : {}),
     ...(model.lastUsed === undefined ? {} : { lastUsed: model.lastUsed }),
     ...sourceField(model.source),
   };
@@ -387,6 +402,9 @@ function summarize(entries, days, now = new Date()) {
       output: totals.output,
       cacheRead: totals.cacheRead,
       cacheCreation: totals.cacheCreation,
+      ...(totals.autoCompactCalls > 0
+        ? { autoCompact: { calls: totals.autoCompactCalls, input: totals.autoCompactInput, output: totals.autoCompactOutput } }
+        : {}),
       ...sourceField(totals.source),
     },
     ...sourceField(totals.source),
@@ -458,6 +476,9 @@ function summarizeHourly(entries, hours, now = new Date()) {
       output: totals.output,
       cacheRead: totals.cacheRead,
       cacheCreation: totals.cacheCreation,
+      ...(totals.autoCompactCalls > 0
+        ? { autoCompact: { calls: totals.autoCompactCalls, input: totals.autoCompactInput, output: totals.autoCompactOutput } }
+        : {}),
       ...sourceField(totals.source),
     },
     records: windowRecords.map((entry, index) => toUsageRecord(entry, index)),
