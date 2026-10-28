@@ -123,12 +123,12 @@
 .background-browser-link-action {
   flex: 0 0 auto;
   padding: 1px 6px;
-  border: 1px solid var(--border-subtle);
+  border: 1px solid color-mix(in srgb, var(--fg) 58%, var(--bg-elevated));
   border-radius: 999px;
   color: var(--fg-muted);
   font-size: var(--fs-2, 11px);
 }
-.background-browser-link:hover:not(:disabled) .background-browser-link-action { color: var(--fg); border-color: var(--border); }
+.background-browser-link:hover:not(:disabled) .background-browser-link-action { color: var(--fg); border-color: var(--accent); }
 
 @media (max-width: 760px) {
   .background-browser-input-row label { flex-basis: 100%; }

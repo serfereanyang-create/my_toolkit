@@ -146,8 +146,6 @@ describe('css token guard', () => {
  *
  *   --approval-risk-color  ToolCard.tsx      style={{ '--approval-risk-color': meta.accent }}
  *   --context-pct          Composer.tsx      style={{ '--context-pct': `${rate}%` }}
- *   --pet-sprite-image     PetWidget.tsx     style={{ '--pet-sprite-image': `url(...)` }}
- *   --pet-frame            PetWidget.tsx     style={{ '--pet-frame': frame }}
  *   --pet-scale            PetWidget.tsx     style={{ '--pet-scale': scale }}
  *   --panel-w              App.tsx           style={{ '--panel-w': … }}
  *   --preview-w            App.tsx           style={{ '--preview-w': … }}
@@ -157,8 +155,8 @@ describe('css token guard', () => {
  *   --bg-image/dim/blur/blur-scale  lib/background.ts  root.style.setProperty
  *   --preview-zoom         Preview/ImagePreview.tsx   style={{ '--preview-zoom': … }}
  *
- * --pet-row and --pet-color are referenced as var(--x, fallback) and so never
- * needed an exemption; --context-pct, --preview-zoom and the font tokens are
+ * --pet-color is referenced as var(--x, fallback) and so never needs an
+ * exemption; --context-pct, --preview-zoom and the font tokens are
  * defined in a stylesheet as well as written from TSX.
  */
 describe('exemptions are real', () => {
@@ -166,8 +164,6 @@ describe('exemptions are real', () => {
     const inline = collectInlineTokens(sourceFiles);
     for (const token of [
       '--approval-risk-color',
-      '--pet-sprite-image',
-      '--pet-frame',
       '--pet-scale',
       '--context-pct',
       '--preview-zoom',

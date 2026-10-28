@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { nextPreviewTabId } from '../../lib/previewNavigation';
+import { chooseNativePreviewTabId, nextPreviewTabId } from '../../lib/previewNavigation';
 
 describe('preview tab keyboard navigation', () => {
   const ids = ['one', 'two', 'three'];
@@ -14,5 +14,15 @@ describe('preview tab keyboard navigation', () => {
     expect(nextPreviewTabId(ids, 'two', 'Home')).toBe('one');
     expect(nextPreviewTabId(ids, 'two', 'End')).toBe('three');
     expect(nextPreviewTabId([], null, 'Home')).toBeNull();
+  });
+
+  it('assigns the active native pane when entering grid and preserves a valid owner', () => {
+    const tabs = [
+      { id: 'pdf', kind: 'pdf' as const },
+      { id: 'image', kind: 'image' as const },
+    ];
+    expect(chooseNativePreviewTabId(tabs, null, 'pdf')).toBe('pdf');
+    expect(chooseNativePreviewTabId(tabs, 'pdf', 'image')).toBe('pdf');
+    expect(chooseNativePreviewTabId(tabs, 'missing', 'image')).toBeNull();
   });
 });

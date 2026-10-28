@@ -915,7 +915,17 @@ async function getGraph(root, n = 60) {
   return { ok: true, commits };
 }
 
+async function getQualityIndexState(root) {
+  const [repository, index] = await Promise.all([
+    safeGit(root, ['rev-parse', '--show-toplevel']),
+    safeGit(root, ['ls-files', '--stage', '--full-name', '-z', '--', '.'], { preserveWhitespace: true, maxBuffer: 4 * 1024 * 1024 }),
+  ]);
+  if (!repository.ok || !index.ok) return { ok: false, error: repository.error || index.error };
+  return { ok: true, repositoryRoot: repository.stdout, entries: index.stdout };
+}
+
 module.exports = {
+  getQualityIndexState,
   getStatus,
   initRepo,
   getBranches,

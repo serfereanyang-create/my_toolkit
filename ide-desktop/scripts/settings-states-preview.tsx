@@ -539,9 +539,13 @@ export const PREVIEW_STATES: PreviewStateDef[] = [
     page: 'archived',
     patches: [{ path: 'sessions.listArchived', kind: 'delay', ms: 6000 }],
     steps: [{ wait: 120 }],
-    expect: ['.settings-empty'],
+    // `.settings-empty` is drawn by EmptyState for the loading, empty and error
+    // branches alike; only the loading branch carries the live region
+    // (controls.tsx: role/aria-live are a function of the `loading` prop), so
+    // the role selector is what pins this particular branch.
+    expect: ['.settings-empty[role="status"][aria-live="polite"]'],
     expectText: [{ selector: '.settings-empty', text: '正在加载已归档的聊天' }],
-    note: '加载态没有 role=status / aria-live，辅助技术读不到“正在加载”。归入组件负责人。',
+    note: '加载态的空态盒带 role=status + aria-live=polite（src/components/Settings/controls.tsx 的 EmptyState 在 loading 分支才挂，空态/错误态不挂），辅助技术能读到“正在加载”。此前这里记的是缺口，已由组件侧修复；本条断言现在盯它不回归。',
   },
   {
     id: 'archived-empty',
@@ -783,9 +787,11 @@ export const PREVIEW_STATES: PreviewStateDef[] = [
     page: 'usage',
     patches: [{ path: 'usage.records', kind: 'delay', ms: 5000 }],
     steps: [{ eval: '[...document.querySelectorAll(".segmented-item")].find(b => b.textContent.trim() === "明细")?.click()' }, { waitFor: '.usage-loading' }],
-    expect: ['.usage-loading'],
+    // This branch is a page-local div, not EmptyState — the live region is
+    // written on the node itself in UsageSettings.tsx.
+    expect: ['.usage-loading[role="status"][aria-live="polite"]'],
     expectText: [{ selector: '.usage-loading', text: '加载详细记录中' }],
-    note: '这个加载态是一个裸 div，没有 role=status / aria-live（与 archived-loading 同一类缺口）。',
+    note: '这个加载态是 UsageSettings 里的页面局部 div（不走 EmptyState），现在自带 role=status + aria-live=polite，辅助技术能读到“加载详细记录中”。此前记的缺口已修复；本条断言现在盯它不回归。',
   },
   {
     id: 'usage-summary-error',

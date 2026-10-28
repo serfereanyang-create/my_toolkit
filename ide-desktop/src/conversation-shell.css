@@ -631,6 +631,21 @@
    still win on specificity. */
 button:focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }
 
+/* Same gap, same footing: the rule above covers only <button>, so text fields
+   outside .settings-view fell back to Chromium's `auto` outline or, where a
+   component set `outline: none` (e.g. styles.css .tag-input, 4393–4401), to no
+   ring at all. :where() keeps this at one pseudo-class of specificity, so every
+   deliberate per-component field ring still wins (the inset .composer textarea
+   ring, .cmd-input, .qopen-bar, the .settings-view fields), while equal-
+   specificity `outline: none` declarations (0,1,0) lose to it on source order.
+   Checkbox, radio, range and color keep the UA ring: a 2px outline crowds their
+   native geometry. The app's switches are <button role="switch">, already
+   covered above. */
+:where(input:not([type="checkbox"], [type="radio"], [type="range"], [type="color"]), textarea, select):focus-visible {
+  outline: 2px solid var(--blue);
+  outline-offset: 2px;
+}
+
 /* The composer used to signal focus only through its wrapper (border alpha
    0.10 → 0.15, ~1.04:1 against the surface), which is invisible in practice:
    a keyboard user tabbing into the app's main input saw nothing. The textarea

@@ -4,7 +4,7 @@ import {
   ExternalLink, X, PanelRightClose, FileImage, FileText, Globe, File,
   FileSpreadsheet, FileSliders, LayoutGrid, Square, Eye,
 } from 'lucide-react';
-import type { PreviewFileDescriptor, PreviewKind, PreviewLayout, PreviewTab } from '../../types';
+import type { PreviewFileDescriptor, PreviewLayout, PreviewTab } from '../../types';
 import type { AppAction } from '../../lib/state';
 import type { PreviewGuestState } from '../../lib/ipc';
 import { desktop } from '../../lib/ipc';
@@ -14,7 +14,8 @@ import { XlsxPreview } from './XlsxPreview';
 import { PptxPreview } from './PptxPreview';
 import { RuntimeStatus } from './RuntimeStatus';
 import { ConfirmDialog } from '../ConfirmDialog';
-import { nextPreviewTabId } from '../../lib/previewNavigation';
+import { chooseNativePreviewTabId, isNativePreviewKind, nextPreviewTabId } from '../../lib/previewNavigation';
+import { runtimeFailureMessage } from '../../lib/runtimePreview';
 
 type Props = {
   open: boolean;
@@ -40,13 +41,9 @@ const KIND_ICONS: Record<string, React.ReactNode> = {
  * Kinds that render in the DOM, and so can be tiled.
  *
  * The others go through the single native `WebContentsView` the preview service
- * owns, and there is exactly one of it. See `isNativeKind` below for what that
+ * owns, and there is exactly one of it. See `isNativePreviewKind` below for what that
  * means for a grid.
  */
-function isNativeKind(kind: PreviewKind): boolean {
-  return kind === 'pdf' || kind === 'html' || kind === 'web';
-}
-
 export function PreviewSidebar({ open, width, tabs, activeTabId, layout, dispatch, workspaceRoot }: Props) {
   const activeTab = tabs.find((t) => t.id === activeTabId) ?? null;
   const viewportRef = useRef<HTMLDivElement>(null);
@@ -59,38 +56,65 @@ export function PreviewSidebar({ open, width, tabs, activeTabId, layout, dispatc
   // happens to be active.
   const [nativeTabId, setNativeTabId] = useState<string | null>(null);
   const [externalLink, setExternalLink] = useState<string | null>(null);
+  const wasGrid = useRef(grid);
+  const loadFailed = useRef(false);
 
   const nativeTab = grid
     ? tabs.find((t) => t.id === nativeTabId) ?? null
     : activeTab;
-  const nativeKindTab = nativeTab && isNativeKind(nativeTab.kind) ? nativeTab : null;
+  const nativeKindTab = nativeTab && isNativePreviewKind(nativeTab.kind)
+    && (nativeTab.status === 'loading' || nativeTab.status === 'ready')
+    && (nativeTab.kind !== 'web' || nativeTab.webUrl) ? nativeTab : null;
+
+  useEffect(() => {
+    if (!grid) {
+      wasGrid.current = false;
+      return;
+    }
+    setNativeTabId((current) => {
+      if (!wasGrid.current) {
+        const active = tabs.find((tab) => tab.id === activeTabId);
+        return active && isNativePreviewKind(active.kind) ? active.id : null;
+      }
+      return chooseNativePreviewTabId(tabs, current, activeTabId);
+    });
+    wasGrid.current = true;
+  }, [activeTabId, grid, tabs]);
+
+  function activateTab(id: string) {
+    dispatch({ type: 'preview/activate', id });
+    if (grid && tabs.find((tab) => tab.id === id && isNativePreviewKind(tab.kind))) setNativeTabId(id);
+  }
 
   useEffect(() => {
     return desktop.preview.onState((s) => {
-      setGuestState((prev) => ({ ...prev, ...s }));
-      const target = grid ? nativeTabId : activeTabId;
+      const target = open ? nativeKindTab?.id : undefined;
       if (!target) return;
+      setGuestState((prev) => ({ ...prev, ...s }));
       if (s.canGoBack !== undefined || s.canGoForward !== undefined) {
         dispatch({ type: 'preview/update', id: target, patch: {
           canGoBack: s.canGoBack,
           canGoForward: s.canGoForward,
         }});
       }
-      if (s.loading !== undefined) {
-        dispatch({ type: 'preview/update', id: target, patch: { status: s.loading ? 'loading' : 'ready' } });
-      }
       if (s.error) {
+        loadFailed.current = true;
         dispatch({ type: 'preview/update', id: target, patch: { status: 'error', error: s.error } });
+      } else if (s.loading === true) {
+        loadFailed.current = false;
+        dispatch({ type: 'preview/update', id: target, patch: { status: 'loading', error: undefined } });
+      } else if (s.loading === false && !loadFailed.current) {
+        dispatch({ type: 'preview/update', id: target, patch: { status: 'ready', error: undefined } });
       }
       if (s.externalLinkRequest) setExternalLink(s.externalLinkRequest);
     });
-  }, [activeTabId, dispatch, grid, nativeTabId]);
+  }, [dispatch, open, nativeKindTab?.id]);
 
   // ── Bounds reporting for native WebContentsView ──────────────────────────────
   useEffect(() => {
+    if (!open || !nativeKindTab) { void desktop.preview.hide(); return; }
     const el = viewportRef.current;
     if (!el) return;
-    if (!nativeKindTab) { void desktop.preview.hide(); return; }
 
     const report = () => {
       const rect = el.getBoundingClientRect();
@@ -105,7 +129,7 @@ export function PreviewSidebar({ open, width, tabs, activeTabId, layout, dispatc
     ro.observe(el);
     report();
     return () => ro.disconnect();
-  }, [nativeKindTab?.id, nativeKindTab?.kind]);
+  }, [open, grid, nativeKindTab?.id, nativeKindTab?.kind]);
 
   // Hide native view when sidebar closes or no native pane is on screen
   useEffect(() => {
@@ -114,14 +138,25 @@ export function PreviewSidebar({ open, width, tabs, activeTabId, layout, dispatc
 
   useEffect(() => {
     if (!open || !nativeKindTab) return;
+    let current = true;
+    loadFailed.current = false;
+    const show = async (url: string, allowedPort?: number) => {
+      try {
+        const result = await desktop.preview.show(url, allowedPort);
+        if (!result.ok) throw new Error('无法显示预览页面');
+      } catch (cause) {
+        if (current) dispatch({ type: 'preview/update', id: nativeKindTab.id, patch: { status: 'error', error: runtimeFailureMessage(cause) } });
+      }
+    };
     if (nativeKindTab.kind === 'pdf' || nativeKindTab.kind === 'html') {
       const descriptor = nativeKindTab.descriptor as PreviewFileDescriptor;
       const relative = descriptor.relativePath.replace(/\\/g, '/').split('/').map(encodeURIComponent).join('/');
-      void desktop.preview.show(`yoycode-preview://${descriptor.token}/${relative}`);
+      void show(`yoycode-preview://${descriptor.token}/${relative}`);
     } else if (nativeKindTab.kind === 'web' && nativeKindTab.webUrl) {
-      void desktop.preview.show(nativeKindTab.webUrl, nativeKindTab.allowedPort);
+      void show(nativeKindTab.webUrl, nativeKindTab.allowedPort);
     }
-  }, [open, nativeKindTab?.id, nativeKindTab?.webUrl, nativeKindTab?.descriptor.token, nativeKindTab?.revision]);
+    return () => { current = false; };
+  }, [dispatch, open, nativeKindTab?.id, nativeKindTab?.webUrl, nativeKindTab?.descriptor.token, nativeKindTab?.revision]);
 
   // ── Resize handle ────────────────────────────────────────────────────────────
   const dragging = useRef(false);
@@ -185,14 +220,14 @@ export function PreviewSidebar({ open, width, tabs, activeTabId, layout, dispatc
               tabIndex={t.id === activeTabId ? 0 : -1}
               aria-selected={t.id === activeTabId}
               title={t.title}
-              onClick={() => dispatch({ type: 'preview/activate', id: t.id })}
+              onClick={() => activateTab(t.id)}
               onKeyDown={(event) => {
-                if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); dispatch({ type: 'preview/activate', id: t.id }); }
+                if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); activateTab(t.id); }
                 if (event.key === 'ArrowLeft' || event.key === 'ArrowRight' || event.key === 'Home' || event.key === 'End') {
                   event.preventDefault();
                   const next = nextPreviewTabId(tabs.map((tab) => tab.id), t.id, event.key);
                   if (!next) return;
-                  dispatch({ type: 'preview/activate', id: next });
+                  activateTab(next);
                   window.requestAnimationFrame(() => document.querySelector<HTMLElement>(`[data-preview-tab-id="${CSS.escape(next)}"]`)?.focus());
                 }
               }}
@@ -237,7 +272,7 @@ export function PreviewSidebar({ open, width, tabs, activeTabId, layout, dispatc
                 dispatch={dispatch}
                 workspaceRoot={workspaceRoot}
                 guestState={guestState}
-                onActivate={() => dispatch({ type: 'preview/activate', id: t.id })}
+                onActivate={() => activateTab(t.id)}
                 onShowNative={() => setNativeTabId(t.id)}
                 onClose={() => closeTab(t.id)}
               />
@@ -297,7 +332,7 @@ function GridPane({
   onShowNative: () => void;
   onClose: () => void;
 }) {
-  const native = isNativeKind(tab.kind);
+  const native = isNativePreviewKind(tab.kind);
   const ownsNativeView = native && tab.id === nativeTabId;
 
   return (
@@ -343,7 +378,13 @@ function GridPane({
           // The one tile that actually holds the native view. Its bounds are
           // measured from this element.
           <div className="preview-grid-native" ref={viewportRef}>
-            {tab.status === 'loading' && <div className="preview-spinner" aria-label="加载中…" />}
+            {tab.kind === 'web' && (!tab.webUrl || tab.status === 'error' || tab.status === 'starting' || tab.status === 'installing') ? (
+              <RuntimeStatus tab={tab} dispatch={dispatch} workspaceRoot={workspaceRoot} />
+            ) : tab.status === 'error' ? (
+              <PreviewContent tab={tab} dispatch={dispatch} workspaceRoot={workspaceRoot} />
+            ) : tab.status === 'loading' ? (
+              <div className="preview-spinner" aria-label="加载中…" />
+            ) : null}
           </div>
         ) : (
           <button className="preview-grid-placeholder" onClick={() => { onShowNative(); onActivate(); }}>
@@ -370,7 +411,7 @@ function GridPane({
 }
 
 function Toolbar({ tab, dispatch, guestState, compact }: { tab: PreviewTab; dispatch: React.Dispatch<AppAction>; guestState: PreviewGuestState; compact?: boolean }) {
-  const isWeb = isNativeKind(tab.kind);
+  const isWeb = isNativePreviewKind(tab.kind);
   return (
     <div className={`preview-toolbar ${compact ? 'compact' : ''}`}>
       {isWeb && <>
@@ -397,9 +438,9 @@ function Toolbar({ tab, dispatch, guestState, compact }: { tab: PreviewTab; disp
 }
 
 function PreviewContent({ tab, dispatch, workspaceRoot }: { tab: PreviewTab; dispatch: React.Dispatch<AppAction>; workspaceRoot: string }) {
+  if (tab.kind === 'web') return <RuntimeStatus tab={tab} dispatch={dispatch} workspaceRoot={workspaceRoot} />;
   if (tab.status === 'error') {
     const retry = () => {
-      if (isNativeKind(tab.kind)) void desktop.preview.reload();
       dispatch({ type: 'preview/update', id: tab.id, patch: { status: 'loading', error: undefined, revision: (tab.revision ?? 0) + 1 } });
     };
     return (
@@ -437,8 +478,6 @@ function PreviewContent({ tab, dispatch, workspaceRoot }: { tab: PreviewTab; dis
       );
     case 'html':
       return tab.status === 'loading' ? <div className="preview-spinner" aria-label="加载 HTML…" /> : null;
-    case 'web':
-      return <RuntimeStatus tab={tab} dispatch={dispatch} workspaceRoot={workspaceRoot} />;
     case 'pdf':
       // PDF rendered in native WebContentsView — viewport div is sized by ResizeObserver
       return tab.status === 'loading'

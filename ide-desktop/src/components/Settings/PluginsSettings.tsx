@@ -97,7 +97,7 @@ export function PluginsSettings({ prefs, savePref }: { prefs: Prefs; savePref: S
       ))}
 
       {loadState === 'loading' && (
-        <div className="settings-placeholder">插件目录加载中…</div>
+        <div className="settings-placeholder" role="status" aria-live="polite">插件目录加载中…</div>
       )}
 
       {loadState === 'error' && (

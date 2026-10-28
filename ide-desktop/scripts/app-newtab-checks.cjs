@@ -4,6 +4,7 @@ require('./lib/probe-guard.cjs');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
+const { createServer } = require('node:http');
 
 /*
  * 新标签页，对着真实的 Electron 窗口跑。
@@ -31,8 +32,12 @@ const outsideFile = (context) => {
 };
 
 module.exports = async function runNewTabChecks(context) {
-  const { evaluate, click, waitFor, capture, check, fixture, insertText, sendKey } = context;
+  const { evaluate, click, waitFor, capture, check, fixture, insertText, sendKey, settle } = context;
   const { dialog } = require('electron');
+  const probeServer = createServer();
+  await new Promise((resolve) => probeServer.listen(0, '127.0.0.1', resolve));
+  const deadBrowserUrl = `http://127.0.0.1:${probeServer.address().port}/unreachable`;
+  await new Promise((resolve) => probeServer.close(resolve));
 
   const openNewTab = async () => {
     await click('.rail button[aria-label="新标签页"]');
@@ -61,6 +66,44 @@ module.exports = async function runNewTabChecks(context) {
       await clickAction('files');
       await waitFor('document.querySelector(".rail button[aria-label=\\"文件\\"]")?.getAttribute("aria-pressed") === "true"', '文件视图选中');
       assert.equal(await evaluate('!!document.querySelector(".newtab-page")'), false);
+    });
+
+    await check('内置浏览器显示加载失败并提供重试', async () => {
+      await clickAction('browser');
+      await waitFor('!!document.querySelector(".browser-panel")', '浏览器面板');
+      await evaluate(`(() => {
+        const input = document.querySelector('.browser-urlbar input');
+        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+        setter.call(input, ${JSON.stringify(deadBrowserUrl)});
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+        input.form.requestSubmit();
+      })()`);
+      await waitFor('!!document.querySelector(".browser-error")', '浏览器加载失败提示');
+      assert.match(await evaluate('document.querySelector(".browser-error")?.textContent || ""'), /加载失败|重试/);
+      assert.equal(await evaluate('document.querySelector(".browser-error button")?.textContent.trim()'), '重试');
+    });
+
+    await check('HTML 预览切换到平铺时仍保留当前原生窗口', async () => {
+      await clickAction('files');
+      await waitFor('!!document.querySelector(".file-tree")', '工作区文件树');
+      const clickTreeNode = async (name) => {
+        await evaluate(`(() => {
+          const node = [...document.querySelectorAll('.tree-node-name')].find(item => item.textContent.trim() === ${JSON.stringify(name)});
+          if (!node) throw new Error('Missing file tree node: ' + ${JSON.stringify(name)});
+          node.closest('button').click();
+        })()`);
+        await settle();
+      };
+      await clickTreeNode('src');
+      await waitFor('!![...document.querySelectorAll(".tree-node-name")].find(node => node.textContent.trim() === "page.html")', 'HTML 文件节点');
+      await clickTreeNode('page.html');
+      await waitFor('!!document.querySelector(".preview-sidebar .preview-tab-label")', 'HTML 预览标签');
+      await click('button[title="切换为平铺多窗口"]');
+      await waitFor('!!document.querySelector(".preview-grid")', '预览平铺布局');
+      assert.equal(await evaluate('document.querySelectorAll(".preview-grid-native").length'), 1);
+      assert.equal(await evaluate('document.querySelectorAll(".preview-grid-placeholder").length'), 0);
+      await capture('preview-grid-native');
+      await click('button[title="切换为单窗口"]');
     });
 
     await check('「终端」拉起的是真的底部终端', async () => {

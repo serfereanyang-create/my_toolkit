@@ -21,7 +21,8 @@ import {
   X,
 } from 'lucide-react';
 import { desktop } from '../lib/ipc';
-import { useQualityRevision } from '../lib/qualityRevision';
+import { getWorkspaceRevision, useQualityRevision } from '../lib/qualityRevision';
+import { useAnalysisRequest } from '../lib/useAnalysisRequest';
 
 /**
  * 质量工具网关：read-only 分析工具经由主进程 allowlist 调用 CLI 无头模式。
@@ -34,6 +35,7 @@ async function invokeTool(name: string, input: unknown, revision?: string): Prom
 }
 
 interface QualityDashboardProps {
+  workspaceRoot?: string;
   visible: boolean;
   onClose: () => void;
   onOpenFile?: (path: string, line?: number) => void;
@@ -190,66 +192,89 @@ export const QualityDashboard: React.FC<QualityDashboardProps> = ({
   visible,
   onClose,
   onOpenFile,
+  workspaceRoot,
 }) => {
-  const [loading, setLoading] = useState(false);
   const [pattern, setPattern] = useState('src/**/*.{ts,tsx}');
-  const [complexity, setComplexity] = useState<ComplexityData | null>(null);
-  const [smells, setSmells] = useState<SmellData | null>(null);
-  const [dependencies, setDependencies] = useState<DependencyData | null>(null);
+  const scope = JSON.stringify([workspaceRoot, pattern]);
+  const { begin, isCurrent, finish, loading } = useAnalysisRequest(scope, visible);
+  const [analysis, setAnalysis] = useState<{ scope: string; complexity: ComplexityData | null; smells: SmellData | null; dependencies: DependencyData | null } | null>(null);
+  const complexity = visible && analysis?.scope === scope ? analysis.complexity : null;
+  const smells = visible && analysis?.scope === scope ? analysis.smells : null;
+  const dependencies = visible && analysis?.scope === scope ? analysis.dependencies : null;
   const [error, setError] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<QualityTabKey>('overview');
   // 上一次持久化记录的综合评分与时间（.aicode/quality，gateway 自动写入）。
-  const [previous, setPrevious] = useState<{ score: number | null; capturedAt?: string } | null>(null);
+  const [previousResult, setPrevious] = useState<{ scope: string; score: number | null; capturedAt?: string } | null>(null);
+  const previous = previousResult?.scope === scope ? previousResult : null;
   // Workspace revision guard: results are stamped at analyze time and flagged
   // as stale when branch/HEAD/dirty-state move on afterwards.
-  const { capture, current, stale } = useQualityRevision(visible && !loading);
+  const { capture, stale, revisionError } = useQualityRevision(visible && !loading);
 
   const handleAnalyze = async () => {
-    setLoading(true);
+    const request = begin();
+    if (!request) return;
+    setAnalysis(null);
+    setPrevious(null);
     setError(null);
 
     try {
+      const analyzedRevision = await getWorkspaceRevision();
+      if (!isCurrent(request)) return;
       // 运行前读取上一次持久化记录（gateway 在运行后写入，先读才能拿到"上次"）。
-      const [prevComplexity, prevSmells, prevDeps] = await Promise.all([
+      const history = await Promise.allSettled([
         desktop.quality.latest('analyze_complexity'),
         desktop.quality.latest('detect_code_smells'),
         desktop.quality.latest('analyze_dependencies'),
       ]);
-      const prevScore = scoreBreakdown(
-        (prevComplexity?.result?.data as ComplexityData | undefined) ?? null,
-        (prevSmells?.result?.data as SmellData | undefined) ?? null,
-        (prevDeps?.result?.data as DependencyData | undefined) ?? null,
-      );
-      setPrevious({ score: prevScore?.score ?? null, capturedAt: prevComplexity?.capturedAt });
+      if (!isCurrent(request)) return;
+      const [prevComplexity, prevSmells, prevDeps] = history.map(record => record.status === 'fulfilled' ? record.value : null);
+      const previousRevision = prevComplexity?.revision;
+      if (previousRevision && [prevComplexity, prevSmells, prevDeps].every(record => record?.result?.ok === true && record.revision === previousRevision && record.input && (record.input as Record<string, unknown>).pattern === pattern)) {
+        const prevScore = scoreBreakdown(
+          (prevComplexity?.result?.data as ComplexityData | undefined) ?? null,
+          (prevSmells?.result?.data as SmellData | undefined) ?? null,
+          (prevDeps?.result?.data as DependencyData | undefined) ?? null,
+        );
+        setPrevious({ scope, score: prevScore?.score ?? null, capturedAt: prevComplexity?.capturedAt });
+      }
 
-      const revisionLabel = current?.label;
+      const revisionLabel = analyzedRevision.available ? analyzedRevision.label : undefined;
       // 并行执行三项分析
-      const [complexityRes, smellsRes, depsRes] = await Promise.all([
+      const results = await Promise.allSettled([
         invokeTool('analyze_complexity', { pattern }, revisionLabel),
         invokeTool('detect_code_smells', { pattern }, revisionLabel),
         invokeTool('analyze_dependencies', { pattern }, revisionLabel),
       ]);
-
-      if (complexityRes.ok) setComplexity(complexityRes.data);
-      if (smellsRes.ok) setSmells(smellsRes.data);
-      if (depsRes.ok) setDependencies(depsRes.data);
-
-      if (!complexityRes.ok && !smellsRes.ok && !depsRes.ok) {
-        setError('所有分析均失败，请检查文件模式');
-      }
-      await capture();
+      if (!isCurrent(request)) return;
+      const failures: string[] = [];
+      const names = ['复杂度', '代码异味', '依赖关系'];
+      const data = results.map((result, index) => {
+        if (result.status === 'fulfilled' && result.value.ok) return result.value.data ?? null;
+        const message = result.status === 'rejected'
+          ? result.reason instanceof Error ? result.reason.message : String(result.reason)
+          : String(result.value.output || '未返回分析结果');
+        failures.push(`${names[index]}：${message}`);
+        return null;
+      });
+      setAnalysis({ scope, complexity: data[0], smells: data[1], dependencies: data[2] });
+      if (failures.length) setError(`${failures.length === 3 ? '所有分析均失败' : '部分分析失败'}：${failures.join('；')}`);
+      await capture(() => isCurrent(request), analyzedRevision);
     } catch (err) {
+      if (!isCurrent(request)) return;
       setError(err instanceof Error ? err.message : String(err));
     } finally {
-      setLoading(false);
+      finish(request);
     }
   };
   
   useEffect(() => {
-    if (visible && !complexity && !loading) {
-      handleAnalyze();
-    }
-  }, [visible]);
+    setAnalysis(null);
+    setPrevious(null);
+    setError(null);
+  }, [scope, visible]);
+  useEffect(() => {
+    if (visible) void handleAnalyze();
+  }, [visible, workspaceRoot]);
   
   // 综合质量评分（0-100）与扣分明细
   const summary = useMemo(
@@ -375,10 +400,10 @@ export const QualityDashboard: React.FC<QualityDashboardProps> = ({
           ))}
         </div>
 
-        {stale && (
+        {(stale || revisionError) && (
           <div className="quality-stale-banner" role="status">
             <AlertTriangle size={14} aria-hidden="true" />
-            <span>工作区在分析后已变更（分支 / 提交 / 文件状态），以下结果可能过期。</span>
+            <span>{revisionError ? `无法确认结果是否过期：${revisionError}` : '工作区在分析后已变更（分支 / 提交 / 文件内容），以下结果可能过期。'}</span>
             <button type="button" onClick={() => void handleAnalyze()} disabled={loading}>重新分析</button>
           </div>
         )}
@@ -520,6 +545,11 @@ export const QualityDashboard: React.FC<QualityDashboardProps> = ({
                   <ul className="urgent-list">
                     {urgentItems.map((item) => <li key={item}>{item}</li>)}
                   </ul>
+                </section>
+              ) : !complexity || !smells || !dependencies ? (
+                <section className="urgent-section is-neutral">
+                  <h3><Info size={15} className="section-icon" aria-hidden="true" />分析尚未完整</h3>
+                  <p className="urgent-clear">部分指标未返回，当前不能确认项目整体风险，请重试失败的分析。</p>
                 </section>
               ) : functionTotal === 0 ? (
                 <section className="urgent-section is-neutral">

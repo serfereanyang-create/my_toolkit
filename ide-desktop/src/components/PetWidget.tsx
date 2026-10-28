@@ -2,7 +2,32 @@ import { AlertCircle, Bot, Check, ChevronDown, EyeOff, LoaderCircle, Minus, Paus
 import { useEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent } from 'react';
 import type { AppState } from '../types';
 import { clampPetOpacity, clampPetPosition, clampPetScale, type PetSettings } from '../lib/pet';
-import petSpriteUrl from '../assets/blue-maid-pet-spritesheet.webp';
+import idlePetFrame from '../assets/pet-frames/idle.webp';
+import donePetFrame from '../assets/pet-frames/done.webp';
+import failedPetFrame from '../assets/pet-frames/failed.webp';
+import waitingPetFrame from '../assets/pet-frames/waiting.webp';
+import runningPetFrame from '../assets/pet-frames/running.webp';
+import reviewPetFrame from '../assets/pet-frames/review.webp';
+import walkRight0 from '../assets/pet-frames/walk-right-0.webp';
+import walkRight1 from '../assets/pet-frames/walk-right-1.webp';
+import walkRight2 from '../assets/pet-frames/walk-right-2.webp';
+import walkRight3 from '../assets/pet-frames/walk-right-3.webp';
+import walkRight4 from '../assets/pet-frames/walk-right-4.webp';
+import walkRight5 from '../assets/pet-frames/walk-right-5.webp';
+import walkRight6 from '../assets/pet-frames/walk-right-6.webp';
+import walkRight7 from '../assets/pet-frames/walk-right-7.webp';
+import walkLeft0 from '../assets/pet-frames/walk-left-0.webp';
+import walkLeft1 from '../assets/pet-frames/walk-left-1.webp';
+import walkLeft2 from '../assets/pet-frames/walk-left-2.webp';
+import walkLeft3 from '../assets/pet-frames/walk-left-3.webp';
+import walkLeft4 from '../assets/pet-frames/walk-left-4.webp';
+import walkLeft5 from '../assets/pet-frames/walk-left-5.webp';
+import walkLeft6 from '../assets/pet-frames/walk-left-6.webp';
+import walkLeft7 from '../assets/pet-frames/walk-left-7.webp';
+import wave0 from '../assets/pet-frames/wave-0.webp';
+import wave1 from '../assets/pet-frames/wave-1.webp';
+import wave2 from '../assets/pet-frames/wave-2.webp';
+import wave3 from '../assets/pet-frames/wave-3.webp';
 
 export type PetSignal = { kind: 'done' | 'failed'; nonce: number } | null;
 
@@ -28,6 +53,20 @@ const MODE_COPY: Record<PetMode, { label: string; hint: string }> = {
   failed: { label: '遇到问题', hint: '这一轮执行失败了' },
   offline: { label: '待机', hint: '发送消息后我会回来工作' },
 };
+
+const STATUS_FRAMES: Record<PetMode, string> = {
+  idle: idlePetFrame,
+  starting: runningPetFrame,
+  running: runningPetFrame,
+  waiting: waitingPetFrame,
+  review: reviewPetFrame,
+  done: donePetFrame,
+  failed: failedPetFrame,
+  offline: idlePetFrame,
+};
+const WALK_RIGHT_FRAMES = [walkRight0, walkRight1, walkRight2, walkRight3, walkRight4, walkRight5, walkRight6, walkRight7];
+const WALK_LEFT_FRAMES = [walkLeft0, walkLeft1, walkLeft2, walkLeft3, walkLeft4, walkLeft5, walkLeft6, walkLeft7];
+const WAVE_FRAMES = [wave0, wave1, wave2, wave3];
 
 function resolveMode(props: Pick<PetWidgetProps, 'agentStatus' | 'needsApproval' | 'needsReview' | 'signal'>): PetMode {
   if (props.needsApproval) return 'waiting';
@@ -61,6 +100,12 @@ export function PetWidget({ settings, agentStatus, needsApproval, needsReview, s
   const [spriteFrame, setSpriteFrame] = useState(0);
   const mode = useMemo(() => resolveMode({ agentStatus, needsApproval, needsReview, signal: activeSignal }), [activeSignal, agentStatus, needsApproval, needsReview]);
   const copy = MODE_COPY[mode];
+  const frameSources = useMemo(() => {
+    if (dragging) return walkDirection === 'left' ? WALK_LEFT_FRAMES : WALK_RIGHT_FRAMES;
+    if (gesture === 'waving') return WAVE_FRAMES;
+    return [STATUS_FRAMES[mode]];
+  }, [dragging, gesture, mode, walkDirection]);
+  const petFrameUrl = frameSources[spriteFrame % frameSources.length];
 
   useEffect(() => {
     setActiveSignal(signal);
@@ -207,10 +252,12 @@ export function PetWidget({ settings, agentStatus, needsApproval, needsReview, s
         onPointerUp={handlePointerUp}
         onPointerCancel={handlePointerUp}
       >
-        <span
+        <img
           className="pet-sprite"
           data-pet-frame={spriteFrame}
-          style={{ '--pet-sprite-image': `url(${petSpriteUrl})`, '--pet-frame': spriteFrame } as CSSProperties}
+          src={petFrameUrl}
+          alt=""
+          draggable={false}
           aria-hidden="true"
         />
       </button>

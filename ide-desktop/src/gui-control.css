@@ -10,6 +10,7 @@
  * place to introduce a second palette.
  */
 .gui-panel {
+  --gui-control-border: color-mix(in srgb, var(--fg) 58%, var(--bg-app));
   display: flex;
   flex: 1 1 auto;
   flex-direction: column;
@@ -59,7 +60,7 @@
   gap: 5px;
   min-height: 28px;
   padding: 0 9px;
-  border: 1px solid var(--border-subtle);
+  border: 1px solid var(--gui-control-border);
   border-radius: var(--r-md);
   background: none;
   color: var(--fg);
@@ -67,7 +68,7 @@
   font-size: var(--fs-3);
   cursor: pointer;
 }
-.gui-btn:hover:not(:disabled) { background: var(--bg-hover); border-color: var(--border); }
+.gui-btn:hover:not(:disabled) { background: var(--bg-hover); border-color: var(--accent); }
 .gui-btn:disabled { opacity: .45; cursor: default; }
 .gui-btn-accent { border-color: var(--accent); color: var(--accent); }
 .gui-btn-accent:hover:not(:disabled) { background: color-mix(in srgb, var(--accent) 12%, transparent); }
@@ -185,7 +186,7 @@
   box-sizing: border-box;
   min-height: 30px;
   padding: 0 9px;
-  border: 1px solid var(--border-subtle);
+  border: 1px solid var(--gui-control-border);
   border-radius: var(--r-md);
   background: var(--bg-app);
   color: var(--fg);
@@ -263,7 +264,7 @@
 .gui-key {
   min-height: 26px;
   padding: 0 8px;
-  border: 1px solid var(--border-subtle);
+  border: 1px solid var(--gui-control-border);
   border-radius: var(--r-sm);
   background: none;
   color: var(--fg-muted);
@@ -272,7 +273,7 @@
   font-family: var(--font-mono);
   cursor: pointer;
 }
-.gui-key:hover:not(:disabled) { color: var(--fg); border-color: var(--border); background: var(--bg-hover); }
+.gui-key:hover:not(:disabled) { color: var(--fg); border-color: var(--accent); background: var(--bg-hover); }
 .gui-key:disabled { opacity: .45; cursor: default; }
 
 .gui-hint { margin: 0; padding: 6px 4px; color: var(--fg-dim); font-size: var(--fs-3); line-height: 1.6; }
@@ -406,6 +407,7 @@
   .gui-windows { border-right: 0; border-bottom: 1px solid var(--border-subtle); }
 }
 .gui-launch-app { display: flex; align-items: center; gap: 5px; min-width: min(360px, 100%); }
-.gui-launch-app input { width: min(220px, 28vw); min-width: 120px; height: 30px; padding: 0 8px; border: 1px solid var(--border-subtle); border-radius: var(--r-md); color: var(--fg); background: var(--bg-elevated); font-size: var(--fs-2); }
-.gui-launch-app input:focus { border-color: var(--blue); outline: 2px solid color-mix(in srgb, var(--blue) 24%, transparent); outline-offset: 1px; }
+.gui-launch-app input { width: min(220px, 28vw); min-width: 120px; height: 30px; padding: 0 8px; border: 1px solid var(--gui-control-border); border-radius: var(--r-md); color: var(--fg); background: var(--bg-elevated); font-size: var(--fs-2); }
+.gui-launch-app input:focus { border-color: var(--blue); }
+.gui-panel input:focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }
 @media (max-width: 900px) { .gui-launch-app { order: 3; width: 100%; } .gui-launch-app input { flex: 1; width: auto; } }

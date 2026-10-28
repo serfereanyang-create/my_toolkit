@@ -241,6 +241,7 @@ contextBridge.exposeInMainWorld('zcodeDesktop', {
     invoke: (tool, input) => ipcRenderer.invoke('guiControl.invoke', tool, input),
   },
   quality: {
+    revision: () => ipcRenderer.invoke('quality.revision'),
     invoke: (toolName, input, revision) => ipcRenderer.invoke('quality.invoke', toolName, input, revision),
     listTools: () => ipcRenderer.invoke('quality.listTools'),
     latest: (toolName) => ipcRenderer.invoke('quality.latest', toolName),

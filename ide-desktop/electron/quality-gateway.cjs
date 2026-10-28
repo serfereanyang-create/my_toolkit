@@ -51,7 +51,7 @@ const HISTORY_LIMIT = 50;
  * 把成功/失败的分析结果持久化到工作区 .aicode/quality/：
  *  - <tool>/latest.json   最新一条（面板展示与对比）
  *  - <tool>/history.jsonl 最近 HISTORY_LIMIT 条（agent 可用 quality_history 查询）
- * 记录带 schemaVersion、capturedAt、可选 revision（分支@HEAD@脏文件数），
+ * 记录带 schemaVersion、capturedAt、可选 revision（工作区内容指纹），
  * 失败的运行同样记录——失败历史与成功历史同样有诊断价值。
  */
 async function persistQualityRecord(fsPromises, pathModule, workspaceRoot, toolName, input, revision, result) {

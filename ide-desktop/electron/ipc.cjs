@@ -10,6 +10,7 @@ const { readTextFile, validateTextWrite } = require('./editor-policy.cjs');
 const { createFileWatchRegistry } = require('./file-watch-registry.cjs');
 const { createDocumentPreviewService } = require('./document-preview.cjs');
 const { createQualityGateway } = require('./quality-gateway.cjs');
+const { createQualityRevisionService } = require('./quality-revision.cjs');
 const { createGuiControlService } = require('./gui-control.cjs');
 const git = require('./git.cjs');
 const { createCheckpointBackend } = require('./checkpoints.cjs');
@@ -830,6 +831,8 @@ Edited code:`;
 
   // ── Quality tool gateway (read-only CLI analysis tools) ────────────────────
   const qualityGateway = createQualityGateway({ cliRoot: path.resolve(__dirname, '..', '..', 'cli') });
+  const qualityRevision = createQualityRevisionService();
+  ipcMain.handle('quality.revision', async () => qualityRevision.snapshot(workspace.getRoot()));
   ipcMain.handle('quality.invoke', async (_event, toolName, input, revision) => {
     // The gateway allowlists read-risk tools and the CLI re-checks the risk
     // boundary; the workspace is always the one active in this window.

@@ -1,5 +1,6 @@
 'use strict';
 require('./lib/probe-guard.cjs');
+require('./lib/require-fresh-dist.cjs');
 
 const electron = require('electron');
 const { app } = electron;
@@ -81,10 +82,14 @@ delete process.env.VITE_DEV_SERVER_URL;
 const reports = [];
 const errors = [];
 let previewWindow;
+const mainPreloadPath = path.resolve(root, 'electron', 'preload.cjs').toLowerCase();
 class ReviewWindow extends electron.BrowserWindow {
   constructor(options) {
     super({ ...options, show: false, webPreferences: { ...options.webPreferences, offscreen: true, backgroundThrottling: false } });
-    previewWindow = this;
+    const preloadPath = typeof options?.webPreferences?.preload === 'string'
+      ? path.resolve(options.webPreferences.preload).toLowerCase()
+      : '';
+    if (preloadPath === mainPreloadPath) previewWindow = this;
     this.webContents.on('console-message', (_event, level, message) => { if (level >= 3) errors.push(message); });
     this.webContents.on('render-process-gone', (_event, details) => errors.push(JSON.stringify(details)));
   }
@@ -92,6 +97,12 @@ class ReviewWindow extends electron.BrowserWindow {
   focus() {}
 }
 const originalLoad = Module._load;
+const qualityHandlers = new Map();
+const registerReviewHandler = electron.ipcMain.handle.bind(electron.ipcMain);
+electron.ipcMain.handle = (channel, handler) => {
+  if (channel === 'quality.invoke' || channel === 'quality.latest') qualityHandlers.set(channel, handler);
+  return registerReviewHandler(channel, handler);
+};
 const isolatedElectron = new Proxy(electron, { get: (target, property) => property === 'BrowserWindow' ? ReviewWindow : Reflect.get(target, property) });
 Module._load = function(request, parent, isMain) {
   return request === 'electron' ? isolatedElectron : originalLoad.call(this, request, parent, isMain);
@@ -198,14 +209,20 @@ app.whenReady().then(async () => {
   assert.equal(booted, true, 'App startup gate');
   await check('YOY pet opens, hides, restores, and renders in the real App', async () => {
     assert.equal(await exists('[data-testid="pet-widget"]'), true);
-    const spriteLoaded = await evaluate(`new Promise(resolve => { const image = new Image(); image.onload = () => resolve(true); image.onerror = () => resolve(false); image.src = new URL('pets/blue-maid-pet-spritesheet.webp', location.href).href; })`);
-    assert.equal(spriteLoaded, true, 'YOYcode pet sprite must load from the production bundle');
-    assert.match(await evaluate('getComputedStyle(document.querySelector(".pet-sprite")).backgroundImage'), /blue-maid-pet-spritesheet/);
+    const spriteLoaded = await evaluate(`new Promise(resolve => { const image = new Image(); image.onload = () => resolve(true); image.onerror = () => resolve(false); image.src = document.querySelector('.pet-sprite')?.src || ''; })`);
+    assert.equal(spriteLoaded, true, 'YOYcode pet frame must load from the production bundle');
+    assert.equal(await evaluate('document.querySelector(".pet-sprite")?.tagName'), 'IMG');
+    assert.equal(await evaluate('getComputedStyle(document.querySelector(".pet-sprite")).backgroundImage'), 'none');
+    const idleFrameSource = await evaluate('document.querySelector(".pet-sprite")?.src');
+    await evaluate('new Promise(resolve => setTimeout(resolve, 650))');
+    assert.equal(await evaluate('document.querySelector(".pet-sprite")?.src'), idleFrameSource, 'idle pet frame must remain fixed');
     assert.equal(await evaluate('getComputedStyle(document.querySelector(".pet-sprite")).animationName'), 'none', 'idle pet must stay still');
     assert.match(await text('.pet-caption'), /待机|待命中/);
     await click('[data-testid="pet-widget"] .pet-orb');
     await waitFor('!!document.querySelector(".pet-popover")', 'pet popover');
     await waitFor('Number(document.querySelector(".pet-sprite")?.dataset.petFrame || 0) > 0', 'pet discrete wave frame');
+    assert.notEqual(await evaluate('document.querySelector(".pet-sprite")?.src'), idleFrameSource, 'wave must swap to a real pose frame');
+    assert.equal(await evaluate('getComputedStyle(document.querySelector(".pet-sprite")).backgroundImage'), 'none');
     assert.equal(await evaluate('getComputedStyle(document.querySelector(".pet-sprite")).animationName'), 'none', 'pet motion must not scroll the sprite sheet with CSS animation');
     assert.match(await text('.pet-popover'), /YOY 宠物/);
     await click('.pet-popover-actions button:last-child');
@@ -249,6 +266,14 @@ app.whenReady().then(async () => {
   });
   assert.equal(navigated, true, 'Git navigation gate');
   const reviewContext = { evaluate, click, clickPoint, waitFor, capture, check, fixture, ownedDirectory, gitWorkspace, settle,
+    overrideQualityHandler: (channel, transform) => {
+      assert.ok(channel === 'quality.invoke' || channel === 'quality.latest');
+      const original = qualityHandlers.get(channel);
+      assert.equal(typeof original, 'function');
+      electron.ipcMain.removeHandler(channel);
+      registerReviewHandler(channel, (...args) => transform(original, ...args));
+      return () => { electron.ipcMain.removeHandler(channel); registerReviewHandler(channel, original); };
+    },
     reload: () => new Promise((resolve, reject) => {
       const timeout = setTimeout(() => reject(new Error('App reload did not finish')), 30000);
       previewWindow.webContents.once('did-finish-load', () => { clearTimeout(timeout); resolve(); });
@@ -269,6 +294,30 @@ app.whenReady().then(async () => {
   const runNewTab = () => require('./app-newtab-checks.cjs')(reviewContext);
   const runContextPanel = () => require('./app-context-checks.cjs')(reviewContext);
   const runAttachments = () => require('./app-attachment-checks.cjs')(reviewContext);
+  if (process.argv.includes('--quality-dashboard-only')) {
+    await require('./app-quality-dashboard-checks.cjs')(reviewContext);
+    assert.deepEqual(reports.filter(report => !report.ok), [], 'quality dashboard failures');
+    assert.deepEqual(errors, [], 'renderer errors');
+    return;
+  }
+  if (process.argv.includes('--quality-revision-only')) {
+    await require('./app-quality-revision-checks.cjs')(reviewContext);
+    assert.deepEqual(reports.filter(report => !report.ok), [], 'quality revision failures');
+    assert.deepEqual(errors, [], 'renderer errors');
+    return;
+  }
+  if (process.argv.includes('--runtime-preview-only')) {
+    await require('./app-runtime-preview-checks.cjs')(reviewContext);
+    assert.deepEqual(reports.filter(report => !report.ok), [], 'runtime preview failures');
+    assert.deepEqual(errors, [], 'renderer errors');
+    return;
+  }
+  if (process.argv.includes('--browser-navigation-only')) {
+    await require('./app-browser-navigation-checks.cjs')(reviewContext);
+    assert.deepEqual(reports.filter(report => !report.ok), [], 'background browser navigation failures');
+    assert.deepEqual(errors, [], 'renderer errors');
+    return;
+  }
   if (process.argv.includes('--editor-race-only')) {
     await require('./app-editor-race-checks.cjs')(reviewContext);
     assert.deepEqual(reports.filter(report => !report.ok), [], 'editor workspace race failures');

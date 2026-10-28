@@ -123,6 +123,39 @@
   border-color: color-mix(in srgb, var(--fg) 58%, var(--bg-elevated));
 }
 
+/* Interactive settings surfaces need the same 3:1 boundary as text fields.
+   The old 15%-alpha hairline was readable only after the label was known. */
+.settings-view .settings-action-btn,
+.settings-view .model-add-btn,
+.settings-view .settings-button,
+.settings-view .select-pill,
+.settings-view .sc-chip,
+.settings-view .shortcut-key,
+.settings-view .theme-tile,
+.settings-view .background-picker button,
+.settings-view .settings-section-action button {
+  border-color: color-mix(in srgb, var(--fg) 58%, var(--bg-elevated));
+}
+
+.settings-view .settings-action-btn:hover:not(:disabled),
+.settings-view .model-add-btn:hover:not(:disabled),
+.settings-view .settings-button:hover:not(:disabled),
+.settings-view .select-pill:hover,
+.settings-view .sc-chip:hover,
+.settings-view .shortcut-key:hover,
+.settings-view .theme-tile:hover,
+.settings-view .background-picker button:hover:not(:disabled),
+.settings-view .settings-section-action button:hover:not(:disabled) {
+  border-color: var(--accent);
+}
+
+/* Settings cards and row separators are the visible structure of this page;
+   keep them readable in both themes without making the surfaces louder. */
+.settings-view .settings-card { border-color: color-mix(in srgb, var(--fg) 42%, var(--bg-elevated)); }
+.settings-view .setting-row { border-top-color: color-mix(in srgb, var(--fg) 32%, var(--bg-elevated)); }
+.settings-view .settings-empty,
+.settings-view .settings-cta-panel { border-color: color-mix(in srgb, var(--fg) 42%, var(--bg-elevated)); }
+
 /* Settings lives outside .chat-shell, so it never picked up that scope's
    button focus ring: every tab stop here fell back to Chromium's `auto`
    outline — one device pixel of #e59700 at 2.1–2.4:1 against the panel — and

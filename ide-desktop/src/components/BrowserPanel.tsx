@@ -29,6 +29,7 @@ export function BrowserPanel({
   const [canBack, setCanBack] = useState(false);
   const [canForward, setCanForward] = useState(false);
   const [loading, setLoading] = useState(false);
+  const [error, setError] = useState('');
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const observerRef = useRef<ResizeObserver | null>(null);
 
@@ -73,6 +74,7 @@ export function BrowserPanel({
       void desktop.preview.hide();
       return;
     }
+    setError('');
     const t = setTimeout(() => {
       syncBounds();
       void (desktop.preview.show as (url: string, allowedPort?: number | string) => Promise<unknown>)(currentUrl, 'browser');
@@ -99,11 +101,16 @@ export function BrowserPanel({
     const unsub = desktop.preview.onState((state) => {
       setCanBack(state.canGoBack ?? false);
       setCanForward(state.canGoForward ?? false);
+      if (state.loading !== undefined) setLoading(state.loading);
       if (state.url) {
         setCurrentUrl(state.url);
         setInputUrl(state.url);
+        setError('');
       }
-      setLoading(false);
+      if (state.error) {
+        setError(state.error);
+        setLoading(false);
+      }
     });
     return unsub;
   }, [open]);
@@ -126,7 +133,13 @@ export function BrowserPanel({
     setInputUrl(target);
     setCurrentUrl(target);
     setLoading(true);
-    await (desktop.preview.show as (url: string, allowedPort?: number | string) => Promise<unknown>)(target, 'browser');
+    setError('');
+    try {
+      await (desktop.preview.show as (url: string, allowedPort?: number | string) => Promise<unknown>)(target, 'browser');
+    } catch (cause) {
+      setLoading(false);
+      setError(cause instanceof Error ? cause.message : String(cause));
+    }
   }
 
   function handleSubmit(e: React.FormEvent) {
@@ -149,15 +162,15 @@ export function BrowserPanel({
       <div className="browser-header">
         <div className="browser-nav-btns">
           <button className="icon-button" title="后退" disabled={!canBack}
-            onClick={() => { setLoading(true); void desktop.preview.back(); }}>
+            onClick={() => { setError(''); setLoading(true); void desktop.preview.back(); }}>
             <ChevronLeft size={15} />
           </button>
           <button className="icon-button" title="前进" disabled={!canForward}
-            onClick={() => { setLoading(true); void desktop.preview.forward(); }}>
+            onClick={() => { setError(''); setLoading(true); void desktop.preview.forward(); }}>
             <ChevronRight size={15} />
           </button>
           <button className={`icon-button${loading ? ' spin-icon' : ''}`} title="刷新"
-            onClick={() => { setLoading(true); void desktop.preview.reload(); }}>
+            onClick={() => { setError(''); setLoading(true); void desktop.preview.reload(); }}>
             <RefreshCw size={14} />
           </button>
           <button className="icon-button" title="主页" onClick={() => void navigate(DEFAULT_URL)}>
@@ -188,6 +201,13 @@ export function BrowserPanel({
           </button>
         </div>
       </div>
+
+      {error && (
+        <div className="browser-error" role="alert">
+          <span>网页加载失败：{error}</span>
+          <button type="button" onClick={() => void navigate(currentUrl)}>重试</button>
+        </div>
+      )}
 
       {/* Transparent viewport — native WebContentsView positioned over this */}
       <div className="browser-viewport" ref={viewportRef} />

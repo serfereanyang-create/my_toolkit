@@ -11,7 +11,8 @@
 import React, { useId, useState, useEffect } from 'react';
 import { AlertCircle, BarChart3, CheckCircle2, Lightbulb, LoaderCircle, MemoryStick, Timer, X } from 'lucide-react';
 import { desktop } from '../lib/ipc';
-import { useQualityRevision } from '../lib/qualityRevision';
+import { getWorkspaceRevision, useQualityRevision } from '../lib/qualityRevision';
+import { useAnalysisRequest } from '../lib/useAnalysisRequest';
 
 /**
  * 质量工具网关：read-only 分析工具经由主进程 allowlist 调用 CLI 无头模式。
@@ -24,6 +25,7 @@ async function invokeTool(name: string, input: unknown, revision?: string): Prom
 }
 
 interface PerformancePanelProps {
+  workspaceRoot?: string;
   visible: boolean;
   onClose: () => void;
   file?: string;
@@ -65,29 +67,36 @@ export const PerformancePanel: React.FC<PerformancePanelProps> = ({
   visible,
   onClose,
   file,
+  workspaceRoot,
 }) => {
-  const [loading, setLoading] = useState(false);
   const [result, setResult] = useState<PerformanceResult | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [selectedPattern, setSelectedPattern] = useState('');
   const [minSeverity, setMinSeverity] = useState<string>('minor');
+  const scope = JSON.stringify([workspaceRoot, file, selectedPattern, minSeverity]);
+  const { begin, isCurrent, finish, loading } = useAnalysisRequest(scope, visible);
   // 两个控件旁边都有 <label> 但没 htmlFor：文本框完全没有名字，<select> 更糟——
   // 可访问名不是选项文字。各绑一条。
   const uid = useId();
   // Workspace revision guard: flag results as stale once the workspace moves on.
-  const { capture, current, stale } = useQualityRevision(visible && !loading);
+  const { capture, stale, revisionError } = useQualityRevision(visible && !loading);
 
   const handleAnalyze = async () => {
-    setLoading(true);
+    const request = begin();
+    if (!request) return;
     setError(null);
+    setResult(null);
 
     try {
+      const revision = await getWorkspaceRevision();
+      if (!isCurrent(request)) return;
       const response = await invokeTool('analyze_performance', {
         file,
         pattern: selectedPattern || undefined,
         severity: minSeverity,
-      }, current?.label);
+      }, revision.available ? revision.label : undefined);
 
+      if (!isCurrent(request)) return;
       if (response.ok) {
         // 如果是多文件分析，取第一个结果
         const data = Array.isArray(response.data)
@@ -97,19 +106,25 @@ export const PerformancePanel: React.FC<PerformancePanelProps> = ({
       } else {
         setError(response.output);
       }
-      await capture();
+      await capture(() => isCurrent(request), revision);
     } catch (err) {
+      if (!isCurrent(request)) return;
       setError(err instanceof Error ? err.message : String(err));
     } finally {
-      setLoading(false);
+      finish(request);
     }
   };
+
+  useEffect(() => {
+    setResult(null);
+    setError(null);
+  }, [scope, visible]);
   
   useEffect(() => {
     if (visible && file) {
-      handleAnalyze();
+      void handleAnalyze();
     }
-  }, [visible, file]);
+  }, [visible, file, workspaceRoot]);
   
   const getSeverityIcon = (severity: string) => {
     switch (severity) {
@@ -173,9 +188,9 @@ export const PerformancePanel: React.FC<PerformancePanelProps> = ({
           <h2>性能分析</h2>
           <button onClick={onClose} className="close-btn" aria-label="关闭性能分析面板"><X size={16} /></button>
         </div>
-        {stale && (
-          <div className="quality-stale-banner">
-            <span>工作区在分析后已变更，性能结果可能过期。</span>
+        {(stale || revisionError) && (
+          <div className="quality-stale-banner" role="status">
+            <span>{revisionError ? `无法确认结果是否过期：${revisionError}` : '工作区在分析后已变更，性能结果可能过期。'}</span>
             <button onClick={handleAnalyze} disabled={loading}>重新分析</button>
           </div>
         )}

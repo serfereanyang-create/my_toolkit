@@ -92,6 +92,8 @@ function createFileLogger(options) {
     info: (traceId, ...args) => void write('info', traceId, ...args),
     warn: (traceId, ...args) => void write('warn', traceId, ...args),
     error: (traceId, ...args) => void write('error', traceId, ...args),
+    /** Resolve after every log call queued before this point has finished. */
+    flush: () => writeChain,
     /** Newest lines last, capped at `lines` entries. */
     async tail(lines = 200) {
       let content;

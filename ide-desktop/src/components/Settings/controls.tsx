@@ -293,7 +293,14 @@ export function EmptyState({ title, description, icon, loading }: {
   loading?: boolean;
 }) {
   return (
-    <div className="settings-empty">
+    <div
+      className="settings-empty"
+      // Announce "still reading" — but only on the loading branch. The same
+      // component also draws the empty and error panels; a live region on
+      // those would announce a settled page every time it is re-rendered.
+      role={loading ? 'status' : undefined}
+      aria-live={loading ? 'polite' : undefined}
+    >
       {loading && <span className="settings-spinner" aria-hidden />}
       {!loading && icon && <span className="settings-empty-icon">{icon}</span>}
       <div className="settings-empty-text">

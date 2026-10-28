@@ -28,6 +28,7 @@ app.disableHardwareAcceleration();
 app.on('window-all-closed', () => {});
 let server;
 let window;
+const errors = [];
 
 const evaluate = (expression) => window.webContents.executeJavaScript(expression, true);
 const settle = () => evaluate('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))');
@@ -60,9 +61,10 @@ app.whenReady().then(async () => {
     show: false, width: 1180, height: 900,
     webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true, backgroundThrottling: false, partition: 'gui-panel-review' },
   });
-  const errors = [];
   window.webContents.on('console-message', (_event, level, message) => { if (level >= 3) errors.push(message); });
   await window.loadURL(`http://127.0.0.1:${port}/__gui-panel`);
+  await window.webContents.debugger.attach('1.3');
+  await window.webContents.debugger.sendCommand('Emulation.setFocusEmulationEnabled', { enabled: true });
   await window.webContents.insertCSS('* { transition: none !important; animation: none !important; }');
   for (let i = 0; i < 200; i += 1) {
     if (await evaluate('!!document.querySelector(".gui-panel")')) break;
@@ -92,6 +94,59 @@ app.whenReady().then(async () => {
   check('the selected window\'s controls are listed', elementRows === 4, `rows=${elementRows}`);
   const verbs = await evaluate(`[...document.querySelectorAll('.gui-element-action')].map(n => n.textContent)`);
   check('each control says what pressing it does', verbs.includes('点击') && verbs.includes('文本'), JSON.stringify(verbs));
+
+  const fieldFocus = [];
+  for (const theme of ['light', 'dark']) {
+    for (const [width, height] of [[1180, 900], [700, 720]]) {
+      window.setSize(width, height);
+      await evaluate(`document.documentElement.dataset.theme = ${JSON.stringify(theme)}`);
+      await settle();
+      const fields = [];
+      for (const selector of ['.gui-launch-app input', '.gui-filter', '.gui-type-input']) {
+        await evaluate(`(() => {
+          const controls = [...document.querySelectorAll('button, input, [tabindex]')].filter(element => !element.disabled && element.tabIndex >= 0 && element.getClientRects().length);
+          const target = document.querySelector(${JSON.stringify(selector)});
+          const index = controls.indexOf(target);
+          if (index < 0) throw new Error('Missing input: ' + ${JSON.stringify(selector)});
+          const predecessor = controls[index - 1] ?? document.body;
+          if (index === 0) predecessor.tabIndex = -1;
+          predecessor.focus();
+        })()`);
+        window.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Tab' });
+        window.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Tab' });
+        await settle();
+        fields.push(await evaluate(`(() => {
+          const target = document.querySelector(${JSON.stringify(selector)});
+          const style = getComputedStyle(target);
+          const reference = document.createElement('span');
+          reference.style.cssText = 'position:fixed;left:-10000px;outline:2px solid';
+          document.body.appendChild(reference);
+          const referenceOutlineWidth = parseFloat(getComputedStyle(reference).outlineWidth);
+          reference.remove();
+          return {
+            selector: ${JSON.stringify(selector)},
+            keyboardReached: document.activeElement === target,
+            focusVisible: target.matches(':focus-visible'),
+            outlineStyle: style.outlineStyle,
+            outlineWidth: parseFloat(style.outlineWidth),
+            referenceOutlineWidth,
+            devicePixelRatio: devicePixelRatio,
+            outlineColor: style.outlineColor,
+          };
+        })()`));
+      }
+      check(`${theme}/${width} inputs are keyboard reachable with a visible focus ring`, fields.every(field => field.keyboardReached && field.focusVisible && field.outlineStyle === 'solid' && field.referenceOutlineWidth > 0 && field.outlineWidth >= field.referenceOutlineWidth), JSON.stringify(fields));
+      const overflow = await evaluate('document.documentElement.scrollWidth > innerWidth + 1');
+      check(`${theme}/${width} input layout stays within the panel`, !overflow);
+      fieldFocus.push({ theme, width, height, fields });
+      fs.writeFileSync(path.join(output, `inputs-${theme}-${width}.png`), (await window.webContents.capturePage()).toPNG());
+    }
+  }
+  fs.writeFileSync(path.join(output, 'input-focus.json'), JSON.stringify(fieldFocus, null, 2));
+  window.setSize(1180, 900);
+  await evaluate('document.documentElement.dataset.theme = "light"');
+  await settle();
+
   await type('.gui-launch-app input', 'tools/Fixture.exe');
   await evaluate('[...document.querySelectorAll(".gui-launch-app button")].find(b => b.textContent.includes("启动应用")).click()');
   await settle();
@@ -323,9 +378,10 @@ app.whenReady().then(async () => {
   process.exitCode = failures > 0 ? 1 : 0;
 }).catch((error) => {
   console.error(error.stack || error);
+  if (errors.length) console.error(errors.join('\n'));
   process.exitCode = 1;
 }).finally(async () => {
   if (server) await server.close();
   if (window) window.destroy();
-  app.quit();
+  app.exit(process.exitCode || 0);
 });

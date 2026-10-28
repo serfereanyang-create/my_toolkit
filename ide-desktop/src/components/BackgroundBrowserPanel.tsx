@@ -15,36 +15,76 @@ export function BackgroundBrowserPanel() {
   const [links, setLinks] = useState<Array<{ href: string; text: string }>>([]);
   const [revealError, setRevealError] = useState('');
   const requestVersion = useRef(0);
+  const inFlight = useRef(false);
+  const currentSavedPath = useRef(savedPath);
+  currentSavedPath.current = savedPath;
   const sessionId = 'manual-background';
 
   useEffect(() => () => { requestVersion.current += 1; }, []);
 
   async function reveal(path: string) {
+    const version = requestVersion.current;
     setRevealError('');
-    const result = await desktop.workspace.reveal(path);
-    if (!result.ok) setRevealError(result.error ?? '无法在文件夹中显示该文件');
+    try {
+      const result = await desktop.workspace.reveal(path);
+      if (version === requestVersion.current && currentSavedPath.current === path && !result.ok) setRevealError(result.error ?? '无法在文件夹中显示该文件');
+    } catch (error) {
+      if (version === requestVersion.current && currentSavedPath.current === path) setRevealError(error instanceof Error ? error.message : String(error));
+    }
   }
 
   async function run(tool: string, input: Record<string, unknown>) {
-    if (busy) return;
+    if (inFlight.current) return;
+    if (tool !== 'background_browser_open' && !browserId) return;
+    inFlight.current = true;
     const version = ++requestVersion.current;
+    const previousBrowserId = browserId;
     setBusy(true);
+    setRevealError('');
+    if (['background_browser_open', 'background_browser_navigate', 'background_browser_click', 'background_browser_fill', 'background_browser_key', 'background_browser_close'].includes(tool)) {
+      setLinks([]);
+      setImage('');
+    }
     try {
       const result = await desktop.backgroundBrowser.execute(tool, input, sessionId);
-      if (version !== requestVersion.current) return;
-      setOutput(result.output);
+      if (version !== requestVersion.current) {
+        if (tool === 'background_browser_open' && result.ok && result.data?.browserId) {
+          await desktop.backgroundBrowser.execute('background_browser_close', { browserId: result.data.browserId }, sessionId);
+        }
+        return;
+      }
+      let message = result.output;
+      if (result.ok && tool === 'background_browser_open' && previousBrowserId && result.data?.browserId && previousBrowserId !== result.data.browserId) {
+        try {
+          const closed = await desktop.backgroundBrowser.execute('background_browser_close', { browserId: previousBrowserId }, sessionId);
+          if (!closed.ok) message += `\n旧页面未能结束：${closed.output}`;
+        } catch (error) {
+          message += `\n旧页面未能结束：${error instanceof Error ? error.message : String(error)}`;
+        }
+        if (version !== requestVersion.current) {
+          await desktop.backgroundBrowser.execute('background_browser_close', { browserId: result.data.browserId }, sessionId);
+          return;
+        }
+      }
+      setOutput(message);
       if (result.ok && result.data?.browserId) setBrowserId(result.data.browserId);
       if (result.ok && typeof result.data?.path === 'string') setSavedPath(result.data.path);
+      if (result.ok && ['background_browser_open', 'background_browser_navigate', 'background_browser_click', 'background_browser_inspect'].includes(tool)) {
+        if (typeof result.data?.url === 'string' && /^https?:\/\//i.test(result.data.url)) setTarget(result.data.url);
+        if (tool === 'background_browser_open' && typeof input.path === 'string') setTarget(input.path);
+      }
       // inspect returns the page's resolved links. Showing them turns the panel
       // into something usable without typing selectors: a file offered by the
       // page is one click away from a download.
       if (result.ok && Array.isArray(result.data?.links)) setLinks(result.data.links as Array<{ href: string; text: string }>);
       const shot = result.data?.computerImage;
-      if (shot) setImage(`data:${shot.mediaType};base64,${shot.data}`);
-      if (tool === 'background_browser_close' && result.ok) { setBrowserId(undefined); setImage(''); }
+      if (result.ok && shot) setImage(`data:${shot.mediaType};base64,${shot.data}`);
+      if (result.ok && ['background_browser_open', 'background_browser_navigate', 'background_browser_close'].includes(tool)) { setSelector(''); setValue(''); }
+      if (tool === 'background_browser_close' && result.ok) { setBrowserId(undefined); setImage(''); setLinks([]); }
     } catch (error) {
       if (version === requestVersion.current) setOutput(error instanceof Error ? error.message : String(error));
     } finally {
+      inFlight.current = false;
       if (version === requestVersion.current) setBusy(false);
     }
   }
@@ -134,7 +174,7 @@ export function BackgroundBrowserPanel() {
                     <button
                       type="button"
                       className="background-browser-link"
-                      disabled={busy}
+                      disabled={busy || !browserId}
                       title={link.href}
                       onClick={() => {
                         if (looksLikeFile) void run('background_browser_download', { browserId, url: link.href });

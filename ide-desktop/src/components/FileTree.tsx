@@ -18,9 +18,10 @@ type FileTreeProps = {
   tree: TreeNode[];
   workspaceRoot: string;
   onOpenFile: (path: string) => void;
+  onPreviewProject?: () => void;
 };
 
-export function FileTree({ tree, workspaceRoot, onOpenFile }: FileTreeProps) {
+export function FileTree({ tree, workspaceRoot, onOpenFile, onPreviewProject }: FileTreeProps) {
   const [rootNodes, setRootNodes] = useState(tree);
   const [rootStatus, setRootStatus] = useState<'ready' | 'loading' | 'error'>('ready');
   const [rootError, setRootError] = useState<string | undefined>();
@@ -139,6 +140,9 @@ export function FileTree({ tree, workspaceRoot, onOpenFile }: FileTreeProps) {
     <div className="file-tree">
       <div className="file-tree-toolbar">
         <span>工作区文件</span>
+        {onPreviewProject && (
+          <button className="tree-refresh" type="button" onClick={onPreviewProject} title="预览当前工作区的 Web 项目">Web 预览</button>
+        )}
         <button
           className="tree-refresh"
           type="button"

@@ -462,7 +462,7 @@ export function Composer({ state, prefill, draftStore, onPrefillConsumed, onSubm
           <ThinkingMenu value={effort} capability={reasoningCapability} onPick={onPickEffort} onClose={() => setThinkingMenuOpen(false)} />
         )}
         {toolScopeMenuOpen && (
-          <ToolScopeMenu value={toolScope} onPick={onPickToolScope} onClose={() => setToolScopeMenuOpen(false)} />
+          <ToolScopeMenu value={toolScope} sessionId={state.activeSessionId} onPick={onPickToolScope} onClose={() => setToolScopeMenuOpen(false)} />
         )}
         {approvalMenuOpen && (
           <ApprovalMenu value={approval} onPick={(v) => { onPickApproval(v); setApprovalMenuOpen(false); }} onClose={() => setApprovalMenuOpen(false)} />

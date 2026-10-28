@@ -1,5 +1,6 @@
 'use strict';
 require('./lib/probe-guard.cjs');
+require('./lib/require-fresh-dist.cjs');
 
 const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');

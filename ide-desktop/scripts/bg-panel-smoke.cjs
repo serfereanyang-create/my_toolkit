@@ -83,7 +83,7 @@ app.whenReady().then(async () => {
   // 2. Once a page is open the same field navigates instead of opening again.
   const label = await evaluate(`document.querySelector('.background-browser-input-row label span').textContent`);
   check('the address field becomes navigation', label.includes('转到'), label);
-  await type('.background-browser-input-row input', 'https://example.com/next');
+  await type('.background-browser-input-row input', 'https://example.com/intermediate');
   await evaluate(`document.querySelectorAll('.background-browser-panel button')[0].click()`);
   await settle();
   const second = await evaluate('window.__calls');
@@ -124,10 +124,43 @@ app.whenReady().then(async () => {
   await settle();
   let calls = await evaluate('window.__calls');
   check('a file link downloads it', calls.length === before + 1 && calls.at(-1).tool === 'background_browser_download' && calls.at(-1).input.url === 'https://example.com/paper.pdf', JSON.stringify(calls.at(-1)));
+  await evaluate(`[...document.querySelectorAll('.background-browser-actions button')].find(button => button.textContent.includes('后台截图')).click()`);
+  await settle();
+  check('screenshot renders before page navigation', await evaluate('!!document.querySelector(".background-browser-shot")'));
   await evaluate(`document.querySelectorAll('.background-browser-link')[1].click()`);
   await settle();
   calls = await evaluate('window.__calls');
   check('a page link navigates to it', calls.at(-1).tool === 'background_browser_navigate' && calls.at(-1).input.url === 'https://example.com/next', JSON.stringify(calls.at(-1)));
+
+  check('navigation removes previous page links', await evaluate('!document.querySelector(".background-browser-link")'));
+  check('navigation removes the previous page screenshot', await evaluate('!document.querySelector(".background-browser-shot")'));
+  check('link navigation updates the address field', await evaluate('document.querySelector(".background-browser-input-row input").value') === 'https://example.com/next');
+
+  await evaluate(`document.querySelectorAll('.background-browser-actions button')[0].click()`);
+  await settle();
+  await evaluate(`[...document.querySelectorAll('.background-browser-actions button')].find(button => button.textContent.includes('结束页面')).click()`);
+  await settle();
+  check('closing removes unusable links', await evaluate('!document.querySelector(".background-browser-link")'));
+  await type('.background-browser-input-row input', 'https://example.com/reopened');
+  const operationsBefore = (await evaluate('window.__calls')).length;
+  await evaluate(`(() => { const trigger = document.querySelectorAll('.background-browser-panel button')[0]; trigger.click(); trigger.click(); })()`);
+  await settle();
+  check('two immediate opens submit one operation', (await evaluate('window.__calls')).length === operationsBefore + 1);
+
+  const replacedId = await evaluate('window.__openedBrowserIds.at(-1)');
+  await type('.background-browser-input-row input', 'replacement.html');
+  await evaluate(`document.querySelectorAll('.background-browser-panel button')[0].click()`);
+  await settle();
+  const replacementCalls = await evaluate('window.__calls');
+  check('opening another local HTML releases the replaced hidden page', replacementCalls.at(-1).tool === 'background_browser_close' && replacementCalls.at(-1).input.browserId === replacedId);
+  await evaluate(`document.querySelectorAll('.background-browser-actions button')[0].click()`);
+  await settle();
+  check('the replacement page remains usable', await evaluate('document.querySelectorAll(".background-browser-link").length') === 2);
+
+  await evaluate('window.__rejectReveal = true; document.querySelector(".background-browser-saved button").click()');
+  await settle();
+  check('a rejected file reveal is explained without breaking the panel', await evaluate('document.querySelector(".background-browser-reveal-error")?.textContent') === '文件夹显示暂时失败');
+  await evaluate('window.__rejectReveal = false');
 
   // 6. A failing call is shown as output, never as a blank panel or a throw.
   await evaluate(`window.__failNext = true`);
@@ -141,6 +174,17 @@ app.whenReady().then(async () => {
   check('the panel does not overflow horizontally', overflow === false);
   check('no renderer errors', errors.length === 0, errors.join(' | '));
 
+  await type('.background-browser-input-row input', 'unmounted-open.html');
+  await evaluate('window.__deferNext = true; document.querySelectorAll(".background-browser-panel button")[0].click()');
+  await settle();
+  const unclaimedId = await evaluate('window.__openedBrowserIds.at(-1)');
+  await evaluate('window.__unmountBrowser()');
+  await settle();
+  await evaluate('window.__releasePending()');
+  await settle();
+  const finalCalls = await evaluate('window.__calls');
+  check('an open finishing after unmount closes its unclaimed page', finalCalls.at(-1).tool === 'background_browser_close' && finalCalls.at(-1).input.browserId === unclaimedId);
+
   console.log(results.join('\n'));
   const failures = results.filter((r) => r.startsWith('FAIL')).length;
   console.log(`\nSUMMARY: ${results.length - failures}/${results.length} passed`);
@@ -151,5 +195,5 @@ app.whenReady().then(async () => {
 }).finally(async () => {
   if (server) await server.close();
   if (window) window.destroy();
-  app.quit();
+  app.exit(process.exitCode || 0);
 });

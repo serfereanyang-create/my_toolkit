@@ -117,10 +117,19 @@ export function FileHistoryPanel({ onOpenFile }: { onOpenFile: (path: string) =>
   }
 
   async function removeSnapshot(p: string, id: string) {
-    await desktop.history.remove(p, id);
-    setEntries(await desktop.history.list(p));
-    if (previewId === id) { setPreviewId(null); setPreview(null); }
-    await refresh();
+    // The row button is fire-and-forget (`void removeSnapshot`), so a rejected
+    // remove would otherwise leave the snapshot listed with no explanation.
+    // Same channel as refresh/restore: the panel's own .hist-error banner.
+    try {
+      const res = await desktop.history.remove(p, id);
+      if (!res.ok) { setError(res.error ?? '删除快照失败'); return; }
+      setError(null);
+      setEntries(await desktop.history.list(p));
+      if (previewId === id) { setPreviewId(null); setPreview(null); }
+      await refresh();
+    } catch (err) {
+      setError(`删除快照失败：${err instanceof Error ? err.message : String(err)}`);
+    }
   }
 
   async function clearFile(p: string) {
@@ -128,9 +137,16 @@ export function FileHistoryPanel({ onOpenFile }: { onOpenFile: (path: string) =>
   }
 
   async function confirmClearFile(p: string) {
-    await desktop.history.clear(p);
-    setExpanded(null);
-    await refresh();
+    try {
+      const res = await desktop.history.clear(p);
+      if (!res.ok) { setError(res.error ?? '清除历史失败'); return; }
+      setError(null);
+      setExpanded(null);
+      setEntries([]);
+      await refresh();
+    } catch (err) {
+      setError(`清除历史失败：${err instanceof Error ? err.message : String(err)}`);
+    }
   }
 
   const totalBytes = useMemo(() => files.reduce((sum, f) => sum + f.totalBytes, 0), [files]);

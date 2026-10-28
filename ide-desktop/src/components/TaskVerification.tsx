@@ -24,7 +24,7 @@ export function TaskVerification({ attempts }: { attempts: TaskVerificationAttem
         <summary><span>{verificationCheckLabels[check.name]} · {checkLabels[check.status]}</span><code>{check.command}</code></summary>
         <div className="task-verification-meta"><span>耗时 {(check.durationMs / 1000).toFixed(2)} 秒</span>{typeof check.exitCode === 'number' && <span>退出码 {check.exitCode}</span>}</div>
         {check.reason && <p>{reasonText(check.reason)}</p>}
-        {check.output && <pre tabIndex={0} aria-label={`${check.name} 验证输出`}>{check.output}</pre>}
+        {check.output && <pre className="task-verification-output" tabIndex={0} aria-label={`${check.name} 验证输出`}>{check.output}</pre>}
       </details>)}
     </details>)}
   </section>;

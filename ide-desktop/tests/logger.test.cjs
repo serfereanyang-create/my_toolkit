@@ -48,7 +48,7 @@ test('rotates when the active log exceeds maxBytes and prunes old rotations', as
     for (let i = 0; i < 40; i += 1) {
       logger.info(undefined, `line-${i}-${'x'.repeat(40)}`);
     }
-    await new Promise((r) => setTimeout(r, 300));
+    await logger.flush();
     const files = (await readdir(dir)).filter((f) => f.endsWith('.log')).sort();
     const rotations = files.filter((f) => f.startsWith('main-'));
     assert.ok(files.includes('main.log'), 'active log exists');

@@ -14,6 +14,7 @@ import { useGitWorkspace } from '../lib/useGitWorkspace';
 import { GitFileDiffView } from './GitFileDiffView';
 import { gitSyncTargetLabel, resolveGitSyncTargets } from '../lib/gitSyncTargets';
 import { canCreatePullRequest } from '../lib/gitPrReadiness';
+import { runActionReported } from '../lib/actionFailure';
 
 /*
  * GitPanel — Codex 风格的「Git 工具」卡片。
@@ -290,6 +291,12 @@ export function GitPanel({
   const [prChecking, setPrChecking] = useState(false);
 
   const board = state.taskBoard;
+  // Task-board writes (confirm / pause / continue / reopen) bypass
+  // useGitWorkspace, so their failure needs its own line — rendered in the
+  // board card, using the Git panel's existing .gtx-error style.
+  const [boardError, setBoardError] = useState<string | null>(null);
+  // A new board (or a workspace switch) makes the old failure stale.
+  useEffect(() => { setBoardError(null); }, [board?.id, state.activeSessionId, state.workspaceRoot]);
   const [, setTick] = useState(0);
 
   useEffect(() => {
@@ -391,7 +398,15 @@ export function GitPanel({
   }
 
   function boardAction(action: Action, taskId?: string) {
-    void desktop.agent.taskBoardAction(action, taskId);
+    // Address the conversation whose board is on screen. Omitting the session
+    // id only works while exactly one agent bridge is alive (bridge-registry
+    // falls back to it); with two sessions open the main process throws
+    // "Agent is not started" and, before this, the click did nothing at all.
+    // The board rendered here comes from state.taskBoard, which belongs to
+    // activeSessionId, so that is the session to target.
+    void runActionReported('任务计划操作', async () => {
+      await desktop.agent.taskBoardAction(action, taskId, state.activeSessionId ?? undefined);
+    }, (message) => setBoardError(message));
   }
 
   // ── render helpers ─────────────────────────────────────────────────────────
@@ -644,6 +659,13 @@ export function GitPanel({
             </div>
           )}
           {board.goal && <div className="gtx-goal-text" title={board.goal}>{board.goal}</div>}
+
+          {boardError && (
+            <div className="gtx-error" role="alert">
+              <AlertCircle size={15} /><span>{boardError}</span>
+              <button type="button" className="icon-button" aria-label="关闭任务计划错误提示" onClick={() => setBoardError(null)}><X size={14} /></button>
+            </div>
+          )}
 
           <div className="gtx-progress-head">
             <span>执行步骤</span>

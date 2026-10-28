@@ -400,7 +400,10 @@ export function Rail({ state, sessions, sessionTags, mainView, shortcuts, runnin
               // one has to confirm first.
               setDeleting({ id: session });
             } else {
-              onConvoAction(action, session);
+              // The handler owns its own error reporting (App reports a
+              // rejected write on the agent error channel), so the returned
+              // Promise is only detached here — never silently rejected.
+              void Promise.resolve(onConvoAction(action, session)).catch(() => undefined);
             }
           }}
         />

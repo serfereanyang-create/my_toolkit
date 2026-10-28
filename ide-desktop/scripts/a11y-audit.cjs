@@ -1086,7 +1086,7 @@ app.whenReady().then(async () => {
   // The stylesheets this run measured. Another agent rewrites the panel rules in
   // workspace-shell.css while this is developed, so every number below is only
   // meaningful against the hash it was taken with.
-  const styleHashes = Object.fromEntries(['styles.css', 'conversation-shell.css', 'workspace-shell.css', 'settings-shell.css'].map((file) => {
+  const styleHashes = Object.fromEntries(['styles.css', 'conversation-shell.css', 'workspace-shell.css', 'settings-shell.css', 'gui-control.css', 'background-browser.css'].map((file) => {
     const full = path.join(root, 'src', file);
     const hash = fs.existsSync(full) ? require('node:crypto').createHash('md5').update(fs.readFileSync(full)).digest('hex').slice(0, 12) : 'missing';
     return [file, hash];

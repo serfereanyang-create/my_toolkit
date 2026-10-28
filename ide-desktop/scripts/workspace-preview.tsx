@@ -116,6 +116,7 @@ const qualityData = (name: string) => {
     createPr: (args: unknown) => result('pr', args, () => ({ ok: true, url: 'https://example.invalid/pr/1' })),
   },
   quality: {
+    revision: async () => ({ available: true, branch: gitStatus.branch, dirtyCount: 0, label: `fixture-${gitStatus.branch}` }),
     latest: async (name: string) => {
       calls.push({ action: `quality-latest:${name}`, args: null });
       return { result: { data: qualityData(name) } };
@@ -168,7 +169,7 @@ function Preview() {
   return <div className="workspace-preview-shell">
     <div className="workspace-preview-toolbar"><strong>工作区面板预览</strong><button className="workspace-preview-quality" onClick={() => setQualityOpen((value) => !value)}>{qualityOpen ? '关闭质量分析' : '打开质量分析'}</button></div>
     <div className="workspace-preview-grid"><GitPanel key={revision} state={state} onOpenFile={(path, line) => calls.push({ action: 'openFile', args: { path, line } })} /></div>
-    <QualityDashboard key={qualityKey} visible={qualityOpen} onClose={() => setQualityOpen(false)} onOpenFile={() => {}} />
+    <QualityDashboard key={qualityKey} workspaceRoot={workspaceRoot} visible={qualityOpen} onClose={() => setQualityOpen(false)} onOpenFile={() => {}} />
   </div>;
 }
 createRoot(document.getElementById('root')!).render(<React.StrictMode><Preview /></React.StrictMode>);

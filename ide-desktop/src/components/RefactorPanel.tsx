@@ -11,6 +11,7 @@
 import React, { useId, useState, useEffect } from 'react';
 import { AlertCircle, CheckCircle2, GitBranch, LoaderCircle, X } from 'lucide-react';
 import { desktop } from '../lib/ipc';
+import { useAnalysisRequest } from '../lib/useAnalysisRequest';
 
 /**
  * 质量工具网关：read-only 分析工具经由主进程 allowlist 调用 CLI 无头模式。
@@ -39,6 +40,7 @@ interface RenameOptions {
   updateStringLiterals?: boolean;
 }
 interface RefactorPanelProps {
+  workspaceRoot?: string;
   visible: boolean;
   onClose: () => void;
   selectedCode?: {
@@ -58,13 +60,13 @@ export const RefactorPanel: React.FC<RefactorPanelProps> = ({
   onClose,
   selectedCode,
   onAskAgent,
+  workspaceRoot,
 }) => {
   const [refactorType, setRefactorType] = useState<RefactorType>(null);
   // 表单里的 <label> 一直没有 htmlFor，输入框对屏幕阅读器是无名控件；
   // 光标位置的两个数字框共用一个 label，只能给各自一条 aria-label。
   const uid = useId();
-  const [loading, setLoading] = useState(false);
-  const [result, setResult] = useState<any>(null);
+  const [previewResult, setPreviewResult] = useState<{ scope: string; data: any } | null>(null);
   const [error, setError] = useState<string | null>(null);
   
   // Extract Method 表单
@@ -77,12 +79,15 @@ export const RefactorPanel: React.FC<RefactorPanelProps> = ({
   const [cursorPosition, setCursorPosition] = useState<{ line: number; column: number } | null>(null);
   
   const selectionKey = selectedCode
-    ? `${selectedCode.file}:${selectedCode.startLine}:${selectedCode.endLine}:${selectedCode.startColumn ?? 1}`
+    ? JSON.stringify([workspaceRoot, selectedCode.file, selectedCode.startLine, selectedCode.endLine, selectedCode.startColumn ?? 1, selectedCode.content])
     : '';
+  const scope = JSON.stringify([selectionKey, refactorType, methodName, useArrowFunction, addTypeAnnotations, newName, cursorPosition?.line, cursorPosition?.column]);
+  const { begin, isCurrent, finish, loading } = useAnalysisRequest(scope, visible);
+  const result = visible && previewResult?.scope === scope ? previewResult.data : null;
 
   useEffect(() => {
     if (!visible) return;
-    setResult(null);
+    setPreviewResult(null);
     setError(null);
     if (!selectedCode) {
       setRefactorType(null);
@@ -97,13 +102,17 @@ export const RefactorPanel: React.FC<RefactorPanelProps> = ({
       setCursorPosition({ line: selectedCode.startLine, column: selectedCode.startColumn ?? 1 });
     }
   }, [visible, selectionKey]);
+  useEffect(() => {
+    setError(null);
+    setPreviewResult(null);
+  }, [scope, visible]);
   
   const handleExtractMethod = async () => {
     if (!selectedCode) return;
-    
-    setLoading(true);
+    const request = begin();
+    if (!request) return;
     setError(null);
-    setResult(null);
+    setPreviewResult(null);
     
     try {
       const options: ExtractMethodOptions = {
@@ -119,25 +128,26 @@ export const RefactorPanel: React.FC<RefactorPanelProps> = ({
         file: selectedCode.file,
         operations: [{ type: 'extract', name: options.methodName, ...options }],
       });
-      
+      if (!isCurrent(request)) return;
       if (response.ok) {
-        setResult(response.data);
+        setPreviewResult({ scope, data: response.data });
       } else {
         setError(response.output);
       }
     } catch (err) {
+      if (!isCurrent(request)) return;
       setError(err instanceof Error ? err.message : String(err));
     } finally {
-      setLoading(false);
+      finish(request);
     }
   };
   
   const handleRename = async () => {
     if (!selectedCode || !cursorPosition) return;
-    
-    setLoading(true);
+    const request = begin();
+    if (!request) return;
     setError(null);
-    setResult(null);
+    setPreviewResult(null);
     
     try {
       const options: RenameOptions = {
@@ -151,16 +161,17 @@ export const RefactorPanel: React.FC<RefactorPanelProps> = ({
         ...options,
         operations: [{ type: 'rename', ...options }],
       });
-      
+      if (!isCurrent(request)) return;
       if (response.ok) {
-        setResult(response.data);
+        setPreviewResult({ scope, data: response.data });
       } else {
         setError(response.output);
       }
     } catch (err) {
+      if (!isCurrent(request)) return;
       setError(err instanceof Error ? err.message : String(err));
     } finally {
-      setLoading(false);
+      finish(request);
     }
   };
   
@@ -516,7 +527,7 @@ export const RefactorPanel: React.FC<RefactorPanelProps> = ({
         .refactor-type-selector button {
           flex: 1;
           padding: 12px 24px;
-          border: 1px solid var(--border);
+          border: 1px solid color-mix(in srgb, var(--fg) 58%, var(--bg-app));
           border-radius: var(--r-lg);
           background: var(--bg-elevated);
           color: var(--fg);

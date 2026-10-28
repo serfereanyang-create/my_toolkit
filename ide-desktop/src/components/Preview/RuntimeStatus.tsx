@@ -4,13 +4,16 @@ import type { PreviewTab, ProjectDescriptor } from '../../types';
 import type { AppAction } from '../../lib/state';
 import { desktop } from '../../lib/ipc';
 import { scrollBehavior } from '../../lib/reduceMotion';
+import { runtimeFailureMessage, runtimeRetryMode } from '../../lib/runtimePreview';
 
 type Props = { tab: PreviewTab; dispatch: React.Dispatch<AppAction>; workspaceRoot: string };
 
 export function RuntimeStatus({ tab, dispatch, workspaceRoot }: Props) {
   const desc = tab.descriptor as ProjectDescriptor;
+  const retryMode = tab.runtimeAction ?? runtimeRetryMode(desc);
   const [logs, setLogs] = useState<string[]>([]);
   const logsEndRef = React.useRef<HTMLDivElement>(null);
+  const inFlight = React.useRef(false);
 
   useEffect(() => {
     return desktop.preview.onLog(({ token, line }) => {
@@ -26,47 +29,41 @@ export function RuntimeStatus({ tab, dispatch, workspaceRoot }: Props) {
 
   // Auto-start static sites that already have a built index.html
   useEffect(() => {
-    if (tab.status === 'loading' && desc.staticEntry && !desc.recommendedScript) {
-      startStatic();
+    if (tab.status === 'loading' && !tab.webUrl && desc.staticEntry && !desc.recommendedScript) {
+      void run('static');
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  async function startStatic() {
-    dispatch({ type: 'preview/update', id: tab.id, patch: { status: 'starting' } });
-    const rootRel = desc.relativePath || '.';
-    const res = await desktop.preview.startStatic(rootRel, desc.token);
-    if (res.ok && res.port) {
-      const url = `http://127.0.0.1:${res.port}/`;
-      dispatch({ type: 'preview/update', id: tab.id, patch: { status: 'loading', webUrl: url, allowedPort: res.port } });
-      await desktop.preview.show(url, res.port);
-    } else {
-      dispatch({ type: 'preview/update', id: tab.id, patch: { status: 'error', error: res.error } });
-    }
-  }
-
-  async function installAndStart() {
-    dispatch({ type: 'preview/update', id: tab.id, patch: { status: 'installing' } });
+  async function run(action: 'static' | 'dev' | 'install') {
+    if (inFlight.current) return;
+    inFlight.current = true;
     setLogs([]);
-    const res = await desktop.preview.installDeps(desc.relativePath, desc.pkgManager);
-    if (!res.ok || res.canceled) {
-      dispatch({ type: 'preview/update', id: tab.id, patch: { status: 'ready' } });
-      return;
-    }
-    await startDev();
-  }
-
-  async function startDev() {
-    const script = desc.recommendedScript ?? 'dev';
-    dispatch({ type: 'preview/update', id: tab.id, patch: { status: 'starting' } });
-    setLogs([]);
-    const res = await desktop.preview.startDevServer(desc.relativePath, script, desc.pkgManager, desc.token);
-    if (res.ok && res.port) {
-      const url = `http://127.0.0.1:${res.port}/`;
-      dispatch({ type: 'preview/update', id: tab.id, patch: { status: 'loading', webUrl: url, allowedPort: res.port } });
-      await desktop.preview.show(url, res.port);
-    } else {
-      dispatch({ type: 'preview/update', id: tab.id, patch: { status: 'error', error: res.error } });
+    const update = (patch: Partial<PreviewTab>) => dispatch({ type: 'preview/update', id: tab.id, patch });
+    let mode = action;
+    update({ status: action === 'install' ? 'installing' : 'starting', runtimeAction: action, error: undefined, webUrl: undefined, allowedPort: undefined });
+    try {
+      if (action === 'install') {
+        const result = await desktop.preview.installDeps(desc.relativePath || '.', desc.pkgManager);
+        if (result.canceled) {
+          update({ status: 'ready' });
+          return;
+        }
+        if (!result.ok) throw new Error(`依赖安装失败${result.exitCode == null ? '' : `（退出码 ${result.exitCode}）`}`);
+        mode = runtimeRetryMode(desc);
+        update({ status: 'starting', runtimeAction: mode, descriptor: { ...desc, needsInstall: false, hasNodeModules: true } });
+      }
+      const result = mode === 'static'
+        ? await desktop.preview.startStatic(desc.relativePath || '.', desc.token)
+        : await desktop.preview.startDevServer(desc.relativePath || '.', desc.recommendedScript ?? 'dev', desc.pkgManager, desc.token);
+      if (!result.ok || !Number.isInteger(result.port) || !result.port || result.port < 1 || result.port > 65535) {
+        throw new Error(result.error || (mode === 'static' ? '静态预览启动失败' : '开发服务器启动失败'));
+      }
+      update({ status: 'loading', webUrl: `http://127.0.0.1:${result.port}/`, allowedPort: result.port });
+    } catch (cause) {
+      update({ status: 'error', error: runtimeFailureMessage(cause) });
+    } finally {
+      inFlight.current = false;
     }
   }
 
@@ -76,7 +73,7 @@ export function RuntimeStatus({ tab, dispatch, workspaceRoot }: Props) {
   }
 
   return (
-    <div className="runtime-status">
+    <div className="runtime-status" aria-busy={tab.status === 'starting' || tab.status === 'installing'}>
       <div className="runtime-status-header">
         <span className="runtime-name">{desc.name}</span>
         <span className="runtime-framework">{desc.framework}</span>
@@ -85,7 +82,7 @@ export function RuntimeStatus({ tab, dispatch, workspaceRoot }: Props) {
       {(tab.status === 'starting' || tab.status === 'installing') && (
         <div className="runtime-status-body">
           <Loader size={20} className="spin" />
-          <span>{tab.status === 'installing' ? '安装依赖…' : '启动开发服务器…'}</span>
+          <span>{tab.status === 'installing' ? '安装依赖…' : retryMode === 'static' ? '启动静态预览…' : '启动开发服务器…'}</span>
           {logs.length > 0 && (
             <div className="runtime-logs">
               {logs.map((line, i) => <div key={i} className="runtime-log-line">{line}</div>)}
@@ -96,10 +93,12 @@ export function RuntimeStatus({ tab, dispatch, workspaceRoot }: Props) {
       )}
 
       {tab.status === 'error' && (
-        <div className="runtime-status-body">
+        <div className="runtime-status-body" role="alert">
           <AlertCircle size={20} className="text-error" />
           <span className="text-error">{tab.error || '启动失败'}</span>
-          <button className="btn-primary" onClick={startDev}><RefreshCw size={14} /> 重试</button>
+          <button type="button" className="btn-primary" onClick={() => void run(retryMode)}>
+            <RefreshCw size={14} /> {retryMode === 'install' ? '重试安装依赖' : retryMode === 'static' ? '重试静态预览' : '重试开发服务器'}
+          </button>
         </div>
       )}
 
@@ -110,11 +109,11 @@ export function RuntimeStatus({ tab, dispatch, workspaceRoot }: Props) {
               <PackagePlus size={22} opacity={0.6} />
               <p>项目缺少 node_modules</p>
               <p className="runtime-detail">包管理器：{desc.pkgManager}</p>
-              <button className="btn-primary" onClick={installAndStart}>
+              <button type="button" className="btn-primary" onClick={() => void run('install')}>
                 <PackagePlus size={14} /> 安装依赖并运行
               </button>
               {desc.staticEntry && (
-                <button className="btn-secondary" onClick={startStatic}>
+                <button type="button" className="btn-secondary" onClick={() => void run('static')}>
                   <PlayCircle size={14} /> 仅预览构建产物
                 </button>
               )}
@@ -123,7 +122,7 @@ export function RuntimeStatus({ tab, dispatch, workspaceRoot }: Props) {
             <>
               <PlayCircle size={22} opacity={0.6} />
               <p>Web 应用：{desc.recommendedScript ? `npm run ${desc.recommendedScript}` : '静态站点'}</p>
-              <button className="btn-primary" onClick={desc.recommendedScript ? startDev : startStatic}>
+              <button type="button" className="btn-primary" onClick={() => void run(runtimeRetryMode(desc))}>
                 <PlayCircle size={14} /> 运行
               </button>
             </>

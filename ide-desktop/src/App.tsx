@@ -67,6 +67,7 @@ import type { MentionItem } from './components/MentionPicker';
 import { terminalMentionContext } from './lib/terminalOutput';
 import { composerDraftScope, createComposerDraftStore, type ComposerSubmission } from './lib/composerDraft';
 import type { ChatItem, ReasoningEffort, SessionMeta, ThemeMode, ToolScope } from './types';
+import { applyToolScopeChange, parseToolScopeEvent, recordToolScopeResolution } from './lib/toolScope';
 import { normalizePetSettings, readPetSettings, writePetSettings, type PetSettings } from './lib/pet';
 
 type MainView = 'newtab' | 'chat' | 'files' | 'search' | 'snippets' | 'bookmarks' | 'history' | 'stats' | 'git' | 'automation' | 'settings' | 'editor' | 'quality' | 'computer' | 'memory';
@@ -221,6 +222,7 @@ export default function App() {
   const diskMtimes = useRef<Map<string, number>>(new Map());
   // Deferred bridge restart: set when the user switches model mid-turn.
   const pendingRestartRef = useRef(new Set<string>());
+  const inspectingProjects = useRef(new Set<string>());
   const switchingSessionRef = useRef(false);
   const switchSequenceRef = useRef(0);
   const approvingRequests = useRef(new Set<string>());
@@ -308,6 +310,11 @@ export default function App() {
         pauseQueue(sessionId);
         dispatch({ type: 'queue/restore', messages: returnedQueueMessages(event, sessionId) });
       }
+      // What scope the turn actually ran with. Kept out of the chat transcript
+      // (the reducer has no row for it) and stored per session in the scope
+      // store the picker reads; a repeated value is dropped there.
+      const scopeResolution = parseToolScopeEvent(event);
+      if (scopeResolution) recordToolScopeResolution(scopeResolution);
       dispatch({ type: 'agent/event', event });
       if (event.type === 'turn_done') setPetSignal({ kind: event.status === 'error' ? 'failed' : 'done', nonce: Date.now() });
       else if (event.type === 'error') setPetSignal({ kind: 'failed', nonce: Date.now() });
@@ -782,6 +789,33 @@ export default function App() {
   }
 
   // Editor handlers
+  async function handlePreviewProject() {
+    const root = stateRef.current.workspaceRoot;
+    const sequence = switchSequenceRef.current;
+    const key = `${sequence}:${root}`;
+    if (inspectingProjects.current.has(key)) return;
+    inspectingProjects.current.add(key);
+    try {
+      const descriptor = await desktop.preview.inspectProject('.');
+      if (root !== stateRef.current.workspaceRoot || sequence !== switchSequenceRef.current) return;
+      if (!descriptor || (!descriptor.recommendedScript && !descriptor.staticEntry)) {
+        appNotice('没有找到 Web 预览入口', '工作区需要 index.html、构建产物，或 package.json 中的 dev/start/preview/serve 脚本。', 'info');
+        return;
+      }
+      const id = `project-${descriptor.relativePath || '.'}`;
+      closeOtherPanels(null);
+      if (stateRef.current.preview.tabs.some((tab) => tab.id === id)) {
+        dispatch({ type: 'preview/activate', id });
+      } else {
+        dispatch({ type: 'preview/open', tab: { id, title: descriptor.name, kind: 'web', descriptor, status: 'ready', zoom: 1, fitWidth: true } });
+      }
+    } catch (error) {
+      if (root === stateRef.current.workspaceRoot && sequence === switchSequenceRef.current) appNotice('无法预览项目', cleanIpcError(error), 'error');
+    } finally {
+      inspectingProjects.current.delete(key);
+    }
+  }
+
   function detectLanguage(path: string): string {
     const ext = path.split('.').pop()?.toLowerCase();
     const languageMap: Record<string, string> = {
@@ -1068,9 +1102,22 @@ export default function App() {
 
   async function setToolScope(toolScope: ToolScope) {
     if (!state.settings) return;
-    await saveSettings({ preferences: { toolScope } });
-    if (stateRef.current.agentStatus !== 'offline') {
-      await desktop.agent.setToolScope(toolScope, stateRef.current.activeSessionId ?? undefined);
+    const outcome = await applyToolScopeChange(toolScope, {
+      persist: (value) => saveSettings({ preferences: { toolScope: value } }),
+      applyLive: (value) => desktop.agent.setToolScope(value, stateRef.current.activeSessionId ?? undefined),
+      bridgeRunning: stateRef.current.agentStatus !== 'offline',
+    });
+    if (!outcome.ok) {
+      // 持久化失败：选择根本没生效，直接告诉用户重来一次。
+      // 下发失败：设置已保存，重启后会恢复；当前子进程仍是旧档位，下一轮的
+      // tool_scope_resolved 会在菜单里显示实际生效值，所以这里只提示不一致。
+      const detail = outcome.error instanceof Error ? outcome.error.message : String(outcome.error);
+      dispatch({ type: 'agent/event', event: {
+        type: 'error',
+        message: outcome.stage === 'persist'
+          ? `保存工具仓库设置失败：${detail}`
+          : `已保存工具仓库设置，但当前会话未收到切换（${detail}），重启会话后生效。`,
+      } });
     }
   }
 
@@ -1486,84 +1533,107 @@ export default function App() {
     }
   }
 
+  // Chinese verb for each Rail/session action that can reject, so the error
+  // line says which operation failed instead of echoing the raw action id.
+  const convoActionLabel: Record<string, string> = {
+    'open-chat': '打开会话',
+    remove: '删除会话',
+    archive: '归档会话',
+    rename: '重命名会话',
+    pin: '置顶会话',
+    reveal: '显示会话位置',
+    'copy-id': '复制会话 ID',
+    'copy-cwd': '复制工作目录',
+    'copy-deeplink': '复制会话链接',
+  };
+
   async function handleConvoAction(action: string, sessionId: string) {
     const meta = sessions.find((s) => s.id === sessionId);
-    switch (action) {
-      case 'open-chat':
-        await openSession(sessionId);
-        return;
-      case 'fork-chat': {
-        // Branch the conversation: a new session that inherits the whole
-        // transcript, leaving the source untouched. Then open the branch, so
-        // the user lands in the copy rather than wondering where it went.
-        try {
-          const forked = await desktop.sessions.fork(sessionId);
+    // Rail calls this without awaiting (Rail.tsx), so an uncaught rejection
+    // here is a silent no-op for the user. Every write below goes through this
+    // one catch: it reports which action failed on the existing agent error
+    // channel instead of leaving an unhandled promise rejection behind.
+    try {
+      switch (action) {
+        case 'open-chat':
+          await openSession(sessionId);
+          return;
+        case 'fork-chat': {
+          // Branch the conversation: a new session that inherits the whole
+          // transcript, leaving the source untouched. Then open the branch, so
+          // the user lands in the copy rather than wondering where it went.
+          try {
+            const forked = await desktop.sessions.fork(sessionId);
+            refreshSessions();
+            await openSession(forked.id);
+          } catch {
+            dispatch({ type: 'agent/event', event: { type: 'error', message: '分叉失败：无法读取该会话' } });
+          }
+          return;
+        }
+        case 'export-md': {
+          // Iteration 14: export any listed session — load its record through
+          // the same converter the open flow uses, then share the serializer.
+          try {
+            const record = await desktop.sessions.load(sessionId);
+            const markdown = transcriptToMarkdown(sessionToChat(record), {
+              // Not the disambiguated label: a timestamp added to tell two
+              // same-named chats apart does not belong in the exported document.
+              title: meta?.baseTitle ?? meta?.title,
+              workspaceRoot: stateRef.current.workspaceRoot,
+            });
+            await desktop.clipboard.write(markdown);
+          } catch {
+            dispatch({ type: 'agent/event', event: { type: 'error', message: '导出失败：无法读取会话记录' } });
+          }
+          return;
+        }
+        case 'remove':
+          await desktop.sessions.delete(sessionId);
+          void desktop.tags.remove(sessionId).catch(() => undefined); // best-effort sidecar cleanup
+          if (stateRef.current.activeSessionId === sessionId) dispatch({ type: 'chat/clear' });
           refreshSessions();
-          await openSession(forked.id);
-        } catch {
-          dispatch({ type: 'agent/event', event: { type: 'error', message: '分叉失败：无法读取该会话' } });
+          return;
+        case 'archive':
+          await desktop.sessions.archive(sessionId, true);
+          void desktop.tags.remove(sessionId).catch(() => undefined); // archived sessions leave the visible list
+          if (stateRef.current.activeSessionId === sessionId) dispatch({ type: 'chat/clear' });
+          refreshSessions();
+          return;
+        case 'rename': {
+          // sessionId may carry "id::newTitle" from the inline Rail rename
+          const sep = sessionId.indexOf('::');
+          if (sep !== -1) {
+            const id = sessionId.slice(0, sep);
+            const title = sessionId.slice(sep + 2);
+            if (title.trim()) { await desktop.sessions.rename(id, title.trim()); refreshSessions(); }
+          }
+          return;
         }
-        return;
+        case 'pin':
+          await desktop.sessions.pin(sessionId, !(meta?.pinned));
+          refreshSessions();
+          return;
+        case 'reveal':
+          await desktop.sessions.reveal(sessionId);
+          return;
+        case 'copy-id':
+          await desktop.clipboard.write(sessionId);
+          return;
+        case 'copy-cwd':
+          await desktop.clipboard.write(stateRef.current.workspaceRoot);
+          return;
+        case 'copy-deeplink':
+          await desktop.clipboard.write(`yoycode://session/${sessionId}`);
+          return;
+        default:
+          // move / continue-worktree / open-window need multi-window / git
+          // backends that don't exist yet; surface an honest note.
+          dispatch({ type: 'agent/event', event: { type: 'assistant_message', text: `该操作（${action}）尚未接入。` } });
       }
-      case 'export-md': {
-        // Iteration 14: export any listed session — load its record through
-        // the same converter the open flow uses, then share the serializer.
-        try {
-          const record = await desktop.sessions.load(sessionId);
-          const markdown = transcriptToMarkdown(sessionToChat(record), {
-            // Not the disambiguated label: a timestamp added to tell two
-            // same-named chats apart does not belong in the exported document.
-            title: meta?.baseTitle ?? meta?.title,
-            workspaceRoot: stateRef.current.workspaceRoot,
-          });
-          await desktop.clipboard.write(markdown);
-        } catch {
-          dispatch({ type: 'agent/event', event: { type: 'error', message: '导出失败：无法读取会话记录' } });
-        }
-        return;
-      }
-      case 'remove':
-        await desktop.sessions.delete(sessionId);
-        void desktop.tags.remove(sessionId).catch(() => undefined); // best-effort sidecar cleanup
-        if (stateRef.current.activeSessionId === sessionId) dispatch({ type: 'chat/clear' });
-        refreshSessions();
-        return;
-      case 'archive':
-        await desktop.sessions.archive(sessionId, true);
-        void desktop.tags.remove(sessionId).catch(() => undefined); // archived sessions leave the visible list
-        if (stateRef.current.activeSessionId === sessionId) dispatch({ type: 'chat/clear' });
-        refreshSessions();
-        return;
-      case 'rename': {
-        // sessionId may carry "id::newTitle" from the inline Rail rename
-        const sep = sessionId.indexOf('::');
-        if (sep !== -1) {
-          const id = sessionId.slice(0, sep);
-          const title = sessionId.slice(sep + 2);
-          if (title.trim()) { await desktop.sessions.rename(id, title.trim()); refreshSessions(); }
-        }
-        return;
-      }
-      case 'pin':
-        await desktop.sessions.pin(sessionId, !(meta?.pinned));
-        refreshSessions();
-        return;
-      case 'reveal':
-        await desktop.sessions.reveal(sessionId);
-        return;
-      case 'copy-id':
-        await desktop.clipboard.write(sessionId);
-        return;
-      case 'copy-cwd':
-        await desktop.clipboard.write(stateRef.current.workspaceRoot);
-        return;
-      case 'copy-deeplink':
-        await desktop.clipboard.write(`yoycode://session/${sessionId}`);
-        return;
-      default:
-        // move / continue-worktree / open-window need multi-window / git
-        // backends that don't exist yet; surface an honest note.
-        dispatch({ type: 'agent/event', event: { type: 'assistant_message', text: `该操作（${action}）尚未接入。` } });
+    } catch (error) {
+      const label = convoActionLabel[action] ?? `处理会话操作（${action}）`;
+      dispatch({ type: 'agent/event', event: { type: 'error', message: `${label}失败：${cleanIpcError(error)}` } });
     }
   }
 
@@ -1848,7 +1918,7 @@ export default function App() {
 
         {mainView === 'files' && (
           <div className="secondary">
-            <FileTree tree={state.tree} workspaceRoot={state.workspaceRoot} onOpenFile={handleOpenFile} />
+            <FileTree tree={state.tree} workspaceRoot={state.workspaceRoot} onOpenFile={handleOpenFile} onPreviewProject={() => void handlePreviewProject()} />
           </div>
         )}
 
@@ -1917,6 +1987,7 @@ export default function App() {
               <button onClick={() => setQualityOverlay('refactor')}>重构</button>
             </div>
             <QualityDashboard
+              workspaceRoot={state.workspaceRoot}
               visible
               onClose={() => setMainView('chat')}
               onOpenFile={handleOpenFileAtLine}
@@ -1926,6 +1997,7 @@ export default function App() {
 
         {/* Quality sub-panels: overlay layers above any main view. */}
         <CodeReviewPanel
+          workspaceRoot={state.workspaceRoot}
           visible={qualityOverlay === 'review'}
           onClose={() => setQualityOverlay(null)}
           file={activeFile ?? undefined}
@@ -1933,17 +2005,20 @@ export default function App() {
           onOpenFile={handleOpenFileAtLine}
         />
         <CoveragePanel
+          workspaceRoot={state.workspaceRoot}
           visible={qualityOverlay === 'coverage'}
           onClose={() => setQualityOverlay(null)}
           onOpenFile={handleOpenFileAtLine}
           onAskAgent={(text) => { setQualityOverlay(null); setMainView('chat'); setPrefill({ text, nonce: Date.now() }); }}
         />
         <PerformancePanel
+          workspaceRoot={state.workspaceRoot}
           visible={qualityOverlay === 'performance'}
           onClose={() => setQualityOverlay(null)}
           file={activeFile ?? undefined}
         />
         <RefactorPanel
+          workspaceRoot={state.workspaceRoot}
           visible={qualityOverlay === 'refactor'}
           onClose={() => setQualityOverlay(null)}
           selectedCode={selectedCode ?? undefined}

@@ -70,7 +70,16 @@ export function ComputerSettings({ prefs, savePref }: { prefs: Prefs; savePref: 
   }, []);
 
   function extStatus(browser: 'chrome' | 'edge'): ReactNode {
-    if (extensionState === null) return <><span className="status-dot status-dot-off" />检测中…</>;
+    // The check is async, so this line is the only thing on screen between the
+    // page mounting and the answer arriving. Wrap it in a live region so the
+    // wait is spoken; the settled states are plain text and are read in place.
+    if (extensionState === null) {
+      return (
+        <span role="status" aria-live="polite">
+          <span className="status-dot status-dot-off" />检测中…
+        </span>
+      );
+    }
     const installed = extensionState.extensions.some((e) => e.browser === browser);
     return installed
       ? <><span className="status-dot status-dot-on" style={{ background: 'var(--ok)' }} />扩展已安装</>

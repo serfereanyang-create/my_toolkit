@@ -11,7 +11,8 @@
 import React, { useId, useState, useEffect } from 'react';
 import { AlertCircle, CheckCircle2, ChevronDown, ChevronRight, Circle, FileWarning, Gauge, LoaderCircle, X } from 'lucide-react';
 import { desktop } from '../lib/ipc';
-import { useQualityRevision } from '../lib/qualityRevision';
+import { getWorkspaceRevision, useQualityRevision } from '../lib/qualityRevision';
+import { useAnalysisRequest } from '../lib/useAnalysisRequest';
 
 /**
  * 质量工具网关：read-only 分析工具经由主进程 allowlist 调用 CLI 无头模式。
@@ -24,6 +25,7 @@ async function invokeTool(name: string, input: unknown, revision?: string): Prom
 }
 
 interface CoveragePanelProps {
+  workspaceRoot?: string;
   visible: boolean;
   onClose: () => void;
   onOpenFile?: (path: string, line?: number) => void;
@@ -68,48 +70,62 @@ export const CoveragePanel: React.FC<CoveragePanelProps> = ({
   onClose,
   onOpenFile,
   onAskAgent,
+  workspaceRoot,
 }) => {
-  const [loading, setLoading] = useState(false);
   const [coverage, setCoverage] = useState<ProjectCoverage | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [pattern, setPattern] = useState('src/**/*.{ts,tsx}');
   const [lcovFile, setLcovFile] = useState('');
   const [expandedFile, setExpandedFile] = useState<string | null>(null);
   const [gateThresholds] = useState({ line: 80, branch: 70, func: 80 });
+  const scope = JSON.stringify([workspaceRoot, pattern, lcovFile]);
+  const { begin, isCurrent, finish, loading } = useAnalysisRequest(scope, visible);
   // 输入框的 <label> 只写在旁边、没有 htmlFor：屏幕阅读器读到的是一个没有名字的
   // 文本框（占位符不参与可访问名）。两个输入框各绑一条。
   const uid = useId();
   // Workspace revision guard: flag results as stale once the workspace moves on.
-  const { capture, current, stale } = useQualityRevision(visible && !loading);
+  const { capture, stale, revisionError } = useQualityRevision(visible && !loading);
 
   const handleAnalyze = async () => {
-    setLoading(true);
+    const request = begin();
+    if (!request) return;
     setError(null);
+    setCoverage(null);
 
     try {
+      const revision = await getWorkspaceRevision();
+      if (!isCurrent(request)) return;
       const response = await invokeTool('analyze_coverage', {
         pattern,
         lcovFile: lcovFile || undefined,
-      }, current?.label);
+      }, revision.available ? revision.label : undefined);
 
+      if (!isCurrent(request)) return;
       if (response.ok) {
         setCoverage(response.data);
       } else {
         setError(response.output);
       }
-      await capture();
+      await capture(() => isCurrent(request), revision);
     } catch (err) {
+      if (!isCurrent(request)) return;
       setError(err instanceof Error ? err.message : String(err));
     } finally {
-      setLoading(false);
+      finish(request);
     }
   };
+
+  useEffect(() => {
+    setCoverage(null);
+    setError(null);
+    setExpandedFile(null);
+  }, [scope, visible]);
   
   useEffect(() => {
-    if (visible && !coverage) {
-      handleAnalyze();
+    if (visible) {
+      void handleAnalyze();
     }
-  }, [visible]);
+  }, [visible, workspaceRoot]);
   
   // Two ramps off the same thresholds, because a bar fill and a label have
   // different contrast floors. The accents measure 3.00:1 (--warn) to 4.41:1
@@ -165,9 +181,9 @@ export const CoveragePanel: React.FC<CoveragePanelProps> = ({
           <h2>测试覆盖率</h2>
           <button onClick={onClose} className="close-btn" aria-label="关闭覆盖率面板"><X size={16} /></button>
         </div>
-        {stale && (
-          <div className="quality-stale-banner">
-            <span>工作区在分析后已变更，覆盖率结果可能过期。</span>
+        {(stale || revisionError) && (
+          <div className="quality-stale-banner" role="status">
+            <span>{revisionError ? `无法确认结果是否过期：${revisionError}` : '工作区在分析后已变更，覆盖率结果可能过期。'}</span>
             <button onClick={handleAnalyze} disabled={loading}>重新分析</button>
           </div>
         )}

@@ -8,9 +8,10 @@
  * - 一键修复建议
  */
 
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect } from 'react';
 import { AlertCircle, BarChart3, CheckCircle2, Lightbulb, ListChecks, LoaderCircle, X } from 'lucide-react';
 import { desktop } from '../lib/ipc';
+import { useAnalysisRequest } from '../lib/useAnalysisRequest';
 
 /**
  * 质量工具网关：read-only 分析工具经由主进程 allowlist 调用 CLI 无头模式。
@@ -27,6 +28,7 @@ interface CodeReviewPanelProps {
   onClose: () => void;
   file?: string;
   code?: string;
+  workspaceRoot?: string;
   onOpenFile?: (path: string, line?: number) => void;
 }
 
@@ -53,11 +55,14 @@ export const CodeReviewPanel: React.FC<CodeReviewPanelProps> = ({
   onClose,
   file,
   code,
+  workspaceRoot,
   onOpenFile,
 }) => {
-  const [loading, setLoading] = useState(false);
-  const [result, setResult] = useState<ReviewResult | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [reviewState, setReviewState] = useState<{
+    scope: string;
+    result: ReviewResult | null;
+    error: string | null;
+  } | null>(null);
   const [selectedCategories, setSelectedCategories] = useState<string[]>([
     'security',
     'performance',
@@ -67,14 +72,17 @@ export const CodeReviewPanel: React.FC<CodeReviewPanelProps> = ({
     'best-practice',
   ]);
   const [includeStaticAnalysis, setIncludeStaticAnalysis] = useState(true);
-  const requestIdRef = useRef(0);
+  const scope = JSON.stringify([workspaceRoot, file, code, selectedCategories, includeStaticAnalysis]);
+  const { begin, isCurrent, finish, loading } = useAnalysisRequest(scope, visible);
+  const result = reviewState?.scope === scope ? reviewState.result : null;
+  const error = reviewState?.scope === scope ? reviewState.error : null;
   
   const handleReview = async () => {
     if (!file && !code) return;
-    const requestId = ++requestIdRef.current;
+    const request = begin();
+    if (!request) return;
     
-    setLoading(true);
-    setError(null);
+    setReviewState(null);
     
     try {
       const response = await invokeTool('review_code', {
@@ -84,31 +92,27 @@ export const CodeReviewPanel: React.FC<CodeReviewPanelProps> = ({
         includeStaticAnalysis,
       });
       
-      if (requestId !== requestIdRef.current) return;
+      if (!isCurrent(request)) return;
       if (response.ok) {
-        setResult(response.data);
+        setReviewState({ scope, result: response.data, error: null });
       } else {
-        setError(response.output);
+        setReviewState({ scope, result: null, error: response.output });
       }
     } catch (err) {
-      if (requestId !== requestIdRef.current) return;
-      setError(err instanceof Error ? err.message : String(err));
+      if (!isCurrent(request)) return;
+      setReviewState({ scope, result: null, error: err instanceof Error ? err.message : String(err) });
     } finally {
-      if (requestId === requestIdRef.current) setLoading(false);
+      finish(request);
     }
   };
   
   useEffect(() => {
-    if (!visible) {
-      requestIdRef.current += 1;
-      setLoading(false);
-      return;
-    }
-    setResult(null);
-    setError(null);
-    if (file || code) void handleReview();
-    return () => { requestIdRef.current += 1; };
-  }, [visible, file, code]);
+    setReviewState(null);
+  }, [scope, visible]);
+
+  useEffect(() => {
+    if (visible && (file || code)) void handleReview();
+  }, [visible, workspaceRoot, file, code]);
   
   const getSeverityIcon = (severity: string) => {
     switch (severity) {

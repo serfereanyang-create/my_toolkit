@@ -1,5 +1,6 @@
 'use strict';
 require('./lib/probe-guard.cjs');
+require('./lib/require-fresh-dist.cjs');
 
 const electron = require('electron');
 const { app } = electron;

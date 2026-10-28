@@ -28,7 +28,7 @@ const ERR = "无法读取 .aicode/skills：EACCES: permission denied, open 'C:/w
 const never = <T,>() => new Promise<T>(() => {});
 
 function revisionOf() {
-  return { branch: 'main', head: 'abc1234', dirtyCount: 0, label: 'main@abc1234@0' };
+  return { available: true, branch: 'main', head: 'abc1234', dirtyCount: 0, label: 'main@abc1234@0' };
 }
 
 const gitMock = {
@@ -78,6 +78,7 @@ const memoryData = {
 };
 
 const qualityMock = {
+  revision: async () => revisionOf(),
   latest: async () => ({ result: { data: null } }),
   invoke: async (name: string) => {
     if (mode === 'loading') return never();
