@@ -153,3 +153,113 @@ test('predictCacheHitRate weights a turn by the whole prompt it read', () => {
   assert.equal(result.samples, 3);
   assert.ok(result.predicted > 0.9, `expected the megaturn to dominate, got ${result.predicted}`);
 });
+
+/*
+ * Auto-compaction spend.
+ *
+ * The CLI records compaction in its own block because that call bypasses the
+ * turn loop. A turn that spent nothing but a summarization therefore arrives as
+ * `inputTokens: 0, outputTokens: 0` plus an `autoCompact` block. Before this,
+ * parseEntries dropped exactly those rows — so the single largest request a
+ * session makes (the packed full history) was invisible in the usage page.
+ */
+const compactLine = (overrides = {}) => JSON.stringify({
+  ts: iso(0),
+  model: 'gpt-5.5',
+  provider: 'openai',
+  inputTokens: 0,
+  outputTokens: 0,
+  autoCompact: { calls: 1, inputTokens: 900, outputTokens: 40, outcome: 'completed' },
+  ...overrides,
+});
+
+test('a compaction-only turn is not dropped, and its tokens count', () => {
+  const entries = parseEntries(compactLine());
+  assert.equal(entries.length, 1);
+  assert.equal(entries[0].input, 900);
+  assert.equal(entries[0].output, 40);
+  assert.deepEqual(entries[0].autoCompact, { calls: 1, input: 900, output: 40 });
+});
+
+test('compaction tokens are added to, not substituted for, main-loop tokens', () => {
+  const entries = parseEntries(compactLine({ inputTokens: 100, outputTokens: 10 }));
+  assert.equal(entries[0].input, 1000);
+  assert.equal(entries[0].output, 50);
+});
+
+test('an ordinary turn carries no autoCompact field (old ledger rows unchanged)', () => {
+  const entries = parseEntries(JSON.stringify({
+    ts: iso(0), model: 'a', provider: 'p', inputTokens: 10, outputTokens: 5,
+  }));
+  assert.equal(entries[0].input, 10);
+  assert.equal(entries[0].autoCompact, undefined);
+});
+
+test('an all-zero compaction block is still skipped', () => {
+  // `calls: 0` means "compaction was attempted and never fired", which is not
+  // spend and must not create a phantom row.
+  const entries = parseEntries(JSON.stringify({
+    ts: iso(0), model: 'a', provider: 'p', inputTokens: 0, outputTokens: 0,
+    autoCompact: { calls: 0, inputTokens: 0, outputTokens: 0, outcome: 'failed' },
+  }));
+  assert.equal(entries.length, 0);
+});
+
+test('a junk autoCompact block cannot corrupt the totals', () => {
+  const entries = parseEntries(JSON.stringify({
+    ts: iso(0), model: 'a', provider: 'p', inputTokens: 7, outputTokens: 3,
+    autoCompact: { calls: 'lots', inputTokens: -5, outputTokens: 'many' },
+  }));
+  assert.equal(entries.length, 1);
+  assert.equal(entries[0].input, 7, 'negative / non-numeric values contribute nothing');
+  assert.equal(entries[0].output, 3);
+});
+
+test('summarize includes compaction spend in the model and day totals', () => {
+  const entries = parseEntries(compactLine());
+  const summary = summarize(entries, 7);
+  assert.equal(summary.totals.input, 900);
+  assert.equal(summary.totals.output, 40);
+  assert.equal(summary.totals.tokens, 940);
+  const model = summary.models.find((m) => m.model === 'gpt-5.5');
+  assert.ok(model, 'the model that paid for the summary is in the breakdown');
+  assert.equal(model.input, 900);
+});
+
+test('randomized: parseEntries totals always equal the sum of finite non-negative parts', () => {
+  // Deterministic PRNG (mulberry32) so a failure is reproducible.
+  let seed = 0x1a2b3c4d;
+  const random = () => {
+    seed = (seed + 0x6d2b79f5) >>> 0;
+    let t = seed;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+  const pick = () => Math.floor(random() * 5000);
+  const maybeJunk = (value) => (random() < 0.15 ? -value : value);
+
+  for (let trial = 0; trial < 200; trial++) {
+    const mainIn = random() < 0.4 ? 0 : pick();
+    const mainOut = random() < 0.4 ? 0 : pick();
+    const hasCompact = random() < 0.5;
+    const cIn = hasCompact ? maybeJunk(pick()) : 0;
+    const cOut = hasCompact ? maybeJunk(pick()) : 0;
+    const calls = hasCompact ? 1 + Math.floor(random() * 3) : 0;
+    const row = {
+      ts: iso(0), model: 'm', provider: 'p',
+      inputTokens: mainIn, outputTokens: mainOut,
+      ...(hasCompact ? { autoCompact: { calls, inputTokens: cIn, outputTokens: cOut, outcome: 'completed' } } : {}),
+    };
+    const entries = parseEntries(JSON.stringify(row));
+    const expectedIn = mainIn + Math.max(0, cIn);
+    const expectedOut = mainOut + Math.max(0, cOut);
+    if (expectedIn === 0 && expectedOut === 0) {
+      assert.equal(entries.length, 0, `trial ${trial}: an empty row must be skipped`);
+      continue;
+    }
+    assert.equal(entries.length, 1, `trial ${trial}: real spend must be kept`);
+    assert.equal(entries[0].input, expectedIn, `trial ${trial}: input`);
+    assert.equal(entries[0].output, expectedOut, `trial ${trial}: output`);
+  }
+});

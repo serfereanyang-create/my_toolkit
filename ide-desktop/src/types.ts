@@ -2,6 +2,39 @@ export type ProviderType = 'mock' | 'openai' | 'anthropic' | 'custom';
 export type ApprovalMode = 'ask' | 'auto' | 'plan' | 'deny';
 export type ReasoningEffort = 'auto' | 'off' | 'low' | 'medium' | 'high' | 'max';
 export type ToolScope = 'auto' | 'compact' | 'standard' | 'full';
+/** The three scopes that actually select a tool surface (`auto` is a request). */
+export type ResolvedToolScope = 'compact' | 'standard' | 'full';
+/**
+ * The CLI's `tool_scope_resolved` event: the scope a turn actually ran with.
+ * Field names are the cross-repo contract — see lib/toolScope.ts.
+ */
+/**
+ * Why the effective scope is what it is. Mirrors the CLI's `ToolScopeReason`.
+ *
+ * The picker already knows *what* is in force; without this it cannot say why,
+ * and the widen-only floor is the confusing case — the agent has more tools
+ * than the pick implies and the honest answer is "an earlier turn already
+ * widened this session", not "the task is complex".
+ */
+export type ToolScopeReason = 'explicit' | 'task-board' | 'reasoning' | 'complexity' | 'floor';
+export type ToolScopeResolvedEvent = {
+  type: 'tool_scope_resolved';
+  sessionId: string;
+  toolScope: ResolvedToolScope;
+  requested: ToolScope;
+  resolution: 'explicit' | 'auto';
+  reason: ToolScopeReason;
+  at: number;
+};
+/** A parsed resolution: `effective` is the wire's `toolScope`, renamed for use. */
+export type ToolScopeResolution = {
+  sessionId: string;
+  effective: ResolvedToolScope;
+  requested: ToolScope;
+  resolution: 'explicit' | 'auto';
+  reason: ToolScopeReason;
+  at: number;
+};
 /**
  * How readily the agent hands work to a sub-agent. Mirrors the CLI's
  * DelegationLevel; the strings must match or the CLI's arg parser rejects them.
@@ -558,6 +591,7 @@ export type PreviewTab = {
   allowedPort?: number;
   status: 'loading' | 'ready' | 'error' | 'installing' | 'starting';
   error?: string;
+  runtimeAction?: 'static' | 'dev' | 'install';
   zoom: number;
   /** Navigation availability for web previews */
   canGoBack?: boolean;

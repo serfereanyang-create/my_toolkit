@@ -483,6 +483,7 @@ type ZCodeDesktopApi = {
    * the main-process allowlist. Write-risk tools are refused on both sides.
    */
   quality: {
+    revision(): Promise<import('./qualityRevision').WorkspaceRevision>;
     invoke(toolName: string, input?: Record<string, unknown>, revision?: string): Promise<{ ok: boolean; output?: string; data?: unknown; error?: string }>;
     listTools(): Promise<{ ok: boolean; tools: string[] }>;
     /** 最近一次持久化的质量记录（.aicode/quality/<tool>/latest.json）。 */
@@ -878,6 +879,13 @@ export type UsageRecord = {
   boardId?: string;
   taskId?: string;
   durationMs?: number;
+  /**
+   * 本 turn 里自动上下文压缩的支出（已包含在 input/output 合计中）。
+   *
+   * 自动压缩不走 CLI 的 turn 循环，是单独计费的；只有确实触发过压缩的 turn
+   * 才有这个字段。列表里用来说明「这一轮为什么特别贵」。
+   */
+  autoCompact?: { calls: number; input: number; output: number };
 };
 
 export type UsageRecordsResult = {

@@ -337,7 +337,7 @@ export function UsageSettings({ activeProviderId }: { activeProviderId?: string 
               {view === 'summary' ? (
                 <CostTable summary={hourly!} settings={settings} colorByModel={hourlyColorByModel} activeProviderId={activeProviderId} />
               ) : loadingRecords ? (
-                <div className="usage-loading" style={{ padding: '40px', textAlign: 'center', color: 'var(--fg-muted)' }}>
+                <div className="usage-loading" role="status" aria-live="polite" style={{ padding: '40px', textAlign: 'center', color: 'var(--fg-muted)' }}>
                   加载详细记录中...
                 </div>
               ) : recordsError ? (
@@ -1247,7 +1247,15 @@ function DetailedRecordsTable({
                   <td className="num">{formatTokens(record.output)}</td>
                   <td className="num">{formatTokens(record.cacheRead)}</td>
                   <td className="num">{formatTokens(record.cacheCreation)}</td>
-                  <td className="num">{formatTokens(record.total)}</td>
+                  <td className="num">
+                    {formatTokens(record.total)}
+                    {record.autoCompact ? (
+                      <span
+                        className="usage-mode-badge usage-auto-compact-badge"
+                        title={`本轮含自动上下文压缩 ${record.autoCompact.calls} 次：输入 ${formatTokens(record.autoCompact.input)} / 输出 ${formatTokens(record.autoCompact.output)}（已计入上面的合计）`}
+                      >压缩</span>
+                    ) : null}
+                  </td>
                   <td>{record.reasoningEffort
                     ? <span className="usage-mode-badge">{record.reasoningEffort}</span>
                     : <span style={{ color: 'var(--fg-dim)' }}>—</span>

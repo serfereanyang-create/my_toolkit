@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { Search, X } from 'lucide-react';
+import { useModalFocus } from '../lib/useModalFocus';
+import { filterCommands, pageStep, resolveKey } from '../lib/slashMenuKeyboard';
 
 export type SlashCommand = {
   command: string;
@@ -131,21 +133,53 @@ export function SlashCommandMenu({ onPick, onClose, initialQuery = '' }: {
   const [activeIndex, setActiveIndex] = useState(0);
   const [size, setSize] = useState({ w: 680, h: 520 });
   const listRef   = useRef<HTMLDivElement>(null);
-  const panelRef  = useRef<HTMLDivElement>(null);
+  const searchRef = useRef<HTMLInputElement>(null);
   const resizeRef = useRef<{ edge: string; startX: number; startY: number; startW: number; startH: number } | null>(null);
-  const lower = search.toLowerCase();
 
-  const visibleItems = lower
-    ? ORDERED_COMMANDS.filter(
-        (cmd) =>
-          cmd.command.toLowerCase().includes(lower) ||
-          cmd.description.toLowerCase().includes(lower),
-      )
-    : ORDERED_COMMANDS;
-
-  const filtered = lower ? visibleItems : null;
+  const visibleItems = filterCommands(ORDERED_COMMANDS, search);
+  const filtered = search.trim() ? visibleItems : null;
 
   useEffect(() => { setActiveIndex(0); }, [search]);
+
+  /* The dialog is `aria-modal`, so it has to trap Tab. Before this it did not:
+     Tab was swallowed by the panel's own keydown handler and re-purposed as
+     "page down", which meant the only ways out were the mouse or Escape. The
+     hook also owns Escape and puts focus back on the composer on unmount.
+     `identity` is fixed because there is only ever one menu. */
+  /* The dialog is `aria-modal`, so it has to trap Tab. Before this it did not:
+     Tab was swallowed by the panel's own keydown handler and re-purposed as
+     "page down", so the only ways out were the mouse or Escape. The hook also
+     owns Escape and puts focus back on the composer on unmount. `identity` is
+     fixed because there is only ever one menu. */
+  const dialogRef = useModalFocus(true, searchRef, { identity: 'slash-menu', onEscape: onClose }) as React.RefObject<HTMLDivElement>;
+
+  /* Page size from the list's real height and the measured row height, rather
+     than the hardcoded 5 rows this used to jump. Both are 0 before the first
+     layout pass; `pageStep` falls back to 5 in that case. */
+  function currentPageSize(): number {
+    const list = listRef.current;
+    const row = list?.querySelector<HTMLElement>('[data-idx]');
+    return pageStep(list?.clientHeight ?? 0, row?.offsetHeight ?? 0);
+  }
+
+  function handleKeyDown(e: React.KeyboardEvent) {
+    // An IME candidate window owns the arrow/Enter keys while it is open.
+    // Without this guard, composing a Chinese filter string jumped the
+    // highlight on every keystroke.
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+    const action = resolveKey({
+      key: e.key,
+      index: activeIndex,
+      length: visibleItems.length,
+      pageSize: currentPageSize(),
+    });
+    if (action.type === 'pass') return;
+    e.preventDefault();
+    if (action.type === 'close') { onClose(); return; }
+    if (action.type === 'move') { setActiveIndex(action.index); return; }
+    onPick(visibleItems[action.index].command);
+    onClose();
+  }
 
   /* Hand focus back to whoever opened the menu (the composer textarea) when it
      closes. Without this, Escape dropped keyboard users on <body>, i.e. at the
@@ -160,9 +194,10 @@ export function SlashCommandMenu({ onPick, onClose, initialQuery = '' }: {
       : null);
   useEffect(() => () => {
     const current = document.activeElement;
-    const lost = !current || current === document.body || panelRef.current?.contains(current) === true;
-    if (opener?.isConnected && lost) opener.focus();
-  }, [opener]);
+    const lost = !current || current === document.body;
+    const insideMenu = dialogRef.current?.contains(current) === true;
+    if (opener?.isConnected && (lost || insideMenu)) opener.focus();
+  }, [opener, dialogRef]);
 
   useEffect(() => {
     const el = listRef.current?.querySelector(`[data-idx="${activeIndex}"]`) as HTMLElement | null;
@@ -199,46 +234,10 @@ export function SlashCommandMenu({ onPick, onClose, initialQuery = '' }: {
     resizeRef.current = { edge, startX: e.clientX, startY: e.clientY, startW: size.w, startH: size.h };
   }
 
-  function handleKeyDown(e: React.KeyboardEvent) {
-    switch (e.key) {
-      case 'ArrowDown':
-        e.preventDefault();
-        setActiveIndex((i) => Math.min(i + 1, visibleItems.length - 1));
-        break;
-      case 'ArrowUp':
-        e.preventDefault();
-        setActiveIndex((i) => Math.max(i - 1, 0));
-        break;
-      case 'ArrowRight':
-      case 'Tab':
-        e.preventDefault();
-        // Jump down by 5 (page-down feel)
-        setActiveIndex((i) => Math.min(i + 5, visibleItems.length - 1));
-        break;
-      case 'ArrowLeft':
-        e.preventDefault();
-        // Jump up by 5
-        setActiveIndex((i) => Math.max(i - 5, 0));
-        break;
-      case 'Enter':
-        e.preventDefault();
-        if (visibleItems[activeIndex]) {
-          onPick(visibleItems[activeIndex].command);
-          onClose();
-        }
-        break;
-      case 'Escape':
-        e.preventDefault();
-        if (search) setSearch('');
-        else onClose();
-        break;
-    }
-  }
-
   return (
     <div className="slash-menu-backdrop" onClick={onClose}>
       <div
-        ref={panelRef}
+        ref={dialogRef}
         className="slash-menu slash-menu-resizable"
         style={{ width: size.w, height: size.h }}
         role="dialog"
@@ -267,6 +266,7 @@ export function SlashCommandMenu({ onPick, onClose, initialQuery = '' }: {
           <Search size={13} className="slash-menu-search-icon" />
           <input
             autoFocus
+            ref={searchRef}
             className="slash-menu-search-input"
             aria-label="搜索命令"
             placeholder="搜索命令…"
@@ -283,7 +283,7 @@ export function SlashCommandMenu({ onPick, onClose, initialQuery = '' }: {
         {/* Keyboard hint */}
         <div className="slash-menu-nav-hint">
           <span>↑↓ 移动</span>
-          <span>←→ 跳5行</span>
+          <span>PgUp/PgDn 翻页</span>
           <span>Enter 确认</span>
           <span>Esc 关闭</span>
           <span className="slash-menu-nav-hint-drag">⤡ 拖动边缘调整大小</span>

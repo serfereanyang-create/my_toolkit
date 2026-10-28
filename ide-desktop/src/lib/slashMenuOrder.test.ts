@@ -51,7 +51,9 @@ describe('SlashCommandMenu ordering', () => {
     expect(source).toContain(
       'const ORDERED_COMMANDS: SlashCommand[] = CATEGORIES.flatMap((category) =>',
     );
-    expect(source).toContain('const visibleItems = lower\n    ? ORDERED_COMMANDS.filter(');
+    // Both views read ORDERED_COMMANDS — the filtered one through the shared
+    // helper in src/lib/slashMenuKeyboard.ts, the grouped one inline.
+    expect(source).toContain('const visibleItems = filterCommands(ORDERED_COMMANDS, search);');
     expect(source).toContain('const commands = ORDERED_COMMANDS.filter((cmd) => cmd.category === category);');
     // The declaration-order array may be read only by ORDERED_COMMANDS; any
     // other reader (selection or rendering) reintroduces the offset.

@@ -106,7 +106,16 @@ function parseEntries(text) {
 
     const input = nonNegativeNumber(Number(obj.inputTokens));
     const output = nonNegativeNumber(Number(obj.outputTokens));
-    if (input <= 0 && output <= 0) continue;
+    // Auto-compaction runs outside the CLI's turn loop and its spend is
+    // recorded in its own block. A turn whose ONLY spend was a summarization
+    // therefore arrives with input/output both 0 — dropping it would hide the
+    // largest single request in the ledger. Fold it into the same totals so the
+    // statistics page reports what the provider actually billed.
+    const compact = obj.autoCompact && typeof obj.autoCompact === 'object' ? obj.autoCompact : undefined;
+    const compactInput = nonNegativeNumber(Number(compact?.inputTokens));
+    const compactOutput = nonNegativeNumber(Number(compact?.outputTokens));
+    const compactCalls = nonNegativeNumber(Number(compact?.calls));
+    if (input <= 0 && output <= 0 && compactInput <= 0 && compactOutput <= 0 && compactCalls <= 0) continue;
     const ts = typeof obj.ts === 'string' ? Date.parse(obj.ts) : NaN;
     if (Number.isNaN(ts)) continue;
 
@@ -141,8 +150,13 @@ function parseEntries(text) {
       ts,
       model: typeof obj.model === 'string' && obj.model ? obj.model : 'unknown',
       provider: typeof obj.provider === 'string' && obj.provider ? obj.provider : 'unknown',
-      input,
-      output,
+      // Main-loop tokens plus compaction tokens: one number for "what this turn
+      // cost", which is what every downstream aggregation means by input.
+      input: input + compactInput,
+      output: output + compactOutput,
+      // Kept separately so the usage page can label the compaction share
+      // instead of silently inflating ordinary turns.
+      ...(compactCalls > 0 ? { autoCompact: { calls: compactCalls, input: compactInput, output: compactOutput } } : {}),
       cacheRead,
       cacheCreation,
       localPredicted,
@@ -539,6 +553,7 @@ function toUsageRecord(entry, index) {
     ...(entry.toolsUsed && entry.toolsUsed.length > 0 ? { toolsUsed: entry.toolsUsed } : {}),
     ...(entry.boardId ? { boardId: entry.boardId } : {}),
     ...(entry.taskId ? { taskId: entry.taskId } : {}),
+    ...(entry.autoCompact ? { autoCompact: entry.autoCompact } : {}),
     ...(entry.durationMs !== undefined ? { durationMs: entry.durationMs } : {}),
     ...sourceField(entry.source),
   };
