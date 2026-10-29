@@ -235,16 +235,10 @@ app.whenReady().then(async () => {
     const dragged = await evaluate('(() => { const r = document.querySelector("[data-testid=pet-widget]").getBoundingClientRect(); return { left: r.left, top: r.top }; })()');
     assert.ok(dragged.left < 400 && dragged.top < 400, JSON.stringify(dragged));
     await capture('pet-widget');
-    // Park the pet back in its own corner before anything else runs. Dragged to
-    // the top left it sits over the rail's 新建 row and the settings page's
-    // 返回应用 button (it is `position: fixed; z-index: 80`), so a later click
-    // lands on the pet and is silently swallowed - which is how a "new
-    // conversation" click turned into "the same conversation once more". The
-    // drag itself is the mechanism this check already proved works this run, so
-    // it is also the reliable way back: any long drag towards the bottom right
-    // clamps to the 12px margin the app uses.
-    const corner = await evaluate('(() => { const r = document.querySelector("[data-testid=pet-widget] .pet-orb").getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2, width: innerWidth, height: innerHeight }; })()');
-    await dragPoint({ x: corner.x, y: corner.y }, { x: corner.width - 60, y: corner.height - 70 });
+    await click('[data-testid="pet-widget"] .pet-orb');
+    await waitFor('!!document.querySelector(".pet-popover")', 'pet position controls');
+    await click('.pet-popover-actions button:first-child');
+    await click('button[aria-label="收起宠物面板"]');
     await waitFor('(() => { const r = document.querySelector("[data-testid=pet-widget]").getBoundingClientRect(); return r.left > window.innerWidth / 2 && r.top > window.innerHeight / 2; })()', 'pet parked back in its corner');
     // The rail's new-conversation row must be clickable once the pet check is
     // over: this is the exact thing the drag had been stealing.
@@ -294,6 +288,12 @@ app.whenReady().then(async () => {
   const runNewTab = () => require('./app-newtab-checks.cjs')(reviewContext);
   const runContextPanel = () => require('./app-context-checks.cjs')(reviewContext);
   const runAttachments = () => require('./app-attachment-checks.cjs')(reviewContext);
+  if (process.argv.includes('--guard-response-only')) {
+    await require('./app-guard-response-checks.cjs')(reviewContext);
+    assert.deepEqual(reports.filter(report => !report.ok), [], 'guard response failures');
+    assert.deepEqual(errors, [], 'renderer errors');
+    return;
+  }
   if (process.argv.includes('--quality-dashboard-only')) {
     await require('./app-quality-dashboard-checks.cjs')(reviewContext);
     assert.deepEqual(reports.filter(report => !report.ok), [], 'quality dashboard failures');

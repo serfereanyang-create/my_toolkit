@@ -48,6 +48,15 @@ class AgentBridge extends EventEmitter {
     // Detached children are still owned until they actually exit. Clearing
     // `child` on cancel must not make dispose()/restart() forget a live process.
     this.processes = new Map();
+    /**
+     * Guard-confirmation request ids this child is currently waiting on.
+     * `undefined` means "not tracked" (tests attach a bare bridge without a
+     * real child), in which case the preflight check is skipped.
+     */
+    this.guardPending = new Set();
+    this.guardOptions = new Map();
+    this.guardResponses = new Map();
+    this.guardResponseTimeoutMs = Number.isSafeInteger(options.guardResponseTimeoutMs) && options.guardResponseTimeoutMs > 0 && options.guardResponseTimeoutMs <= 2_147_483_647 ? options.guardResponseTimeoutMs : 5000;
     this.taskBoard = null;
     this.requestTimeoutMs = Number.isSafeInteger(options.requestTimeoutMs) && options.requestTimeoutMs > 0 && options.requestTimeoutMs <= 2_147_483_647 ? options.requestTimeoutMs : 300_000;
     this.interruptTimeoutMs = Number.isSafeInteger(options.interruptTimeoutMs) && options.interruptTimeoutMs > 0 ? options.interruptTimeoutMs : 2000;
@@ -201,6 +210,7 @@ class AgentBridge extends EventEmitter {
     this.child = null;
     this.ready = false;
     this.buffer = '';
+    this.resetGuardResponses(new Error('智能体连接已断开，确认请求已失效'));
     this.rejectReady(generation, error);
   }
 
@@ -282,7 +292,36 @@ class AgentBridge extends EventEmitter {
 
   async guardConfirmation(requestId, selectedLabel) {
     await this.waitUntilReady();
-    this.send({ type: 'guard_confirmation_response', requestId, selectedLabel });
+    // The CLI answers unknown or duplicate guard replies with an `error` event
+    // and keeps waiting, so a blind send would look like a success while the
+    // popup's promise never settles. Refuse locally when this child is not
+    // holding that request.
+    if (this.guardPending && !this.guardPending.has(requestId)) {
+      throw new Error('守门确认请求已失效，请等待智能体重新发起');
+    }
+    const labels = this.guardOptions.get(requestId);
+    if (!labels?.has(selectedLabel)) throw new Error('守门确认选项已失效，请使用当前确认框中的选项');
+    if (this.guardResponses.has(requestId)) throw new Error('正在等待智能体确认，请勿重复提交');
+    return new Promise((resolve, reject) => {
+      const finish = (error) => {
+        const response = this.guardResponses.get(requestId);
+        if (response?.finish !== finish) return;
+        this.guardResponses.delete(requestId);
+        clearTimeout(timer);
+        if (error) reject(error);
+        else resolve(true);
+      };
+      const timer = setTimeout(() => finish(new Error('智能体未确认接收该选择，请重试或停止当前任务')), this.guardResponseTimeoutMs);
+      this.guardResponses.set(requestId, { finish });
+      try { this.send({ type: 'guard_confirmation_response', requestId, selectedLabel }); }
+      catch (error) { finish(error); }
+    });
+  }
+
+  resetGuardResponses(error) {
+    for (const response of this.guardResponses.values()) response.finish(error);
+    this.guardPending.clear();
+    this.guardOptions.clear();
   }
 
   async sendHostToolResponse(requestId, result) {
@@ -446,7 +485,18 @@ class AgentBridge extends EventEmitter {
       const record = this.processes.get(child);
       this.sessionId = event.sessionId || this.resumeSessionId;
       if (record) record.sessionId = this.sessionId;
+      // A fresh child holds no guard prompts yet; anything tracked belonged to
+      // the previous process and can never be answered.
+      this.resetGuardResponses(new Error('智能体已重新连接，原确认请求已失效'));
       this.resolveReady(generation);
+    }
+    if (event.type === 'guard_confirmation_needed' && typeof event.requestId === 'string') {
+      this.guardPending?.add(event.requestId);
+      this.guardOptions.set(event.requestId, new Set(Array.isArray(event.options) ? event.options.flatMap(option => typeof option?.label === 'string' ? [option.label] : []) : []));
+    } else if (event.type === 'guard_confirmation_resolved' && typeof event.requestId === 'string') {
+      this.guardPending?.delete(event.requestId);
+      this.guardOptions.delete(event.requestId);
+      this.guardResponses.get(event.requestId)?.finish();
     }
     this.emit('event', event);
     if (event.type === 'host_tool_request') this.emit('host_tool_request', event);
@@ -462,10 +512,36 @@ class AgentBridge extends EventEmitter {
       if (generation !== this.generation || child !== this.child) break;
       if (!line.trim()) continue;
       let event;
-      try { event = normalizeCliEvent(JSON.parse(line)); } catch { continue; }
+      try { event = normalizeCliEvent(JSON.parse(line)); } catch {
+        // A non-JSON line on the bridge's stdout is a protocol failure, not
+        // small talk: the CLI writes only one JSON event per line there. The
+        // old silent `continue` swallowed the whole line, so a broken payload
+        // looked like a turn that simply never finished.
+        this.reportProtocolError(child, '无法解析的桥接输出', line);
+        continue;
+      }
+      if (!event || typeof event !== 'object' || typeof event.type !== 'string') {
+        this.reportProtocolError(child, '桥接事件缺少 type', line);
+        continue;
+      }
       // Listener failures are not JSON/protocol errors and must not be swallowed.
       this.emitCliEvent(event, generation, child);
     }
+  }
+
+  /**
+   * Tell the user once per child that its stdout is not the bridge protocol.
+   *
+   * Once, because a line a child keeps printing would otherwise flood the
+   * transcript; the line itself is included (truncated) so the cause — a stray
+   * console.log, a crash banner — is identifiable.
+   */
+  reportProtocolError(child, label, line) {
+    const record = this.processes.get(child);
+    if (record && record.protocolWarned) return;
+    if (record) record.protocolWarned = true;
+    const preview = String(line).trim().slice(0, 300);
+    this.emit('event', { type: 'error', message: `${label}：${redact(preview)}` });
   }
 
   /** Parse a complete JSON event that never received its newline before exit. */
@@ -474,7 +550,14 @@ class AgentBridge extends EventEmitter {
     this.buffer = '';
     if (!rest.trim()) return;
     let event;
-    try { event = normalizeCliEvent(JSON.parse(rest)); } catch { return; }
+    try { event = normalizeCliEvent(JSON.parse(rest)); } catch {
+      this.reportProtocolError(child, '无法解析的桥接输出', rest);
+      return;
+    }
+    if (!event || typeof event !== 'object' || typeof event.type !== 'string') {
+      this.reportProtocolError(child, '桥接事件缺少 type', rest);
+      return;
+    }
     this.emitCliEvent(event, this.generation, child);
   }
 }

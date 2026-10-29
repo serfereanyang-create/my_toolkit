@@ -14,21 +14,22 @@ export function GuardConfirmationModal({ request, onChoose }: {
   const pendingRef = useRef(false);
   const requestRef = useRef(request);
   requestRef.current = request;
+  const requestIdentity = request ? JSON.stringify([request.sessionId, request.requestId]) : undefined;
   useEffect(() => {
     pendingRef.current = false;
     setBusy(false);
     setError('');
-  }, [request?.requestId]);
-  const dialogRef = useModalFocus(Boolean(request), firstOptionRef, { identity: request?.requestId, onEscape: () => { void choose('取消'); } });
+  }, [requestIdentity]);
+  const dialogRef = useModalFocus(Boolean(request), firstOptionRef, { identity: requestIdentity, onEscape: () => { void choose('取消'); } });
   async function choose(label: string) {
     if (!request || pendingRef.current) return;
     pendingRef.current = true;
     setBusy(true);
     setError('');
     try { await onChoose(request, label); }
-    catch (failure) { if (requestRef.current?.requestId === request.requestId) setError(failure instanceof Error ? failure.message : String(failure)); }
+    catch (failure) { if (requestRef.current?.requestId === request.requestId && requestRef.current?.sessionId === request.sessionId) setError(failure instanceof Error ? failure.message : String(failure)); }
     finally {
-      if (requestRef.current?.requestId === request.requestId) {
+      if (requestRef.current?.requestId === request.requestId && requestRef.current?.sessionId === request.sessionId) {
         pendingRef.current = false;
         setBusy(false);
       }

@@ -68,6 +68,8 @@ import { terminalMentionContext } from './lib/terminalOutput';
 import { composerDraftScope, createComposerDraftStore, type ComposerSubmission } from './lib/composerDraft';
 import type { ChatItem, ReasoningEffort, SessionMeta, ThemeMode, ToolScope } from './types';
 import { applyToolScopeChange, parseToolScopeEvent, recordToolScopeResolution } from './lib/toolScope';
+import { decideSpawnSettingsApply } from './lib/spawnSettings';
+import { submitGuardResponse } from './lib/guardResponse';
 import { normalizePetSettings, readPetSettings, writePetSettings, type PetSettings } from './lib/pet';
 
 type MainView = 'newtab' | 'chat' | 'files' | 'search' | 'snippets' | 'bookmarks' | 'history' | 'stats' | 'git' | 'automation' | 'settings' | 'editor' | 'quality' | 'computer' | 'memory';
@@ -220,8 +222,9 @@ export default function App() {
   openFilesRef.current = openFiles;
   // Last-known on-disk mtime per open file, for external-change conflict checks.
   const diskMtimes = useRef<Map<string, number>>(new Map());
-  // Deferred bridge restart: set when the user switches model mid-turn.
-  const pendingRestartRef = useRef(new Set<string>());
+  // Deferred bridge restart: set when a spawn-time setting (model, approval,
+  // plugin scope, …) changed mid-turn. The value is the line shown on failure.
+  const pendingRestartRef = useRef(new Map<string, string>());
   const inspectingProjects = useRef(new Set<string>());
   const switchingSessionRef = useRef(false);
   const switchSequenceRef = useRef(0);
@@ -337,12 +340,13 @@ export default function App() {
       }
       const finishedSession = typeof event.sessionId === 'string' ? event.sessionId : null;
       if (event.type === 'turn_done' && finishedSession && pendingRestartRef.current.has(finishedSession)) {
+        const restartReason = pendingRestartRef.current.get(finishedSession) ?? '应用新设置';
         pendingRestartRef.current.delete(finishedSession);
         try {
           const result = await desktop.agent.restart(finishedSession);
-          if (stateRef.current.activeSessionId === finishedSession) dispatch({ type: 'agent/bind', sessionId: result.sessionId });
+          if (stateRef.current.activeSessionId === finishedSession) dispatch({ type: 'agent/bind', sessionId: result?.sessionId ?? finishedSession });
         } catch (error) {
-          dispatch({ type: 'agent/event', event: { type: 'error', sessionId: finishedSession, message: `切换模型失败：${cleanIpcError(error)}` } });
+          dispatch({ type: 'agent/event', event: { type: 'error', sessionId: finishedSession, message: `${restartReason}失败：${cleanIpcError(error)}` } });
         }
       }
       if (event.type === 'undo_done' && event.ok !== false && stateRef.current.workspaceRoot) {
@@ -1093,10 +1097,66 @@ export default function App() {
       },
     };
     // Persist first so a future/restarted bridge starts with the same real tier.
-    await saveSettings(next);
-    // If a bridge is already running, update it live for the very next turn.
-    if (stateRef.current.agentStatus !== 'offline') {
-      await desktop.agent.setEffort(reasoningEffort, stateRef.current.activeSessionId ?? undefined);
+    try {
+      await saveSettings(next);
+      // If a bridge is already running, update it live for the very next turn.
+      if (stateRef.current.agentStatus !== 'offline') {
+        await desktop.agent.setEffort(reasoningEffort, stateRef.current.activeSessionId ?? undefined);
+      }
+    } catch (error) {
+      // The caller discards this promise, so an unhandled rejection here was a
+      // click that changed nothing and said nothing.
+      dispatch({ type: 'agent/event', event: { type: 'error', message: `切换推理强度失败：${cleanIpcError(error)}` } });
+    }
+  }
+
+  /**
+   * Keep the chosen spawn-time setting honest for the bridge that is running.
+   *
+   * Provider/model/approval/plugin scope live in the child's argv. Main tears
+   * every child down when such a setting changes (`settingsNeedAgentRestart`),
+   * which is right for the NEXT conversation but not for the one on screen:
+   * without this the composer keeps showing the new model while the live child
+   * still answers with the old one.
+   *
+   * While a turn is in flight the respawn is deferred (killing it could leave a
+   * half-written file) and armed in `pendingRestartRef`, which the turn_done
+   * handler consumes.
+   *
+   * `restartReason` names the setting in the failure line, so a refused respawn
+   * reads as "切换模型失败：…" rather than a generic error.
+   */
+  async function applySpawnSettingsChange(
+    next: SettingsPatch,
+    options: { restartReason: string; sessionId?: string | null; deferWhileRunning?: boolean },
+  ) {
+    const target = options.sessionId ?? stateRef.current.activeSessionId ?? null;
+    try {
+      await saveSettings(next);
+    } catch (error) {
+      dispatch({ type: 'agent/event', event: { type: 'error', sessionId: target ?? undefined, message: `保存设置失败：${cleanIpcError(error)}` } });
+      return;
+    }
+    const decision = decideSpawnSettingsApply({
+      agentStatus: stateRef.current.agentStatus,
+      hasSession: Boolean(target),
+      deferWhileRunning: options.deferWhileRunning,
+    });
+    if (decision === 'persist-only' || !target) return;
+    if (decision === 'defer') {
+      // A half-written file is worse than a delayed switch: respawn when the
+      // turn ends instead of killing it.
+      pendingRestartRef.current.set(target, options.restartReason);
+      dispatch({ type: 'agent/event', event: { type: 'info', sessionId: target, message: `${options.restartReason}将在当前任务完成后生效。` } });
+      return;
+    }
+    dispatch({ type: 'agent/status', status: 'starting' });
+    try {
+      const result = await desktop.agent.restart(target);
+      pendingRestartRef.current.delete(target);
+      if (stateRef.current.activeSessionId === target) dispatch({ type: 'agent/bind', sessionId: result?.sessionId ?? target });
+    } catch (error) {
+      dispatch({ type: 'agent/event', event: { type: 'error', sessionId: target, message: `${options.restartReason}失败：${cleanIpcError(error)}` } });
     }
   }
 
@@ -1521,12 +1581,14 @@ export default function App() {
         }
       } catch (error) {
         if (seq === switchSequenceRef.current) {
-          dispatch({ type: 'agent/event', event: { type: 'error', message: `会话桥接启动失败：${cleanIpcError(error)}` } });
+          dispatch({ type: 'agent/event', event: { type: 'error', sessionId: id, message: `会话桥接启动失败：${cleanIpcError(error)}` } });
         }
       }
-    } catch {
+    } catch (error) {
       if (seq === switchSequenceRef.current) {
-        dispatch({ type: 'agent/event', event: { type: 'error', message: `无法加载会话 ${id}` } });
+        // The reason matters: "ENOENT" (file archived/deleted elsewhere) and a
+        // parse failure both surfaced as the same bare "无法加载会话".
+        dispatch({ type: 'agent/event', event: { type: 'error', sessionId: id, message: `无法加载会话 ${id}：${cleanIpcError(error)}` } });
       }
     } finally {
       if (seq === switchSequenceRef.current) switchingSessionRef.current = false;
@@ -2121,31 +2183,13 @@ export default function App() {
             }}
             onPickModel={async (providerId, model) => {
               if (!state.settings) return;
-              await saveSettings({ activeProviderId: providerId, providerUpdates: [{ id: providerId, model }] });
               // A running bridge was created with the old provider/model. If a
               // turn is mid-flight, DON'T kill it — a half-written file is worse
               // than a delayed switch. Defer restart until the turn ends.
-              if (stateRef.current.agentStatus === 'running') {
-                const sessionId = stateRef.current.activeSessionId;
-                if (sessionId) pendingRestartRef.current.add(sessionId);
-                dispatch({ type: 'agent/event', event: { type: 'info', message: '当前任务完成后将切换模型。' } });
-                return;
-              }
-              if (stateRef.current.agentStatus !== 'offline') {
-                dispatch({ type: 'agent/status', status: 'starting' });
-                try {
-                  const sessionId = stateRef.current.activeSessionId;
-                  if (sessionId) {
-                    const result = await desktop.agent.restart(sessionId);
-                    if (stateRef.current.activeSessionId === sessionId) dispatch({ type: 'agent/bind', sessionId: result.sessionId });
-                  }
-                } catch (error) {
-                  dispatch({ type: 'agent/event', event: {
-                    type: 'error',
-                    message: `切换模型失败：${error instanceof Error ? error.message : String(error)}`,
-                  } });
-                }
-              }
+              await applySpawnSettingsChange(
+                { activeProviderId: providerId, providerUpdates: [{ id: providerId, model }] },
+                { restartReason: '切换模型', deferWhileRunning: true },
+              );
             }}
             onPickEffort={(effort) => { void setReasoningEffort(effort); }}
             onPickToolScope={(toolScope) => { void setToolScope(toolScope); }}
@@ -2285,11 +2329,13 @@ export default function App() {
           when enabled (gen.approvalModal). Auto-decided (sandbox) approvals
           never appear here — the reducer marks them decided on arrival. */}
       <GuardConfirmationModal
-        key={state.guardRequests.find((request) => request.sessionId === state.activeSessionId)?.requestId ?? 'guard-empty'}
+        key={JSON.stringify([state.activeSessionId, state.guardRequests.find((request) => request.sessionId === state.activeSessionId)?.requestId])}
         request={state.guardRequests.find((request) => request.sessionId === state.activeSessionId) ?? null}
         onChoose={async (request, label) => {
-          await desktop.agent.guardConfirmation(request.requestId, label, request.sessionId);
-          dispatch({ type: 'guard/decided', requestId: request.requestId });
+          await submitGuardResponse(request, label, {
+            respond: (requestId, selectedLabel, sessionId) => desktop.agent.guardConfirmation(requestId, selectedLabel, sessionId),
+            decide: (requestId) => dispatch({ type: 'guard/decided', requestId, sessionId: request.sessionId }),
+          });
         }}
       />
       {(state.settings?.preferences?.['gen.approvalModal'] !== false) && (

@@ -25,8 +25,7 @@ test('writes JSONL lines and tail() returns them in order', async () => {
     logger.info('t1', 'creating checkpoint', { id: 7 });
     logger.warn(undefined, 'slow git op');
     logger.error('t2', new Error('failed'));
-    // Writes are async; give them a beat.
-    await new Promise((r) => setTimeout(r, 100));
+    await logger.flush();
     const lines = await logger.tail();
     assert.equal(lines.length, 3);
     const parsed = lines.map((line) => JSON.parse(line));

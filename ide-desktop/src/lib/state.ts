@@ -8,7 +8,7 @@ export type AppAction =
   | { type: 'chat/user'; text: string; sessionId?: string }
   | { type: 'chat/clear' }
   | { type: 'agent/bind'; sessionId: string }
-  | { type: 'guard/decided'; requestId: string }
+  | { type: 'guard/decided'; requestId: string; sessionId: string }
   | { type: 'chat/load'; sessionId: string; chat: ChatItem[] }
   | { type: 'agent/status'; status: AppState['agentStatus'] }
   | { type: 'agent/event'; event: AgentEvent }
@@ -128,7 +128,10 @@ export function appReducer(state: AppState, action: AppAction): AppState {
         queuePausedSessions: [...new Set((state.queuePausedSessions ?? []).map(sessionId => sessionId || action.sessionId))],
       };
     case 'guard/decided':
-      return { ...state, guardRequests: state.guardRequests.filter((request) => request.requestId !== action.requestId) };
+      // Only the answered prompt is retired. The CLI keeps one guard channel
+      // per child and may already have a second prompt queued behind it; the
+      // modal then shows that one, which is still waiting for an answer.
+      return { ...state, guardRequests: state.guardRequests.filter((request) => request.requestId !== action.requestId || request.sessionId !== action.sessionId) };
     case 'agent/status':
       return { ...state, agentStatus: action.status };
     case 'agent/event':
@@ -347,13 +350,75 @@ function belongsToVisibleChat(state: AppState, event: AgentEvent, eventSession: 
   if (event.background === true) return false;
   if (eventSession === null) return true;
   if (state.activeSessionId !== null) return eventSession === state.activeSessionId;
-  return !state.runningSessions.includes(eventSession);
+  // No conversation on screen. A session whose bridge is up — running or just
+  // idle — belongs to a chat the user left behind: its output must not appear
+  // in the new, empty one. A `bridge_ready` is the announcement a chat started
+  // here adopts; it is checked first because the reducer has already recorded
+  // the session as ready by the time this runs.
+  if (event.type === 'bridge_ready') return true;
+  return !state.runningSessions.includes(eventSession) && !state.readySessions.includes(eventSession);
 }
 
+/*
+ * Main reuses a bridge until a spawn-time setting changes; then it invalidates
+ * every child (`agentManager.invalidate`). A live child that dies and is
+ * rebuilt, however, reports the same session id again — so a `bridge_ready`
+ * cannot be told apart from a reconnect by id alone. Everything the previous
+ * child was doing at that moment is over: its turn can never send its
+ * `turn_done`, and its approvals can never be answered.
+ *
+ * Left alone, that state is a lie with consequences:
+ *   - a "运行中" badge that never clears;
+ *   - a "待审批" count nobody can resolve (and after a renderer reload, a
+ *     blocking GuardConfirmationModal for a request the dead child dropped);
+ *   - the agent/composer staying busy, which makes every prompt queue up and
+ *     the queue pump wait for a turn that will never end.
+ *
+ * So a `bridge_ready` clears this session's stale per-session facts. Explicit
+ * state, applied before the event so the reducer proper stays a pure switch.
+ */
+function resetStaleSessionFacts(state: AppState, event: AgentEvent): AppState {
+  if (event.background === true || event.type !== 'bridge_ready') return state;
+  const sessionId = typeof event.sessionId === 'string' && event.sessionId ? event.sessionId : null;
+  if (!sessionId) return state;
+  const running = state.runningSessions.includes(sessionId);
+  const approvals = Object.prototype.hasOwnProperty.call(state.sessionApprovals, sessionId);
+  const guards = state.guardRequests.some((request) => request.sessionId === sessionId);
+  // A turn card left open on the visible chat can no longer be closed by the
+  // dead child, so a fresh ready closes it (empty turns disappear entirely).
+  const zombie = state.activeSessionId === sessionId && openTurnIndex(state) !== -1;
+  if (!running && !approvals && !guards && !zombie) return state;
+  const next: AppState = {
+    ...(zombie ? endTurn(state) : state),
+    runningSessions: state.runningSessions.filter((id) => id !== sessionId),
+    guardRequests: state.guardRequests.filter((request) => request.sessionId !== sessionId),
+  };
+  if (approvals) {
+    const { [sessionId]: _stale, ...rest } = state.sessionApprovals;
+    next.sessionApprovals = rest;
+  }
+  return next;
+}
+
+/**
+ * A turn that is over must not keep the conversation "busy".
+ *
+ * `runningSessions` is a multi-session badge, so it cannot be rebuilt from the
+ * visible chat's card alone. The invariants kept here:
+ *   - `turn_start` always adds (the CLI clears busy synchronously before a new
+ *     turn begins, so a start is genuine news even when the previous
+ *     `turn_done` has not been reduced yet; both then land in the same card via
+ *     the duplicate-start guard);
+ *   - `turn_done` and `agent_offline` always remove — a done is the last word
+ *     on that turn, and an offline child can never send another one;
+ *   - `bridge_ready` clears whatever the previous child of that session left
+ *     behind (see resetStaleSessionFacts).
+ */
 function reduceAgentEvent(state: AppState, event: AgentEvent): AppState {
   const eventRoot = typeof event.workspaceRoot === 'string' ? event.workspaceRoot : null;
   const normalizeRoot = (value: string) => value.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
   if (eventRoot && normalizeRoot(eventRoot) !== normalizeRoot(state.workspaceRoot)) return state;
+  state = resetStaleSessionFacts(state, event);
   const now = Date.now();
   const addLog = (entry: Omit<WorkLogEntry, 'id' | 'ts'>, phase: AppState['workPhase'] = state.workPhase, base: AppState = state): AppState => ({
     ...base,
@@ -390,15 +455,27 @@ function reduceAgentEvent(state: AppState, event: AgentEvent): AppState {
       question: String(event.question ?? ''),
       options,
     };
-    return { ...state, guardRequests: [...state.guardRequests.filter((item) => item.requestId !== request.requestId), request] };
+    return {
+      ...state,
+      guardRequests: [...state.guardRequests.filter((item) => item.requestId !== request.requestId || item.sessionId !== eventSession), request],
+    };
   }
   if (event.type === 'guard_confirmation_resolved' && typeof event.requestId === 'string') {
-    return { ...state, guardRequests: state.guardRequests.filter((request) => request.requestId !== event.requestId) };
+    if (!eventSession) return state;
+    return { ...state, guardRequests: state.guardRequests.filter((request) => request.requestId !== event.requestId || request.sessionId !== eventSession) };
   }
   if (eventSession && !belongsToVisibleChat(state, event, eventSession)) {
     const running = new Set(state.runningSessions);
-    if (event.type === 'turn_start') running.add(eventSession);
-    else if (event.type === 'turn_done' || event.type === 'agent_offline') running.delete(eventSession);
+    // `turn_start` always adds: the CLI clears its busy flag synchronously
+    // before the new turn begins, so a fresh start is genuine news even when
+    // the previous `turn_done` has not been reduced yet (state.ts then treats
+    // the new start as a continuation — see sessionHasOpenTurn). `turn_done`
+    // only removes, and the turn_done branch below is the last word.
+    if (event.type === 'turn_start') {
+      running.add(eventSession);
+    } else if (event.type === 'turn_done' || event.type === 'agent_offline') {
+      running.delete(eventSession);
+    }
 
     let approvals = state.sessionApprovals;
     if (event.type === 'approval_needed') {

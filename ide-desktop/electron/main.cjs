@@ -36,6 +36,7 @@ const { createSubagentRunStore } = require('./subagent-runs.cjs');
 const { createKeybindingsStore } = require('./keybindings-store.cjs');
 const { registerIpc } = require('./ipc.cjs');
 const { AgentBridge } = require('./agent-bridge.cjs');
+const { classifyInvalidation, shouldRetireAfter } = require('./session-invalidation.cjs');
 const { TerminalManager } = require('./terminal.cjs');
 const { syncPersonaFile } = require('./persona.cjs');
 const { cliProviderName, resolveBaseUrl } = require('./provider-map.cjs');
@@ -197,6 +198,27 @@ function createAgentManager({ mainWindow, workspace, settings, secrets, subagent
   const hostServices = new WeakMap();
   const sessionOfBridge = new WeakMap();
   /**
+   * Bridges whose spawn-time settings changed while a turn was in flight.
+   *
+   * Disposing them mid-turn kills a tool call halfway through, so they are
+   * marked here and retired on their next `turn_done`/`agent_offline` (see
+   * `retireIfIdle`). Keyed by bridge so a replacement child is never retired by
+   * a mark aimed at its predecessor.
+   */
+  const pendingRetire = new Set();
+
+  function retireIfIdle(bridgeInstance, event) {
+    if (!pendingRetire.has(bridgeInstance)) return;
+    if (!shouldRetireAfter(event)) return;
+    pendingRetire.delete(bridgeInstance);
+    registry.removeBridge(bridgeInstance);
+    const id = sessionOfBridge.get(bridgeInstance);
+    if (id) liveSessions.delete(id);
+    // Queued with the lifecycle tasks so a start() racing this retirement waits
+    // for the old child to be gone before spawning the replacement.
+    void enqueueLifecycle(() => bridgeInstance.dispose().catch(() => undefined));
+  }
+  /**
    * @param track whether this bridge is a *user* conversation.
    *
    * The bridge→session mapping is always recorded, because it is what stamps
@@ -287,7 +309,12 @@ function createAgentManager({ mainWindow, workspace, settings, secrets, subagent
       // their own, and with several bridges on one channel the renderer cannot
       // otherwise tell whose turn a step belongs to.
       const stamped = sessionId ? { ...event, sessionId: event.sessionId ?? sessionId } : event;
+      // Stamped BEFORE retirement so the retiring turn's own turn_done still
+      // reaches the renderer under its session id; the child is disposed right
+      // after this listener returns.
       const outgoing = background ? { ...stamped, background: true } : stamped;
+      // A bridge marked by invalidate() retires as soon as its turn is over.
+      retireIfIdle(bridgeInstance, outgoing);
       // The window may be closing while the child is still draining events.
       if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('agent.event', outgoing);
       notifyKeyState(outgoing, mainWindow, settings);
@@ -598,6 +625,35 @@ function createAgentManager({ mainWindow, workspace, settings, secrets, subagent
       await target.approve(requestId, decision);
       return { ok: true };
     },
+    /**
+     * Answer a guard-confirmation popup.
+     *
+     * `ipc.cjs` has always registered `agent.guardConfirmation`, but the manager
+     * returned here never defined it: every answer rejected with
+     * "agentManager.guardConfirmation is not a function", the renderer's catch
+     * showed it inside the modal, and the card could never be cleared — the CLI
+     * turn stayed blocked behind it.
+     *
+     * The CLI resolves a guard by LABEL inside its own broker, so an answer for
+     * an unknown request (duplicate click, reload, or a prompt that timed out
+     * first) is refused. We surface that as `resolved: false` rather than
+     * pretending the card was answered, so the renderer keeps it visible.
+     */
+    async guardConfirmation(requestId, selectedLabel, sessionId) {
+      const target = bridgeFor(sessionId);
+      if (!target) return { ok: false, resolved: false, reason: '智能体未启动' };
+      if (typeof target.guardConfirmation !== 'function') return { ok: false, resolved: false, reason: '当前桥接不支持守门确认' };
+      // A guard that the CLI already timed out on (60 s) would otherwise reject
+      // with nothing to act on; say what happened so the user asks again.
+      const expired = target.guardPending instanceof Set && !target.guardPending.has(requestId);
+      try {
+        await target.guardConfirmation(requestId, selectedLabel);
+        return { ok: true, resolved: true };
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : String(error);
+        return { ok: false, resolved: false, reason: expired ? `该确认已超时或已失效（${reason}）` : reason };
+      }
+    },
     async undo(checkpointIds, undoId, sessionId) {
       const target = bridgeFor(sessionId);
       if (!target) throw new Error('Agent is not started');
@@ -638,6 +694,7 @@ function createAgentManager({ mainWindow, workspace, settings, secrets, subagent
       // transcript and the on-disk file are the same conversation.
       const id = sessionId ?? registry.sessionOf(target);
       await enqueueLifecycle(async () => {
+        pendingRetire.delete(target);
         registry.removeBridge(target);
         if (id) liveSessions.delete(String(id));
         await target.dispose().catch(() => undefined);
@@ -647,6 +704,7 @@ function createAgentManager({ mainWindow, workspace, settings, secrets, subagent
     /** Close one session's bridge, leaving the others running. */
     async stopSession(sessionId) {
       const target = registry.remove(sessionId);
+      if (target) pendingRetire.delete(target);
       // The conversation's hidden pages belong to it; leaving them open would
       // keep an offscreen window (and its memory session) alive forever.
       if (sessionId) void backgroundBrowser?.closeSession(String(sessionId));
@@ -659,9 +717,26 @@ function createAgentManager({ mainWindow, workspace, settings, secrets, subagent
      * auto-review are baked into the CLI child at spawn time, so changing them
      * in settings must invalidate the running children; the next prompt lazily
      * re-starts with the new settings (prompt() already recovers).
+     *
+     * A child with a turn in flight is NOT killed: `settings.set` calls this on
+     * every spawn-time preference, and tearing a child down mid-tool-call is
+     * exactly the "switching the model killed my task" bug. Such a bridge is
+     * marked and retired on its next turn_done; the child spawned afterwards
+     * reads the new settings. Idle children are disposed immediately.
      */
     async invalidate() {
-      return disposeAllBridges();
+      const children = registry.all().map((bridgeInstance) => ({
+        bridgeInstance,
+        turnActive: bridgeInstance.isRunning(),
+      }));
+      const { disposeNow, defer } = classifyInvalidation(children);
+      for (const child of defer) pendingRetire.add(child.bridgeInstance);
+      const dispose = disposeNow.map((child) => child.bridgeInstance);
+      await Promise.all(dispose.map((bridgeInstance) => {
+        registry.removeBridge(bridgeInstance);
+        return bridgeInstance.dispose().catch(() => undefined);
+      }));
+      return { ok: true, disposed: disposeNow.length, deferred: defer.length };
     },
     /**
      * A new workspace root: every child was spawned against the old one, so it
@@ -696,6 +771,7 @@ function createAgentManager({ mainWindow, workspace, settings, secrets, subagent
   async function disposeAllBridges() {
     const all = registry.all();
     registry.clear();
+    pendingRetire.clear();
     // A bridge that is gone must stop being reported as running, or the
     // 子智能体目录 keeps showing a row for a child that no longer exists.
     liveSessions.clear();

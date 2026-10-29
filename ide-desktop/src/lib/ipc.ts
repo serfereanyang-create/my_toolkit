@@ -431,7 +431,7 @@ type ZCodeDesktopApi = {
     setToolScope(toolScope: ToolScope, sessionId?: string): Promise<{ ok: boolean; toolScope: ToolScope }>;
     cancel(sessionId?: string): Promise<{ ok: boolean }>;
     restart(resumeSessionId?: string): Promise<{ ok: boolean; sessionId: string }>;
-    guardConfirmation(requestId: string, selectedLabel: string, sessionId: string): Promise<{ ok: boolean }>;
+    guardConfirmation(requestId: string, selectedLabel: string, sessionId: string): Promise<{ ok: boolean; resolved?: boolean; reason?: string }>;
     /** Close one session's CLI child, leaving any others running. */
     stopSession(sessionId: string): Promise<{ ok: boolean }>;
     approve(requestId: string, decision: 'allow_once' | 'allow_session' | 'deny', sessionId?: string): Promise<{ ok: boolean }>;

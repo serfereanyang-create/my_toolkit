@@ -28,6 +28,7 @@
     "test:conversation-stream": "electron scripts/conversation-stream-smoke.cjs",
     "test:dialogs-ui": "electron scripts/dialog-smoke.cjs",
     "test:app-ui": "electron scripts/app-smoke.cjs",
+    "test:app-guard-response": "electron scripts/app-smoke.cjs --guard-response-only",
     "test:app-runtime-preview": "electron scripts/app-smoke.cjs --runtime-preview-only",
     "test:quality-races": "electron scripts/quality-race-smoke.cjs",
     "test:quality-revision": "node --test tests/quality-revision.test.cjs",
