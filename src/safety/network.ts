@@ -55,10 +55,17 @@ export function isBlockedNetworkHost(host: string): boolean {
   if (host === 'localhost' || host.endsWith('.localhost') || host === '') return true;
   // Strip IPv6 brackets if present.
   const bare = host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host;
-  // IPv6 loopback / unique-local / link-local.
+  // IPv6 loopback / unspecified / unique-local / link-local / multicast /
+  // IPv4-translated + 6to4 / deprecated site-local.
   if (bare === '::1' || bare === '::') return true;
   if (/^f[cd][0-9a-f]{2}:/i.test(bare)) return true; // fc00::/7 unique local
-  if (/^fe80:/i.test(bare)) return true; // link-local
+  if (/^fe[89ab][0-9a-f]:/i.test(bare)) return true; // fe80::/10 link-local
+  if (/^fe[c-f][0-9a-f]:/i.test(bare)) return true; // fec0::/10 site-local
+  if (/^ff[0-9a-f]{0,2}:/i.test(bare)) return true; // ff00::/8 multicast
+  if (/^64:ff9b:/i.test(bare)) return true; // IPv4-embedded NAT64
+  if (/^2002:/i.test(bare)) return true; // 6to4
+  const mapped = /^::ffff:(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/i.exec(bare);
+  if (mapped) return isBlockedNetworkHost(mapped[1] as string);
   // IPv4 literal checks.
   const v4 = bare.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
   if (v4) {
@@ -72,6 +79,9 @@ export function isBlockedNetworkHost(host: string): boolean {
     if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12
     if (a === 192 && b === 168) return true; // 192.168.0.0/16
     if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT 100.64.0.0/10
+    if (a === 198 && (b === 18 || b === 19)) return true; // benchmarking 198.18.0.0/15
+    if (a === 192 && b === 0 && octets[2] === 0) return true; // IETF protocol assignments 192.0.0.0/24
+    if (a >= 224) return true; // multicast 224/4 + reserved 240/4
   }
   return false;
 }

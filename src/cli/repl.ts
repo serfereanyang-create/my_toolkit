@@ -38,6 +38,26 @@ type ReplayPayload = { prompt: string; parts?: MessagePart[]; displayText?: stri
 /** keymap/chords.rs KEY_CHORD_TIMEOUT — multi-press window for esc-esc etc. */
 const KEY_CHORD_TIMEOUT_MS = 1000;
 
+export type QuitShortcutState = { lastPressedAt: number };
+
+/**
+ * interaction.rs Ctrl-C handling: the first idle press arms the quit shortcut
+ * and the second within the chord window exits. A press that interrupted a
+ * running turn never counts toward the idle quit (callers reset on turn start).
+ */
+export function registerQuitShortcut(
+  state: QuitShortcutState,
+  now: number,
+  windowMs = KEY_CHORD_TIMEOUT_MS,
+): 'armed' | 'quit' {
+  if (state.lastPressedAt > 0 && now - state.lastPressedAt <= windowMs) {
+    state.lastPressedAt = 0;
+    return 'quit';
+  }
+  state.lastPressedAt = now;
+  return 'armed';
+}
+
 /**
  * app.copy (interaction.rs): copy the last agent reply. Upstream copies the
  * markdown to the system clipboard; on Windows we pipe to clip.exe and fail
@@ -530,11 +550,13 @@ export async function runRepl(runtime: AgentRuntime) {
   // for write tools, mirroring the desktop approval broker.
   const sessionAllows = new Set<string>();
   let pendingAllowKey: string | undefined;
-  // Codex interaction.rs on_ctrl_c with DOUBLE_PRESS_QUIT_SHORTCUT_ENABLED at
-  // its upstream default (false): a running turn is interrupted at the next
-  // safe boundary; an idle composer quits immediately.
+  // Codex interaction.rs on_ctrl_c: a running turn is interrupted at the next
+  // safe boundary; an idle composer requires a second Ctrl-C inside the chord
+  // window ("ctrl+c again to quit").
+  const quitShortcut: QuitShortcutState = { lastPressedAt: 0 };
   const requestStop = () => {
     if (turnActive) {
+      quitShortcut.lastPressedAt = 0;
       if (cancelRequested) {
         runtime.ui.info('Already stopping at next safe point — wait for the current tool to finish.');
         return;
@@ -545,8 +567,16 @@ export async function runRepl(runtime: AgentRuntime) {
       return;
     }
     if (exiting) return;
+    if (registerQuitShortcut(quitShortcut, Date.now()) === 'armed') {
+      runtime.ui.info('Press Ctrl-C again to quit.');
+      return;
+    }
     exiting = true;
     output.write('\n');
+    // readline/promises does not reject a pending question when close() is
+    // called from a SIGINT listener; feed one newline so the awaiting
+    // readUserTurn settles, then close the interface.
+    try { rl.write('\n'); } catch { /* interface already gone */ }
     rl.close();
   };
   const interactiveRuntime: AgentRuntime = {
@@ -663,9 +693,17 @@ export async function runRepl(runtime: AgentRuntime) {
           : 'aicode> ';
         turn = await readUserTurn(rl, prompt);
       } catch (error) {
-        // rl.close() from Ctrl+C rejects the pending question (AbortError).
-        // Treat that as a clean exit, not an error loop.
-        if (exiting || (error instanceof Error && error.name === 'AbortError')) break;
+        // rl.close() from Ctrl+C / stdin EOF rejects the pending question.
+        // Treat that as a clean exit, not an error loop (readline throws
+        // ERR_USE_AFTER_CLOSE once the interface is gone).
+        const code = (error as { code?: string } | undefined)?.code;
+        if (
+          exiting
+          || (rl as unknown as { closed?: boolean }).closed
+          || input.readableEnded
+          || code === 'ERR_USE_AFTER_CLOSE'
+          || (error instanceof Error && error.name === 'AbortError')
+        ) break;
         runtime.ui.error(error instanceof Error ? error.message : String(error));
         continue;
       }

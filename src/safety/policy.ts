@@ -1,7 +1,8 @@
 import { createInterface } from 'node:readline/promises';
 import { stdin as input, stdout as output } from 'node:process';
 import { homedir } from 'node:os';
-import { isAbsolute, join, relative, resolve } from 'node:path';
+import { realpathSync } from 'node:fs';
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import type { ApprovalMode } from '../providers/types.js';
 import { analyzeCommand, isCredentialPath, splitCommandSegments, tokenizeCommand } from './commandAnalysis.js';
 import { evaluateNetworkTarget } from './network.js';
@@ -100,6 +101,46 @@ const autoAllowedCommandPatterns = [
  * The default is 'workspace' so every existing caller — and every test that
  * pins the confinement — keeps its behaviour without change.
  */
+/**
+ * Resolve the real (symlink/junction-free) path of `target`, including when the
+ * target itself does not exist yet: the nearest existing ancestor is resolved
+ * and the missing tail is appended. Writes create new files, so requiring the
+ * final component to exist would reject every legitimate new file; resolving
+ * the ancestor still catches a junction in the middle of the path.
+ */
+export function realPathForCheck(target: string): string {
+  let current = resolve(target);
+  const missing: string[] = [];
+  for (;;) {
+    try {
+      const real = realpathSync.native(current);
+      return missing.length === 0 ? real : resolve(real, ...missing.reverse());
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== 'ENOENT' && code !== 'ENOTDIR') throw error;
+      const parent = dirname(current);
+      if (parent === current) return resolve(target);
+      missing.push(basename(current));
+      current = parent;
+    }
+  }
+}
+
+/** Assert the real path lands under one of `roots`, then return the real path. */
+function assertRealPathUnder(roots: string[], target: string): string {
+  const realTarget = realPathForCheck(target);
+  for (const root of roots) {
+    let realRoot: string;
+    try {
+      realRoot = realpathSync.native(root);
+    } catch {
+      realRoot = resolve(root);
+    }
+    if (isPathInside(realRoot, realTarget)) return realTarget;
+  }
+  throw new Error(`Path escapes allowed roots through a link: ${target}`);
+}
+
 export function resolveWorkspacePath(
   workspaceRoot: string,
   targetPath: string,
@@ -114,6 +155,10 @@ export function resolveWorkspacePath(
   // check the guard saw a path not starting with `..` and admitted it, so any
   // other drive bypassed the workspace confinement entirely.
   if (rel === '' || (!rel.startsWith('..') && !isAbsolute(rel) && !resolve(rel).startsWith('..'))) {
+    // The lexical check above sees `.`/`..` only. A junction or symlink inside
+    // the workspace pointing outside passes it, so the real path must clear the
+    // same root before anything is opened.
+    assertRealPathUnder([workspaceRoot], resolved);
     return resolved;
   }
   throw new Error(`Path escapes workspace: ${targetPath}`);
@@ -144,21 +189,32 @@ export function resolveReadablePath(
   if (!raw) throw new Error('path is required');
   const normalized = raw.replace(/\\/g, '/');
 
+  const finish = (resolved: string) => {
+    if (scope === 'unrestricted') {
+      const real = realPathForCheck(resolved);
+      if (isCredentialPath(real)) {
+        throw new Error(`Path not allowed for read: ${resolved}. Credential stores are off limits.`);
+      }
+      return resolved;
+    }
+    assertUnderAllowedReadRoot(resolved, workspaceRoot);
+    const real = assertRealPathUnder(allowedReadRoots(workspaceRoot), resolved);
+    if (isCredentialPath(real)) {
+      throw new Error(`Path not allowed for read: ${resolved}. Credential stores are off limits.`);
+    }
+    return resolved;
+  };
+
   if (/^desktop(\/|$)/i.test(normalized)) {
     const rest = normalized.replace(/^desktop\/?/i, '');
     const desktop = join(homedir(), 'Desktop');
     const resolved = rest ? resolve(desktop, rest) : desktop;
-    if (scope === 'unrestricted') return resolved;
-    assertUnderAllowedReadRoot(resolved, workspaceRoot);
-    return resolved;
+    return finish(resolved);
   }
 
   // Absolute: already unambiguous.
   if (isAbsolute(raw) || /^[A-Za-z]:[\\/]/.test(raw)) {
-    const resolved = resolve(raw);
-    if (scope === 'unrestricted') return resolved;
-    assertUnderAllowedReadRoot(resolved, workspaceRoot);
-    return resolved;
+    return finish(resolve(raw));
   }
 
   // Relative: resolve it the same way, then apply the same allowlist. A path
@@ -166,16 +222,18 @@ export function resolveReadablePath(
   // fact that it climbed — so `../cli/package.json` and its absolute spelling
   // now agree.
   const resolved = resolve(workspaceRoot, raw);
-  if (scope === 'unrestricted') return resolved;
+  if (scope === 'unrestricted') return finish(resolved);
   try {
-    assertUnderAllowedReadRoot(resolved, workspaceRoot);
-    return resolved;
-  } catch {
+    return finish(resolved);
+  } catch (error) {
     // Preserve the friendlier Desktop alias: a bare filename may be meant as
     // Desktop/<name>, which the model writes without the `desktop/` prefix.
+    // A real link-escape must not be retried against Desktop, or a junction
+    // named like a file could still fall through here.
+    if (/link|junction|symbolic/i.test(error instanceof Error ? error.message : String(error))) throw error;
     const desktopCandidate = resolve(join(homedir(), 'Desktop'), raw);
     if (isPathInside(join(homedir(), 'Desktop'), desktopCandidate)) {
-      return desktopCandidate;
+      return finish(desktopCandidate);
     }
     throw new Error(`Path escapes workspace: ${targetPath}`);
   }
@@ -259,6 +317,10 @@ export function isAutoAllowedCommand(command: string) {
 export function isAllowedAppCommand(command: string, apps?: string[]): boolean {
   if (!apps || apps.length === 0) return false;
   const trimmed = command.trim();
+  // A newline is a command separator to cmd.exe even inside an allowed app's
+  // line: `notepad.exe\ngit restore .` used to match on the first token and
+  // bypass the destructive check entirely. No control character survives.
+  if (/[\u0000-\u001f\u007f]/.test(trimmed)) return false;
   if (/[;&|]/.test(trimmed)) return false;
   // Quoted program path takes precedence over whitespace tokenizing.
   const quoted = trimmed.match(/^"([^"]+)"/);
@@ -322,11 +384,24 @@ function containsDestructiveGit(command: string): boolean {
  */
 export function isDestructiveGitInvocation(subcommand: string, rest: string): boolean {
   if (subcommand === 'reset' && /(?:^|\s)--hard(?:\s|$)/i.test(rest)) return true;
-  if (subcommand === 'clean' && /(?:^|\s)-(?:d*[a-z]*f[a-z]*)(?:\s|$)/i.test(rest)) return true;
+  // `git clean -fdx` and its long spelling `git clean --force -d` are the same
+  // deletion. The old regex only understood the short flag cluster.
+  if (subcommand === 'clean' && /(?:^|\s)(?:--force(?:=\S*)?|-[a-z]*f[a-z]*)(?:\s|$)/i.test(rest)) return true;
   if ((subcommand === 'checkout' || subcommand === 'restore') && /(?:^|\s)(?:-f|--force)(?:\s|$)/i.test(rest)) return true;
+  // `git switch -f` / `--discard-changes` throws away local modifications.
+  if (subcommand === 'switch' && /(?:^|\s)(?:-f|--force|--discard-changes)(?:\s|$)/i.test(rest)) return true;
+  // `git worktree remove --force` deletes a linked working tree even when dirty.
+  if (subcommand === 'worktree' && /^\s*remove\b/i.test(rest) && /(?:^|\s)(?:-f|--force)(?:\s|$)/i.test(rest)) return true;
   // `git push -f` was not covered by the long-form-only rule, so a short-form
   // force push passed and — in auto mode with 任意应用 — ran with no prompt.
-  if (subcommand === 'push' && /(?:^|\s)(?:--force(?:-with-lease)?|-f)(?:\s|$)/i.test(rest)) return true;
+  // `--delete` and the `:ref` spelling delete remote branches just as finally.
+  if (subcommand === 'push' && (
+    /(?:^|\s)(?:--force(?:-with-lease)?|-f)(?:\s|$)/i.test(rest)
+    || /(?:^|\s)--delete(?:\s|$)/i.test(rest)
+    || /(?:^|\s):\S+/.test(rest)
+  )) return true;
+  // `git filter-branch` / `filter-repo` rewrite history irreversibly.
+  if (subcommand === 'filter-branch' || subcommand === 'filter-repo') return true;
   // `-D`/`-d` branch delete has a dedicated tool; a bare shell invocation of it
   // is not recoverable from the shell.
   if (subcommand === 'branch' && /(?:^|\s)(?:-d|-D|--delete)(?:\s|$)/i.test(rest)) return true;
@@ -354,10 +429,16 @@ export function isDestructiveGitInvocation(subcommand: string, rest: string): bo
  */
 function isDestructiveShellGit(command: string): boolean {
   const lowered = command.toLowerCase().replace(/\\/g, '/');
-  for (const match of lowered.matchAll(/git(?:\.exe)?\s+restore\b([^&|;\n]*)/g)) {
+  // `git -C . restore .`, `git --work-tree=. restore .`, `git -c k=v restore .`
+  // all name the same discard; the old regex required `restore` immediately
+  // after `git`, so a global option made it invisible.
+  const globalArgs = String.raw`(?:(?:-C|--git-dir|--work-tree|-c|--namespace|--exec-path)(?:=|\s+)?\S+\s+)*`;
+  const restorePattern = new RegExp(String.raw`git(?:\.exe)?\s+${globalArgs}restore\b([^&|;\n]*)`, 'g');
+  for (const match of lowered.matchAll(restorePattern)) {
     if (!/(?:^|\s)--staged(?:\s|$)/.test(match[1] ?? '')) return true;
   }
-  for (const match of lowered.matchAll(/git(?:\.exe)?\s+checkout\b([^&|;\n]*)/g)) {
+  const checkoutPattern = new RegExp(String.raw`git(?:\.exe)?\s+${globalArgs}checkout\b([^&|;\n]*)`, 'g');
+  for (const match of lowered.matchAll(checkoutPattern)) {
     const rest = (match[1] ?? '').trim();
     // `git checkout -- <paths>` and `git checkout .` overwrite working-tree
     // files; `git checkout main` / `-b x` just switch or create a branch.
@@ -391,12 +472,22 @@ export function isAutoAllowedWrite(
   targetPath: string,
   scope: PathScope = 'workspace',
 ) {
+  // Credential stores are never ordinary project output, however wide the
+  // scope is. The shell analyser already blocks `echo >> ~/.ssh/authorized_keys`;
+  // the write tool used to reach the same file silently under auto/完全访问.
+  if (isCredentialPath(targetPath)) return false;
   const normalizedTarget = targetPath.replace(/\\/g, '/').toLowerCase();
   if (normalizedTarget.startsWith('desktop/') && normalizedTarget.endsWith('.docx')) return true;
 
   let resolved: string;
   try {
     resolved = resolveWorkspacePath(workspaceRoot, targetPath, scope);
+  } catch {
+    return false;
+  }
+  if (isCredentialPath(resolved)) return false;
+  try {
+    if (isCredentialPath(realPathForCheck(resolved))) return false;
   } catch {
     return false;
   }
@@ -450,6 +541,7 @@ function hardDenyReason(options: {
  * are re-exported here so existing imports keep working.
  */
 export { evaluateNetworkTarget, isBlockedNetworkHost, hostMatchesAllowlist } from './network.js';
+export { isCredentialPath } from './commandAnalysis.js';
 
 export function decideApproval(options: {
   mode: ApprovalMode;
@@ -562,10 +654,6 @@ export function decideApproval(options: {
             : 'blocked destructive command pattern',
       };
     }
-    // Explicitly allowed apps run without confirmation in both auto and ask mode.
-    if (isAllowedAppCommand(command, options.allowedApps)) {
-      return { allowed: true, needsPrompt: false, reason: 'command runs an always-allowed app' };
-    }
     // Structural suspicion that is not automatically fatal — a workspace-scoped
     // recursive delete, a script host, an undecodable -EncodedCommand — must be
     // seen by a human even in auto mode. 完全访问 means "don't ask about the
@@ -594,6 +682,13 @@ export function decideApproval(options: {
     if (isDestructiveShellGit(command)) {
       return { allowed: true, needsPrompt: true, reason: DESTRUCTIVE_CONFIRM_REASON };
     }
+    // Explicitly allowed apps run without confirmation in both auto and ask
+    // mode — but only after every destructive check above. `notepad.exe` is
+    // harmless; `notepad.exe` followed by a newline and `git clean --force` is
+    // not the app the user allowlisted.
+    if (isAllowedAppCommand(command, options.allowedApps)) {
+      return { allowed: true, needsPrompt: false, reason: 'command runs an always-allowed app' };
+    }
     // "任意应用": auto mode may run any non-destructive command.
     if (options.mode === 'auto' && options.computerAnyApp) {
       return { allowed: true, needsPrompt: false, reason: 'computerAnyApp allows non-destructive commands in auto mode' };
@@ -611,6 +706,9 @@ export function decideApproval(options: {
     // that carry no path target and have destructive variants already excluded).
     // Such tools skip the path allowlist in auto mode but, like every write,
     // still prompt in ask mode and are refused in deny mode.
+    if (options.targetPath && isCredentialPath(options.targetPath)) {
+      return { allowed: false, needsPrompt: false, reason: 'credential stores are never writable, even in 完全访问' };
+    }
     if (!options.targetPath || !isAutoAllowedWrite(options.workspaceRoot, options.targetPath, pathScopeFor(options.mode))) {
       return { allowed: false, needsPrompt: false, reason: 'write target is not in auto approval allowlist' };
     }

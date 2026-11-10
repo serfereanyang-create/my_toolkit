@@ -2,6 +2,7 @@ import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import type { AppConfig, BeginnerRestoreConfig, CliArgs, DelegationLevel, FileConfig, FileProfileConfig } from './types.js';
 import type { ApprovalMode, ProviderName, ReasoningEffort } from '../providers/types.js';
+import { isApprovalMode } from '../providers/types.js';
 import type { ToolScope } from '../tools/scope.js';
 import { VENDOR_PROFILES, firstEnv, isVendorId } from '../providers/vendors.js';
 import { DEFAULT_DELEGATION_LEVEL } from '../agent/toolStrategy.js';
@@ -72,22 +73,24 @@ export async function loadConfig(args: CliArgs, env: NodeJS.ProcessEnv = process
   const profileConfig = profileName
     ? fileConfig.profiles?.[profileName] ?? (profileName === 'beginner' ? BEGINNER_PROFILE : undefined)
     : undefined;
-  if (profileName && fileConfig.profiles && !profileConfig && profileName !== 'beginner') throw new Error(`Profile not found in config: ${profileName}`);
+  if (profileName && !profileConfig && profileName !== 'beginner') throw new Error(`Profile not found in config: ${profileName}`);
   const mergedFileConfig = { ...withoutProfiles(fileConfig), ...profileConfig };
 
   const provider = args.provider ?? providerFromEnv(env) ?? mergedFileConfig.provider ?? 'openai';
+  const environmentBaseUrl = baseUrlFromEnv(provider, env);
+  const fileBaseUrl = mergedFileConfig.baseUrl;
   const model = args.model
-    ?? env[`${provider.toUpperCase()}_MODEL`]
     ?? vendorModelFromEnv(provider, env)
+    ?? envValue(env, `${provider.toUpperCase()}_MODEL`)
     ?? modelFromEnv(provider, env)
     ?? mergedFileConfig.model
     ?? defaultModels[provider];
-  const sessionDir = resolve(workspaceRoot, args.sessionDir ?? env.AICODE_SESSION_DIR ?? mergedFileConfig.sessionDir ?? '.aicode/sessions');
+  const sessionDir = resolve(workspaceRoot, args.sessionDir ?? envValue(env, 'AICODE_SESSION_DIR') ?? mergedFileConfig.sessionDir ?? '.aicode/sessions');
 
   return {
     provider,
     model,
-    baseUrl: args.baseUrl ?? baseUrlFromEnv(provider, env) ?? mergedFileConfig.baseUrl,
+    baseUrl: args.baseUrl ?? environmentBaseUrl ?? fileBaseUrl ?? defaultBaseUrl(provider),
     customProvider: args.customProvider ?? false,
     computerAnyApp: args.computerAnyApp ?? false,
     backgroundBrowser: args.backgroundBrowserOnly === true || args.backgroundBrowser === true,
@@ -124,7 +127,7 @@ export async function loadConfig(args: CliArgs, env: NodeJS.ProcessEnv = process
     autoReview: args.autoReview ?? autoReviewFromEnv(env) ?? mergedFileConfig.autoReview ?? false,
     delegation: args.delegation ?? delegationFromEnv(env) ?? mergedFileConfig.delegation ?? DEFAULT_DELEGATION_LEVEL,
     desktopBridge: args.desktopBridge ?? false,
-    usageLog: args.usageLog ?? env.AICODE_USAGE_LOG,
+    usageLog: args.usageLog ?? envValue(env, 'AICODE_USAGE_LOG'),
     reasoningEffort: args.reasoningEffort ?? reasoningEffortFromEnv(env) ?? mergedFileConfig.reasoningEffort,
     toolScope: args.toolScope ?? toolScopeFromEnv(env) ?? mergedFileConfig.toolScope,
     locale: mergedFileConfig.locale,
@@ -132,11 +135,12 @@ export async function loadConfig(args: CliArgs, env: NodeJS.ProcessEnv = process
     // the only place that assembles the user's live config) and OFF for
     // hand-built runtimes, which is what keeps tests and fixtures on one model:
     // routing a fixture to a live provider would turn `node --test` into network
-    // traffic. `--base-url` is an explicit "use exactly this endpoint" request
-    // (a local fixture, a proxy, a self-hosted gateway), so routing those calls
-    // to registry models would break the one thing the caller asked for. A
-    // config file or profile can still force it either way.
-    dispatch: mergedFileConfig.dispatch ?? !args.baseUrl,
+    // traffic. An explicitly configured endpoint — `--base-url`, the matching
+    // environment variable, or `baseUrl` in the config file — is a request to
+    // use exactly that endpoint (a local fixture, a proxy, a self-hosted
+    // gateway), so it turns tier routing off too. If only the built-in constant
+    // is in play (no explicit endpoint anywhere) dispatch stays on.
+    dispatch: mergedFileConfig.dispatch ?? !(args.baseUrl || environmentBaseUrl || fileBaseUrl),
     network: resolveNetworkConfig(env, mergedFileConfig),
   };
 }
@@ -168,11 +172,14 @@ function resolveNetworkConfig(
   const envFlag = env.AICODE_NETWORK;
   const disabledByEnv = envFlag === '0' || envFlag === 'false' || envFlag === 'off';
   const enabled = disabledByEnv ? false : fileConfig.network?.enabled ?? true;
-  const envList = env.AICODE_NETWORK_ALLOWLIST
-    ? env.AICODE_NETWORK_ALLOWLIST.split(',').map((s) => s.trim()).filter(Boolean)
+  const rawEnvList = envValue(env, 'AICODE_NETWORK_ALLOWLIST');
+  const envList = rawEnvList
+    ? rawEnvList.split(',').map((s) => s.trim()).filter(Boolean)
     : undefined;
   const fileList = fileConfig.network?.allowlist;
-  const allowlist = envList ?? (fileList && fileList.length ? fileList : DEFAULT_NETWORK_ALLOWLIST);
+  // An explicitly configured empty array means "allow nothing". Falling back to
+  // the default allowlist here would quietly re-open egress the user closed.
+  const allowlist = envList ?? (Array.isArray(fileList) ? fileList : DEFAULT_NETWORK_ALLOWLIST);
   // Proxy: the environment wins at request time (utils/proxy.ts), this is only
   // the settings-level fallback for machines that cannot set env variables.
   const proxy = fileConfig.network?.proxy?.trim() || undefined;
@@ -183,7 +190,7 @@ export function safeConfig(config: AppConfig) {
   return {
     provider: config.provider,
     model: config.model,
-    baseUrl: config.baseUrl,
+    baseUrl: redactBaseUrl(config.baseUrl),
     apiKey: redactSecret(config.apiKey),
     approval: config.approval,
     workspaceRoot: config.workspaceRoot,
@@ -193,6 +200,11 @@ export function safeConfig(config: AppConfig) {
     maxSteps: config.maxSteps,
     maxTokens: config.maxTokens,
     requestTimeoutMs: config.requestTimeoutMs,
+    dispatch: config.dispatch,
+    delegation: delegationLevelOf(config),
+    network: config.network
+      ? { enabled: config.network.enabled, allowlist: config.network.allowlist, proxy: config.network.proxy ? redactBaseUrl(config.network.proxy) : undefined }
+      : undefined,
     json: config.json,
     noColor: config.noColor,
     quiet: config.quiet,
@@ -217,67 +229,101 @@ export function requireProviderAuth(config: AppConfig) {
   throw new Error(`${variable} is required for provider ${config.provider}. Set it in the environment or .aicode/config.json.`);
 }
 
+/** Read an environment variable as "present" only when it contains non-blank text. */
+function envValue(env: NodeJS.ProcessEnv, name: string): string | undefined {
+  const value = env[name];
+  return typeof value === 'string' && value.trim() !== '' ? value.trim() : undefined;
+}
+
 function providerFromEnv(env: NodeJS.ProcessEnv): ProviderName | undefined {
-  const value = env.AICODE_PROVIDER;
-  if (value && isVendorId(value)) return value;
-  if (value === 'mock' || value === 'openai' || value === 'openai-responses' || value === 'anthropic' || value === 'gemini') return value;
-  return undefined;
+  const value = envValue(env, 'AICODE_PROVIDER');
+  if (value === undefined) return undefined;
+  // Unknown values used to fall through to `openai`, quietly sending a
+  // misspelled provider's traffic to the default endpoint. Fail loudly instead.
+  return providerValue(value);
 }
 
 function approvalFromEnv(env: NodeJS.ProcessEnv): ApprovalMode | undefined {
-  const value = env.AICODE_APPROVAL;
-  if (value === 'ask' || value === 'auto' || value === 'deny') return value;
-  return undefined;
+  const value = envValue(env, 'AICODE_APPROVAL');
+  return value === undefined ? undefined : approvalValue(value);
 }
 
 function reasoningEffortFromEnv(env: NodeJS.ProcessEnv): ReasoningEffort | undefined {
-  const value = env.AICODE_REASONING_EFFORT;
-  if (value === 'auto' || value === 'off' || value === 'low' || value === 'medium' || value === 'high' || value === 'max') return value;
-  return undefined;
+  const value = envValue(env, 'AICODE_REASONING_EFFORT');
+  if (value === undefined) return undefined;
+  return reasoningEffortValue(value);
 }
 
 function toolScopeFromEnv(env: NodeJS.ProcessEnv): ToolScope | undefined {
-  const value = env.AICODE_TOOL_SCOPE;
-  if (value === 'auto' || value === 'compact' || value === 'standard' || value === 'full') return value;
-  return undefined;
+  const value = envValue(env, 'AICODE_TOOL_SCOPE');
+  if (value === undefined) return undefined;
+  return toolScopeValue(value);
 }
 
 function modelFromEnv(provider: ProviderName, env: NodeJS.ProcessEnv) {
-  if (provider === 'openai-responses') return env.OPENAI_RESPONSES_MODEL ?? env.OPENAI_MODEL;
-  if (provider === 'openai') return env.OPENAI_MODEL;
-  if (provider === 'anthropic') return env.ANTHROPIC_MODEL;
-  if (provider === 'gemini') return env.GEMINI_MODEL;
-  return env.MOCK_MODEL;
+  if (provider === 'openai-responses') return envValue(env, 'OPENAI_RESPONSES_MODEL') ?? envValue(env, 'OPENAI_MODEL');
+  if (provider === 'openai') return envValue(env, 'OPENAI_MODEL');
+  if (provider === 'anthropic') return envValue(env, 'ANTHROPIC_MODEL');
+  if (provider === 'gemini') return envValue(env, 'GEMINI_MODEL');
+  return envValue(env, 'MOCK_MODEL');
 }
 
 /** 厂商档案的多名环境变量（XAI/GROK、ZHIPU/GLM、MOONSHOT/KIMI 等）。 */
 function vendorModelFromEnv(provider: ProviderName, env: NodeJS.ProcessEnv) {
   if (!isVendorId(provider)) return undefined;
-  return firstEnv(VENDOR_PROFILES[provider].modelEnvVars, env);
+  return firstEnv(VENDOR_PROFILES[provider].modelEnvVars, env)?.trim() || undefined;
 }
 
-function baseUrlFromEnv(provider: ProviderName, env: NodeJS.ProcessEnv) {
+/** Vendor-specific endpoint variables, first non-empty wins. */
+function vendorBaseUrlEnvVars(provider: ProviderName): string[] {
+  if (provider === 'grok') return ['XAI_BASE_URL', 'GROK_BASE_URL'];
+  if (provider === 'glm') return ['ZHIPU_BASE_URL', 'GLM_BASE_URL', 'ZAI_BASE_URL'];
+  if (provider === 'kimi') return ['MOONSHOT_BASE_URL', 'KIMI_BASE_URL'];
+  if (provider === 'deepseek') return ['DEEPSEEK_BASE_URL'];
+  return [`${provider.toUpperCase()}_BASE_URL`];
+}
+
+/**
+ * Environment-supplied endpoint only.
+ *
+ * This used to bake the built-in constant into the return value for every
+ * provider, which made the file's `baseUrl` dead code (`env ?? file ?? default`
+ * could never reach `file`). Defaults now live in `defaultBaseUrl`, after the
+ * file, so precedence is CLI > env > file > constant.
+ */
+function baseUrlFromEnv(provider: ProviderName, env: NodeJS.ProcessEnv): string | undefined {
   if (isVendorId(provider)) {
-    const vendor = VENDOR_PROFILES[provider];
-    return env[`${provider.toUpperCase()}_BASE_URL`] ?? vendor.defaultBaseUrl;
+    const value = firstEnv(vendorBaseUrlEnvVars(provider), env);
+    return value?.trim() || undefined;
   }
-  if (provider === 'openai-responses') return env.OPENAI_RESPONSES_BASE_URL ?? env.AICODE_OPENAI_BASE_URL ?? 'https://api.openai.com/v1';
-  if (provider === 'openai') return env.AICODE_OPENAI_BASE_URL ?? 'https://ai.furry.edu.gr/v1';
-  if (provider === 'anthropic') return env.ANTHROPIC_BASE_URL ?? 'https://api.anthropic.com/v1';
-  if (provider === 'gemini') return env.GEMINI_BASE_URL;
+  if (provider === 'openai-responses') return envValue(env, 'OPENAI_RESPONSES_BASE_URL') ?? envValue(env, 'AICODE_OPENAI_BASE_URL');
+  if (provider === 'openai') return envValue(env, 'AICODE_OPENAI_BASE_URL') ?? envValue(env, 'OPENAI_BASE_URL');
+  if (provider === 'anthropic') return envValue(env, 'ANTHROPIC_BASE_URL');
+  if (provider === 'gemini') return envValue(env, 'GEMINI_BASE_URL');
+  return undefined;
+}
+
+function defaultBaseUrl(provider: ProviderName): string | undefined {
+  if (isVendorId(provider)) return VENDOR_PROFILES[provider].defaultBaseUrl;
+  if (provider === 'openai-responses') return 'https://api.openai.com/v1';
+  if (provider === 'openai') return 'https://ai.furry.edu.gr/v1';
+  if (provider === 'anthropic') return 'https://api.anthropic.com/v1';
   return undefined;
 }
 
 function apiKeyFromEnv(provider: ProviderName, env: NodeJS.ProcessEnv) {
-  if (isVendorId(provider)) return firstEnv(VENDOR_PROFILES[provider].apiKeyEnvVars, env);
-  if (provider === 'openai' || provider === 'openai-responses') return env.OPENAI_API_KEY;
-  if (provider === 'anthropic') return env.ANTHROPIC_API_KEY;
+  if (isVendorId(provider)) {
+    const value = firstEnv(VENDOR_PROFILES[provider].apiKeyEnvVars, env);
+    return value?.trim() || undefined;
+  }
+  if (provider === 'openai' || provider === 'openai-responses') return envValue(env, 'OPENAI_API_KEY');
+  if (provider === 'anthropic') return envValue(env, 'ANTHROPIC_API_KEY');
   // Gemini's own documented variable. It used to fall through to
   // MOCK_API_KEY, so `--provider gemini` with GEMINI_API_KEY set failed
   // `requireProviderAuth` ("GEMINI_API_KEY is required") and the provider
   // itself then threw on the first call.
-  if (provider === 'gemini') return env.GEMINI_API_KEY;
-  return env.MOCK_API_KEY;
+  if (provider === 'gemini') return envValue(env, 'GEMINI_API_KEY');
+  return envValue(env, 'MOCK_API_KEY');
 }
 
 function maxStepsFromEnv(env: NodeJS.ProcessEnv) {
@@ -321,7 +367,11 @@ function delegationFromEnv(env: NodeJS.ProcessEnv): DelegationLevel | undefined 
 
 async function readFileConfig(path: string): Promise<FileConfig> {
   try {
-    const parsed = JSON.parse(await readFile(path, 'utf8')) as unknown;
+    const text = await readFile(path, 'utf8');
+    // Windows Notepad and some PowerShell redirects write UTF-8 with a BOM.
+    // `JSON.parse('﻿{...}')` throws, which used to stop the CLI before it
+    // could even report a config error.
+    const parsed = JSON.parse(text.replace(/^﻿/, '')) as unknown;
     if (!isRecord(parsed)) throw new Error('expected a JSON object');
     return normalizeFileConfig(parsed);
   } catch (error) {
@@ -332,7 +382,7 @@ async function readFileConfig(path: string): Promise<FileConfig> {
 
 function normalizeFileConfig(input: Record<string, unknown>): FileConfig {
   const base = normalizeProfile(input);
-  const defaultProfile = typeof input.defaultProfile === 'string' ? input.defaultProfile : undefined;
+  const defaultProfile = typeof input.defaultProfile === 'string' && input.defaultProfile.trim() ? input.defaultProfile.trim() : undefined;
   const profiles = isRecord(input.profiles)
     ? Object.fromEntries(Object.entries(input.profiles).filter(([, value]) => isRecord(value)).map(([name, value]) => [name, normalizeProfile(value as Record<string, unknown>)]))
     : undefined;
@@ -344,24 +394,62 @@ function reasoningEffortValue(value: unknown): ReasoningEffort | undefined {
 }
 
 function normalizeProfile(input: Record<string, unknown>): FileProfileConfig {
-  return {
-    provider: providerValue(input.provider),
-    model: typeof input.model === 'string' ? input.model : undefined,
-    baseUrl: typeof input.baseUrl === 'string' ? input.baseUrl : undefined,
-    apiKey: typeof input.apiKey === 'string' ? input.apiKey : undefined,
-    approval: approvalValue(input.approval),
-    reasoningEffort: reasoningEffortValue(input.reasoningEffort),
-    sessionDir: typeof input.sessionDir === 'string' ? input.sessionDir : undefined,
-    maxSteps: typeof input.maxSteps === 'number' && Number.isInteger(input.maxSteps) && input.maxSteps > 0 ? input.maxSteps : undefined,
-    maxTokens: typeof input.maxTokens === 'number' && Number.isInteger(input.maxTokens) && input.maxTokens > 0 ? input.maxTokens : undefined,
-    requestTimeoutMs: typeof input.requestTimeoutMs === 'number' && Number.isSafeInteger(input.requestTimeoutMs) && input.requestTimeoutMs > 0 && input.requestTimeoutMs <= 2_147_483_647 ? input.requestTimeoutMs : undefined,
-    autoReview: typeof input.autoReview === 'boolean' ? input.autoReview : undefined,
-    dispatch: typeof input.dispatch === 'boolean' ? input.dispatch : undefined,
-    delegation: delegationValue(input.delegation),
-    toolScope: toolScopeValue(input.toolScope),
-    locale: input.locale === 'zh' || input.locale === 'en' ? input.locale : undefined,
-    network: normalizeNetwork(input.network),
-  };
+  // Defined-only merge: a key the profile did not write must not exist on the
+  // returned object at all. Returning every key (with `undefined` for absent
+  // ones) made `{...topLevel, ...profile}` overwrite the top-level provider,
+  // apiKey, approval and network with `undefined` for any profile that only
+  // set `model`.
+  const out: FileProfileConfig = {};
+  const provider = providerValue(input.provider);
+  if (provider !== undefined) out.provider = provider;
+  const model = stringValue(input.model, 'model');
+  if (model !== undefined) out.model = model;
+  const baseUrl = stringValue(input.baseUrl, 'baseUrl');
+  if (baseUrl !== undefined) out.baseUrl = baseUrl;
+  const apiKey = stringValue(input.apiKey, 'apiKey');
+  if (apiKey !== undefined) out.apiKey = apiKey;
+  const approval = approvalValue(input.approval);
+  if (approval !== undefined) out.approval = approval;
+  const reasoningEffort = reasoningEffortValue(input.reasoningEffort);
+  if (reasoningEffort !== undefined) out.reasoningEffort = reasoningEffort;
+  const sessionDir = stringValue(input.sessionDir, 'sessionDir');
+  if (sessionDir !== undefined) out.sessionDir = sessionDir;
+  const maxSteps = positiveIntegerValue(input.maxSteps);
+  if (maxSteps !== undefined) out.maxSteps = maxSteps;
+  const maxTokens = positiveIntegerValue(input.maxTokens);
+  if (maxTokens !== undefined) out.maxTokens = maxTokens;
+  if (typeof input.requestTimeoutMs === 'number' && Number.isSafeInteger(input.requestTimeoutMs) && input.requestTimeoutMs > 0 && input.requestTimeoutMs <= 2_147_483_647) {
+    out.requestTimeoutMs = input.requestTimeoutMs;
+  }
+  if (typeof input.autoReview === 'boolean') out.autoReview = input.autoReview;
+  if (typeof input.dispatch === 'boolean') out.dispatch = input.dispatch;
+  const delegation = delegationValue(input.delegation);
+  if (delegation !== undefined) out.delegation = delegation;
+  const toolScope = toolScopeValue(input.toolScope);
+  if (toolScope !== undefined) out.toolScope = toolScope;
+  if (input.locale === 'zh' || input.locale === 'en') out.locale = input.locale;
+  const network = normalizeNetwork(input.network);
+  if (network !== undefined) out.network = network;
+  return out;
+}
+
+/**
+ * A configured string must be a non-blank string.
+ *
+ * `typeof v === 'string'` used to let `""` and `"   "` through, which produced
+ * an empty model id, a session dir equal to the workspace root, and an empty
+ * API key that still satisfied `apiKey ? ...` in some paths.
+ */
+function stringValue(value: unknown, field: string): string | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== 'string') throw new Error(`${field} must be a string`);
+  const trimmed = value.trim();
+  if (trimmed === '') throw new Error(`${field} must not be blank`);
+  return trimmed;
+}
+
+function positiveIntegerValue(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isInteger(value) && value > 0 ? value : undefined;
 }
 
 function delegationValue(value: unknown): DelegationLevel | undefined {
@@ -372,13 +460,40 @@ function toolScopeValue(value: unknown): ToolScope | undefined {
   return value === 'auto' || value === 'compact' || value === 'standard' || value === 'full' ? value : undefined;
 }
 
+function booleanSetting(value: unknown): boolean | undefined {
+  if (typeof value === 'boolean') return value;
+  if (value === 0 || value === 1) return value === 1;
+  if (typeof value === 'string') {
+    const normalized = value.trim().toLowerCase();
+    if (normalized === 'true' || normalized === '1' || normalized === 'yes' || normalized === 'on') return true;
+    if (normalized === 'false' || normalized === '0' || normalized === 'no' || normalized === 'off') return false;
+  }
+  return undefined;
+}
+
 function normalizeNetwork(value: unknown): { enabled?: boolean; allowlist?: string[]; proxy?: string } | undefined {
-  if (!isRecord(value)) return undefined;
-  const enabled = typeof value.enabled === 'boolean' ? value.enabled : undefined;
-  const allowlist = Array.isArray(value.allowlist)
-    ? value.allowlist.filter((entry): entry is string => typeof entry === 'string')
-    : undefined;
-  const proxy = typeof value.proxy === 'string' && value.proxy.trim() ? value.proxy.trim() : undefined;
+  if (value === undefined || value === null) return undefined;
+  if (!isRecord(value)) throw new Error('network must be an object');
+  let enabled: boolean | undefined;
+  if (value.enabled !== undefined && value.enabled !== null) {
+    enabled = booleanSetting(value.enabled);
+    if (enabled === undefined) {
+      throw new Error('network.enabled must be a boolean or one of "true"/"false"/"1"/"0"/"yes"/"no"/"on"/"off"');
+    }
+  }
+  let allowlist: string[] | undefined;
+  if (value.allowlist !== undefined && value.allowlist !== null) {
+    if (!Array.isArray(value.allowlist)) throw new Error('network.allowlist must be an array of host names');
+    allowlist = value.allowlist.map((entry, index) => {
+      if (typeof entry !== 'string') throw new Error(`network.allowlist[${index}] must be a string`);
+      return entry;
+    });
+  }
+  let proxy: string | undefined;
+  if (value.proxy !== undefined && value.proxy !== null) {
+    if (typeof value.proxy !== 'string') throw new Error('network.proxy must be a string');
+    proxy = value.proxy.trim() || undefined;
+  }
   if (enabled === undefined && allowlist === undefined && proxy === undefined) return undefined;
   return { enabled, allowlist, proxy };
 }
@@ -389,17 +504,36 @@ function withoutProfiles(config: FileConfig): FileProfileConfig {
 }
 
 function providerValue(value: unknown): ProviderName | undefined {
-  return typeof value === 'string' && (value === 'mock' || value === 'openai' || value === 'openai-responses' || value === 'anthropic' || value === 'gemini' || isVendorId(value)) ? value as ProviderName : undefined;
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== 'string') throw new Error('provider must be a string');
+  const normalized = value.trim();
+  if (normalized === '') throw new Error('provider must not be blank');
+  if (normalized === 'mock' || normalized === 'openai' || normalized === 'openai-responses' || normalized === 'anthropic' || normalized === 'gemini' || isVendorId(normalized)) {
+    return normalized as ProviderName;
+  }
+  // A typo such as `openai-response` used to become `openai` and send the
+  // request to the default endpoint while keeping the typed model name.
+  throw new Error(`Unsupported provider: ${normalized}`);
 }
 
 function approvalValue(value: unknown): ApprovalMode | undefined {
-  return value === 'ask' || value === 'auto' || value === 'deny' ? value : undefined;
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== 'string') throw new Error('approval must be a string');
+  const normalized = value.trim().toLowerCase();
+  if (!isApprovalMode(normalized)) throw new Error(`Unsupported approval mode: ${value}`);
+  return normalized;
 }
 
 function redactSecret(value: string | undefined) {
   if (!value) return undefined;
   if (value.length <= 8) return '***';
   return `${value.slice(0, 4)}...${value.slice(-4)}`;
+}
+
+/** Mask userinfo embedded in a URL (`https://user:token@gateway/v1`). */
+function redactBaseUrl(value: string | undefined): string | undefined {
+  if (!value) return undefined;
+  return value.replace(/\/\/([^/@]+)@/, '//***@');
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

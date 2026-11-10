@@ -1,6 +1,21 @@
 export type ProviderName = 'mock' | 'openai' | 'openai-responses' | 'anthropic' | 'gemini' | 'grok' | 'glm' | 'kimi' | 'deepseek';
 
-export type ApprovalMode = 'ask' | 'auto' | 'deny' | 'plan';
+/**
+ * The one approval-mode enum.
+ *
+ * The config file parser, the environment parser, the CLI flag parser and the
+ * `ApprovalMode` type all read this array (the CLI still carries a local Set —
+ * `src/cli/args.ts` is outside this change's file set). Keeping the values in
+ * one place is what stops `plan` from being accepted by the type/CLI and
+ * silently downgraded to `ask` by the file/env parsers.
+ */
+export const APPROVAL_MODES = ['ask', 'auto', 'deny', 'plan'] as const;
+
+export type ApprovalMode = (typeof APPROVAL_MODES)[number];
+
+export function isApprovalMode(value: unknown): value is ApprovalMode {
+  return typeof value === 'string' && (APPROVAL_MODES as readonly string[]).includes(value);
+}
 
 export type AgentRole = 'system' | 'user' | 'assistant' | 'tool';
 

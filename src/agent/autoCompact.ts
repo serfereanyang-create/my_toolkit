@@ -3,8 +3,10 @@ import { withModelRetry } from '../providers/retry.js';
 import { withRequestControl } from '../providers/requestControl.js';
 import { throwIfAborted } from '../utils/cancellation.js';
 import type { AgentRuntime } from './agent.js';
-import { compactMessagesForModel } from './contextBudget.js';
-import { autoCompactTokenLimit, resolveModelContextWindow } from './modelWindows.js';
+import { compactMessagesForModel, truncateTextToTokenBudget } from './contextBudget.js';
+import { APPROX_BYTES_PER_TOKEN, AUTO_COMPACT_WINDOW_FRACTION, autoCompactTokenLimit, resolveModelContextWindow } from './modelWindows.js';
+
+export { APPROX_BYTES_PER_TOKEN, AUTO_COMPACT_WINDOW_FRACTION };
 
 /**
  * Auto-compact, ported from openai/codex (codex-rs/core/src/compact.rs +
@@ -15,9 +17,9 @@ import { autoCompactTokenLimit, resolveModelContextWindow } from './modelWindows
  * - token estimate: ceil(utf8 bytes / 4) (upstream APPROX_BYTES_PER_TOKEN)
  * - summarization prompt: handoff summary for another LLM (upstream
  *   SUMMARIZATION_PROMPT), sent as a trailing user message with no tools
- * - after compaction: summary stub + the most recent user messages
- *   (upstream keeps user messages within a 20k-token budget; we keep the
- *   latest two verbatim)
+ * - after compaction: summary stub + the most recent real user messages within
+ *   upstream's 20k-token budget (codex `COMPACT_USER_MESSAGE_MAX_TOKENS`); prior
+ *   summary stubs are excluded.
  * - window size: AICODE_CONTEXT_WINDOW, else the model table in modelWindows.ts,
  *   else a conservative fallback. Upstream reads it from /models metadata; our
  *   multi-vendor CLI has no metadata endpoint, so the table stands in.
@@ -30,11 +32,18 @@ import { autoCompactTokenLimit, resolveModelContextWindow } from './modelWindows
  * discarded most of it.
  */
 
-export const AUTO_COMPACT_WINDOW_FRACTION = 0.9;
-export const APPROX_BYTES_PER_TOKEN = 4;
-/** Do not compact short sessions — the stub would lose more than it saves. */
-export const AUTO_COMPACT_MIN_MESSAGES = 8;
-/** compact.rs retains recent user messages after the summary stub. */
+/**
+ * codex has no message-count floor: a single oversized message is exactly the
+ * case pre-turn compaction exists for. Kept at 1 only to avoid an empty-history
+ * no-op; the threshold is the 90% token limit.
+ */
+export const AUTO_COMPACT_MIN_MESSAGES = 1;
+/** compact.rs: how many recent user-message tokens survive the summary stub. */
+export const COMPACT_USER_MESSAGE_MAX_TOKENS = 20_000;
+/**
+ * @deprecated codex retains a 20k-token window, not a fixed message count.
+ * Kept exported so older tests/embedders that imported the name still compile.
+ */
 export const AUTO_COMPACT_KEEP_RECENT_USER = 2;
 
 export function resolveContextWindowTokens(model?: string): number {
@@ -55,20 +64,61 @@ export function shouldAutoCompact(
   return estimatedTokens >= autoCompactTokenLimit(windowTokens);
 }
 
+/** True for a previous compaction's summary stub, which must not be retained as a user message. */
+export function isSummaryMessage(content: string): boolean {
+  return content.startsWith(`${SUMMARY_PREFIX}\n`) || content.startsWith('[compacted session history]');
+}
+
+/**
+ * compact.rs `build_compacted_history`: keep the newest real user messages
+ * within `maxTokens`, dropping older ones and truncating the one that straddles
+ * the budget. Assistant/tool messages are not retained; the summary stub stands
+ * in for the rest of the history. Prior summary stubs are excluded — otherwise
+ * a second compaction would retain the first summary as if it were a user turn.
+ */
+export function selectRecentUserMessages(
+  messages: AgentMessage[],
+  maxTokens: number = COMPACT_USER_MESSAGE_MAX_TOKENS,
+): AgentMessage[] {
+  const selected: AgentMessage[] = [];
+  let remaining = Math.max(0, Math.floor(maxTokens));
+  for (let index = messages.length - 1; index >= 0 && remaining > 0; index -= 1) {
+    const message = messages[index]!;
+    if (message.role !== 'user' || isSummaryMessage(message.content)) continue;
+    const tokens = estimateTokens(message.content);
+    if (tokens <= remaining) {
+      selected.push(message);
+      remaining -= tokens;
+      continue;
+    }
+    // compact.rs truncates the straddling message to the remaining budget and
+    // stops; the marker is outside the retained-text budget.
+    selected.push({ ...message, content: truncateTextToTokenBudget(message.content, remaining), parts: undefined });
+    remaining = 0;
+  }
+  return selected.reverse();
+}
+
 /** Tokens currently held in the session, by the upstream bytes/4 estimate. */
 export function sessionTokens(messages: AgentMessage[]): number {
   return estimateTokens(messages.map((message) => message.content).join('\n'));
 }
 
-/** upstream prompts/templates/compact/prompt.md (SUMMARIZATION_PROMPT). */
+/** upstream prompts/templates/compact/prompt.md (SUMMARIZATION_PROMPT), verbatim. */
 export const SUMMARIZATION_PROMPT =
-  'You are performing a CONTEXT CHECKPOINT COMPACTION. Create a handoff summary for another LLM '
-  + 'that will resume the task. Include: current progress and key decisions made; important context, '
-  + 'constraints, or user preferences; what remains to be done (clear next steps); any critical data, '
-  + 'examples, or references needed to continue. Be concise and structured.';
+  'You are performing a CONTEXT CHECKPOINT COMPACTION. Create a handoff summary for another LLM that will resume the task.\n\n'
+  + 'Include:\n'
+  + '- Current progress and key decisions made\n'
+  + '- Important context, constraints, or user preferences\n'
+  + '- What remains to be done (clear next steps)\n'
+  + '- Any critical data, examples, or references needed to continue\n\n'
+  + 'Be concise, structured, and focused on helping the next LLM seamlessly continue the work.\n';
 
-/** compact.rs SUMMARY_PREFIX semantics. */
-export const SUMMARY_PREFIX = '[compacted session history] Another agent started this task and produced the following handoff summary.';
+/**
+ * compact.rs SUMMARY_PREFIX semantics, with the CLI's stable marker kept at the
+ * front because session/store.ts recognizes compaction stubs by that marker.
+ */
+export const SUMMARY_PREFIX = '[compacted session history] Another language model started to solve this problem and produced a summary of its thinking process. You also have access to the state of the tools that were used by that language model. Use this to build on the work that has already been done and avoid duplicating work. Here is the summary produced by the other language model, use the information in this summary to assist with your own analysis:';
 
 /**
  * compact.rs: the summarization request = full history + trailing user prompt,
@@ -199,13 +249,14 @@ async function runAutoCompact(
       .join('\n\n');
     if (!summary) throw new Error('empty compaction summary');
 
-    const recentUser = [...messages]
-      .reverse()
-      .filter((message) => message.role === 'user')
-      .slice(0, AUTO_COMPACT_KEEP_RECENT_USER)
-      .reverse();
+    // compact.rs build_compacted_history: newest real user messages within a
+    // 20k-token budget, summary stub in front. The stub stays first (rather than
+    // last as upstream) because session/store.ts identifies a compacted
+    // transcript by a first-message marker; the retained-window rule is the
+    // same.
+    const recentUser = selectRecentUserMessages(messages);
     runtime.session.messages = [
-      { role: 'user', content: `${SUMMARY_PREFIX}\n\n${summary}`, createdAt: new Date().toISOString() },
+      { role: 'user', content: `${SUMMARY_PREFIX}\n${summary}`, createdAt: new Date().toISOString() },
       ...recentUser,
     ];
     // The server-side continuation chain (Responses API `previous_response_id`)

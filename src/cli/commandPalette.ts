@@ -87,6 +87,7 @@ export function formatHelpText(): string {
     ...commandPaletteItems().map((item) => `${item.keyword.padEnd(14)} ${item.detail}`),
     '',
     'In interactive TTY: /help opens a floating menu (↑/↓ Enter Esc).',
+    'Esc cancels a running turn (idle: esc esc edits the previous message). Ctrl-C twice exits.',
     'Multiline: """ … """ or /paste · Text limit ~25KB',
   ].join('\n');
 }

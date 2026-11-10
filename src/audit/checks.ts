@@ -1,7 +1,8 @@
 import { access, readFile } from 'node:fs/promises';
+import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { createDefaultToolRegistry } from '../tools/index.js';
-import { isAutoAllowedCommand, isBlockedCommand, isInsideWorkspace } from '../safety/policy.js';
+import { isAutoAllowedCommand, isAutoAllowedWrite, isBlockedCommand, isInsideWorkspace } from '../safety/policy.js';
 import { createMockProvider } from '../providers/mock.js';
 
 export type AuditResult = {
@@ -142,7 +143,13 @@ function buildChecks(root: string): Check[] {
     'src/mcp/bridge.ts',
     'src/mcp/manager.ts',
     'src/safety/policy.ts',
+    'src/safety/commandAnalysis.ts',
+    'src/safety/commandJobs.ts',
+    'src/safety/network.ts',
+    'src/safety/autoReview.ts',
+    'src/safety/promptInjection.ts',
     'src/safety/sandbox.ts',
+    'src/review/reviewer.ts',
     'src/audit/checks.ts',
     'tests/cli-process.test.ts',
     'tests/activity.test.ts',
@@ -190,6 +197,9 @@ function buildChecks(root: string): Check[] {
     'tests/fixtures/mcp-echo-server.mjs',
     'tests/input-attachments.test.ts',
     'tests/read-paths.test.ts',
+    'tests/sandbox-tiers.test.ts',
+    'tests/approval-policy-bypass.test.ts',
+    'tests/safety-parity.test.ts',
     'tests/cache-probe.test.ts',
     'tests/i18n.test.ts',
     'tests/markdown.test.ts',
@@ -355,7 +365,19 @@ function buildChecks(root: string): Check[] {
   checks.push({ name: 'policy has deny mode handling', run: () => contains('src/safety/policy.ts', "mode === 'deny'") });
   checks.push({ name: 'policy has interactive approval prompt marker', run: () => contains('src/safety/policy.ts', 'needsPrompt') });
   checks.push({ name: 'policy exposes askForApproval', run: () => contains('src/safety/policy.ts', 'askForApproval') });
-  checks.push({ name: 'policy has auto write allowlist', run: () => contains('src/safety/policy.ts', '.smoke/') });
+  checks.push({
+    name: 'policy auto write allowlist is behavioural',
+    run: () =>
+      isAutoAllowedWrite(workspace, 'src/index.ts')
+      && !isAutoAllowedWrite(workspace, '.git/config')
+      && !isAutoAllowedWrite(workspace, 'node_modules/pkg/index.js'),
+  });
+  checks.push({
+    name: 'policy blocks credential writes in auto mode',
+    run: () =>
+      !isAutoAllowedWrite(workspace, join(homedir(), '.ssh', 'authorized_keys'), 'unrestricted')
+      && !isAutoAllowedWrite(workspace, join(homedir(), '.aws', 'credentials'), 'unrestricted'),
+  });
 
   const configNeedles = ['loadConfig', 'safeConfig', 'requireProviderAuth', 'defaultProfile', 'profiles', 'redactSecret'];
   configNeedles.forEach((needle) => checks.push({ name: `config source contains ${needle}`, run: () => contains('src/config/config.ts', needle) }));

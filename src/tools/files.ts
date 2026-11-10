@@ -1,7 +1,8 @@
 import { inflateRawSync } from 'node:zlib';
-import { mkdir, readFile, readdir, stat, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, readdir, realpath, stat, writeFile } from 'node:fs/promises';
 import { dirname, extname, join, relative } from 'node:path';
 import { pathScopeFor, resolveReadablePath, resolveWorkspacePath } from '../safety/policy.js';
+import { isCredentialPath } from '../safety/commandAnalysis.js';
 import { lineDiff } from './lineDiff.js';
 import type { ToolDefinition } from './types.js';
 import { isIgnoredDirName } from '../workspace/ignored.js';
@@ -76,8 +77,20 @@ export const readFileTool: ToolDefinition<{ path: string; maxBytes: number }> = 
   },
   async execute(input, context) {
     const target = resolveReadablePath(context.workspaceRoot, input.path, pathScopeFor(context.approval));
-    if (extname(target).toLowerCase() === '.docx') {
-      const extracted = await extractDocxText(target);
+    // Resolve links after the lexical fence and re-run the same allowlist on
+    // the real path: a junction inside the workspace must not read outside it.
+    let openTarget = target;
+    try {
+      const real = await realpath(target);
+      if (real !== target) {
+        resolveReadablePath(context.workspaceRoot, real, pathScopeFor(context.approval));
+        openTarget = real;
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
+    if (extname(openTarget).toLowerCase() === '.docx') {
+      const extracted = await extractDocxText(openTarget);
       const sliced = extracted.slice(0, input.maxBytes);
       return {
         ok: true,
@@ -86,7 +99,7 @@ export const readFileTool: ToolDefinition<{ path: string; maxBytes: number }> = 
       };
     }
 
-    const buffer = await readFile(target);
+    const buffer = await readFile(openTarget);
     if (looksBinary(buffer) && !isProbablyUtf8Text(buffer)) {
       return {
         ok: false,
@@ -113,12 +126,26 @@ export const writeFileTool: ToolDefinition<{ path: string; content: string }> = 
   },
   async execute(input, context) {
     const target = resolveWorkspacePath(context.workspaceRoot, input.path, pathScopeFor(context.approval));
-    const checkpoint = await context.checkpoints?.beforeWrite(target);
-    await mkdir(dirname(target), { recursive: true });
+    // Even a human-approved write must not land in a credential store, and the
+    // real path must clear the same root as the lexical one (junction escape).
+    if (isCredentialPath(target)) throw new Error(`Refusing to write a credential store: ${input.path}`);
+    let openTarget = target;
+    try {
+      const real = await realpath(target);
+      if (real !== target) {
+        resolveWorkspacePath(context.workspaceRoot, real, pathScopeFor(context.approval));
+        if (isCredentialPath(real)) throw new Error(`Refusing to write a credential store: ${input.path}`);
+        openTarget = real;
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
+    const checkpoint = await context.checkpoints?.beforeWrite(openTarget);
+    await mkdir(dirname(openTarget), { recursive: true });
     // Capture the prior contents (empty when the file is new) so we can report
     // the genuine added/removed line counts, not an estimate.
-    const previous = await readFileOrEmpty(target);
-    await writeFile(target, input.content, 'utf8');
+    const previous = await readFileOrEmpty(openTarget);
+    await writeFile(openTarget, input.content, 'utf8');
     await context.checkpoints?.confirm(checkpoint);
     const { added, removed } = lineDiff(previous, input.content);
     return {

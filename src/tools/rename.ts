@@ -1,12 +1,12 @@
-import { mkdir, rename } from 'node:fs/promises';
+import { mkdir, rename, stat } from 'node:fs/promises';
 import { dirname } from 'node:path';
-import { resolveWorkspacePath } from '../safety/policy.js';
+import { isCredentialPath, resolveWorkspacePath } from '../safety/policy.js';
 import { resolveDesktopPath } from './docx.js';
 import type { ToolDefinition } from './types.js';
 
 export const renameFileTool: ToolDefinition<{ from: string; to: string }> = {
   name: 'rename_file',
-  description: 'Rename or move a file. Supports workspace-relative paths and desktop/... paths.',
+  description: 'Rename or move a file. Supports workspace-relative paths and desktop/... paths. Refuses to overwrite an existing target.',
   inputHint: '{ "from": "desktop/新建文档.docx", "to": "desktop/测试文档.docx" }',
   risk: 'write',
   validate(input) {
@@ -19,6 +19,20 @@ export const renameFileTool: ToolDefinition<{ from: string; to: string }> = {
   async execute(input, context) {
     const from = resolvePath(context.workspaceRoot, input.from);
     const to = resolvePath(context.workspaceRoot, input.to);
+    if (isCredentialPath(from) || isCredentialPath(to)) {
+      throw new Error('Refusing to rename a credential store');
+    }
+    const targetExists = await stat(to).then(() => true, (error: NodeJS.ErrnoException) => {
+      if (error.code === 'ENOENT') return false;
+      throw error;
+    });
+    // rename(2) replaces an existing target on POSIX and Windows, while the
+    // checkpoint's undo only moves `to` back to `from` — the old target's
+    // contents were gone for good. Refuse instead of exposing an overwrite
+    // whose undo cannot restore what it replaced.
+    if (targetExists) {
+      throw new Error(`Target already exists: ${input.to}. rename_file does not overwrite existing files.`);
+    }
     const checkpoint = await context.checkpoints?.beforeRename(from, to);
     await mkdir(dirname(to), { recursive: true });
     await rename(from, to);

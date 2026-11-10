@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
+  DEFAULT_TOOL_CHARS,
+  DEFAULT_TOOL_TOKENS,
+  TRUNCATION_POLICY_TOKENS,
+  TRUNCATION_SERIALIZATION_ALLOWANCE,
   compactMessagesForModel,
   resolveContextBudgetChars,
   resolveContextBudgetConfig,
@@ -24,6 +28,39 @@ test('the budget is derived from the model window, not a fixed number', () => {
   assert.equal(deepseek, Math.floor(128_000 * 0.95) * 4);
   assert.ok(gpt5 > 80_000, 'the old fixed default must no longer be the budget');
 });
+
+test('tool truncation matches codex truncation_policy: 10k tokens + 20% allowance = 48k bytes', () => {
+  assert.equal(TRUNCATION_POLICY_TOKENS, 10_000);
+  assert.equal(TRUNCATION_SERIALIZATION_ALLOWANCE, 1.2);
+  assert.equal(DEFAULT_TOOL_TOKENS, 12_000);
+  assert.equal(DEFAULT_TOOL_CHARS, 48_000);
+
+  const packed = compactMessagesForModel([msg('tool', 'x'.repeat(100_000), 'read_file')], {
+    budgetChars: 200_000,
+    softRatio: 0.5,
+  });
+  const out = packed.messages[0]!.content;
+  assert.match(out, /tokens truncated/);
+  assert.ok(
+    Buffer.byteLength(out, 'utf8') <= DEFAULT_TOOL_CHARS + 200,
+    `tool output budget ${Buffer.byteLength(out, 'utf8')} bytes must stay near ${DEFAULT_TOOL_CHARS}`,
+  );
+  // codex keeps half the budget at the head and half at the tail.
+  assert.ok(out.startsWith('x'.repeat(1_000)), 'head retained');
+  assert.ok(out.endsWith('x'.repeat(1_000)), 'tail retained');
+});
+
+test('truncation counts UTF-8 bytes, so CJK is not over-admitted', () => {
+  const packed = compactMessagesForModel([msg('tool', '中'.repeat(30_000), 'read_file')], {
+    budgetChars: 200_000,
+    softRatio: 0.5,
+    maxToolChars: 48_000,
+  });
+  const out = packed.messages[0]!.content;
+  assert.ok(Buffer.byteLength(out, 'utf8') <= 48_000 + 200);
+  assert.ok(!out.includes('�'), 'truncation must not split a multi-byte character');
+});
+
 
 test('an explicit AICODE_CONTEXT_BUDGET_CHARS overrides the derived budget', () => {
   assert.equal(resolveContextBudgetChars({ AICODE_CONTEXT_BUDGET_CHARS: '12000' }, 'gpt-5.5'), 12_000);

@@ -11,6 +11,8 @@
  * Pure functions only (no stdout writes) so rendering is unit-testable.
  */
 
+import { truncateToWidth } from './width.js';
+
 export type DiffLineOp = {
   kind: 'context' | 'add' | 'del';
   text: string;
@@ -28,6 +30,8 @@ export type DiffRenderOptions = {
   maxChangedLines?: number;
   /** Context lines kept around each change cluster. */
   contextLines?: number;
+  /** Terminal columns; rows are clipped to this budget. */
+  width?: number;
 };
 
 const palette = {
@@ -177,7 +181,7 @@ export function diffLineOps(beforeRaw: string, afterRaw: string): DiffLineOp[] {
  * Select which ops to display (Codex-style: changed budget + context runs),
  * returning render rows: diff lines plus '… N unchanged' fold rows.
  */
-export function selectVisibleOps(ops: DiffLineOp[], options: Required<DiffRenderOptions>): DiffLineOp[] {
+export function selectVisibleOps(ops: DiffLineOp[], options: Required<Omit<DiffRenderOptions, 'width'>>): DiffLineOp[] {
   const changedIndexes: number[] = [];
   ops.forEach((op, index) => {
     if (op.kind !== 'context') changedIndexes.push(index);
@@ -234,6 +238,7 @@ export function renderApprovalDiff(
   const noColor = options.noColor ?? false;
   const maxChangedLines = options.maxChangedLines ?? 40;
   const contextLines = options.contextLines ?? 3;
+  const width = Math.max(1, options.width ?? process.stdout.columns ?? 100);
   const ops = diffLineOps(diff.originalContent, diff.modifiedContent);
   const added = ops.filter((op) => op.kind === 'add').length;
   const removed = ops.filter((op) => op.kind === 'del').length;
@@ -268,13 +273,13 @@ export function renderApprovalDiff(
     } else if (op.note) {
       lines.push(`${c('dim')} ${' '.repeat(gutterWidth)} ${body}${c('reset')}`);
     } else if (op.beforeLine === undefined) {
-      // Fold marker between separated runs (upstream renders a dim "⋮" spacer;
-      // we keep a count because the approval view folds for size).
-      lines.push(`${c('dim')} ${' '.repeat(gutterWidth)} ⋮ ${body.replace('\u2423', '')} unchanged${c('reset')}`);
+      // Fold marker between separated change clusters. `op.text` already reads
+      // "⋮ N unchanged"; do not append a second "unchanged".
+      lines.push(`${c('dim')} ${' '.repeat(gutterWidth)} ⋮ ${body.replace('\u2423', '')}${c('reset')}`);
     } else {
       // Context rows show the new-file number with a blank sign column.
       lines.push(`${c('dim')}${gutter(op.afterLine)} ${c('reset')} ${body}`);
     }
   }
-  return lines.join('\n');
+  return lines.map((line) => truncateToWidth(line, width, '…')).join('\n');
 }

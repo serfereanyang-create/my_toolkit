@@ -16,6 +16,8 @@
  * output — we take that same fallback.
  */
 
+import { displayWidth } from './width.js';
+
 export const codex = {
   reset: '\u001b[0m',
   dim: '\u001b[2m',
@@ -51,6 +53,26 @@ export const ACTIVITY_BLINK_MS = 600;
 /** status_indicator_widget.rs animation frame interval. */
 export const STATUS_FRAME_MS = 32;
 
+/**
+ * Composer footer hints, longest first. Codex drops whole hint segments as the
+ * terminal narrows instead of cropping a sentence mid-word.
+ */
+const COMPOSER_HINT_VARIANTS = [
+  '/help commands   enter submit   esc cancel · ctrl+c twice to exit',
+  '/help commands · esc cancel · ctrl+c twice to exit',
+  'esc cancel · ctrl+c ×2 to exit',
+  '/help commands',
+  'esc cancel',
+  'esc',
+];
+
+export function composerHint(width: number): string {
+  for (const variant of COMPOSER_HINT_VARIANTS) {
+    if (displayWidth(variant) <= width) return variant;
+  }
+  return 'esc';
+}
+
 export function paint(value: string, names: CodexColor[], noColor: boolean): string {
   if (noColor || names.length === 0) return value;
   return `${names.map((name) => codex[name]).join('')}${value}${codex.reset}`;
@@ -64,10 +86,12 @@ export function paint(value: string, names: CodexColor[], noColor: boolean): str
 export function formatTokensCompact(tokens: number): string {
   if (!Number.isFinite(tokens) || tokens <= 0) return '0';
   if (tokens < 1000) return String(Math.round(tokens));
+  // status/helpers.rs promotes values that would render as "1000" in a smaller
+  // unit (999.5K → 1M) instead of rounding to a three-digit mantissa.
   const units: Array<[number, string]> = [
-    [1e12, 'T'],
-    [1e9, 'B'],
-    [1e6, 'M'],
+    [999_500_000_000, 'T'],
+    [999_500_000, 'B'],
+    [999_500, 'M'],
     [1e3, 'K'],
   ];
   for (const [scale, suffix] of units) {
@@ -109,12 +133,13 @@ export function contextWindowLine(usedTokens: number, percentLeft: number | null
 
 /**
  * separators.rs turn-end row: `Worked for 1m 30s · done 10:45 PM`, dim,
- * only shown for turns longer than 60 seconds.
+ * only shown for turns longer than 60 seconds. Extra segments (the footer's
+ * real context/cache usage) are appended with the same separator.
  */
-export function turnSeparatorLine(elapsedMs: number, endedAt: Date, noColor: boolean): string {
+export function turnSeparatorLine(elapsedMs: number, endedAt: Date, noColor: boolean, extraSegments: string[] = []): string {
   if (elapsedMs <= 60_000) return '';
-  const text = `Worked for ${fmtElapsedCompact(elapsedMs)} · done ${formatClock(endedAt)}`;
-  return paint(text, ['dim'], noColor);
+  const parts = [`Worked for ${fmtElapsedCompact(elapsedMs)}`, `done ${formatClock(endedAt)}`, ...extraSegments.filter(Boolean)];
+  return paint(parts.join(' · '), ['dim'], noColor);
 }
 
 function formatClock(date: Date): string {

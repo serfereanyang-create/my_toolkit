@@ -30,6 +30,25 @@ export type CommandAnalysis = {
 /** 一段命令：是否由管道接在上一段之后。 */
 export type CommandSegment = { text: string; piped: boolean };
 
+/**
+ * Which shell's quoting rules the splitter should honour.
+ *
+ * cmd.exe only treats `"` as a quote: `'x & git clean -fdx & rem '` is ONE
+ * quoted-looking blob to a POSIX reader but THREE commands to cmd, and the
+ * middle one runs. Everything on Windows goes through cmd.exe, so that is the
+ * default there; POSIX keeps single-quote semantics.
+ */
+export type ShellKind = 'cmd' | 'posix';
+
+function defaultShellKind(): ShellKind {
+  return process.platform === 'win32' ? 'cmd' : 'posix';
+}
+
+/** A command that explicitly invokes cmd must be segmented with cmd rules. */
+function shellKindForCommand(command: string): ShellKind {
+  return /^\s*(?:cmd(?:\.exe)?)(?:\s|$)/i.test(command) ? 'cmd' : defaultShellKind();
+}
+
 /** 硬拒绝：这些程序/子命令一旦出现就没有「确认后放行」的空间。 */
 const BLOCKED_PROGRAMS = new Set([
   'format', 'diskpart', 'mkfs', 'mkfs.ext4', 'mkfs.xfs', 'fdisk', 'parted',
@@ -140,7 +159,7 @@ function decodePowerShellEncoded(value: string): string | null {
  * 按壳层操作符把命令切成段，遵守引号：`echo "a && b"` 是一段，
  * `a && b` 是两段。`piped` 记录这一段是不是被 `|` 喂进来的。
  */
-export function splitCommandSegments(command: string): CommandSegment[] {
+export function splitCommandSegments(command: string, shell: ShellKind = defaultShellKind()): CommandSegment[] {
   const segments: CommandSegment[] = [];
   let current = '';
   let quote: '"' | "'" | null = null;
@@ -158,7 +177,9 @@ export function splitCommandSegments(command: string): CommandSegment[] {
       if (char === quote) quote = null;
       continue;
     }
-    if (char === '"' || char === "'") {
+    // cmd.exe has no single-quote quote state: `'` is an ordinary character,
+    // so `&`/`|` inside it still separate commands.
+    if (char === '"' || (char === "'" && shell === 'posix')) {
       quote = char;
       current += char;
       continue;
@@ -176,15 +197,15 @@ export function splitCommandSegments(command: string): CommandSegment[] {
 }
 
 /** 拆参数，去掉引号，保留引号内的空格。 */
-export function tokenizeCommand(segment: string): string[] {
-  return tokenizeDetailed(segment).map((token) => token.text);
+export function tokenizeCommand(segment: string, shell: ShellKind = defaultShellKind()): string[] {
+  return tokenizeDetailed(segment, shell).map((token) => token.text);
 }
 
 /**
  * 同上，但记住每个 token 当初是否被引号包住。`rg "rm -rf" docs` 里的
  * `rm -rf` 是搜索词，不是要执行的命令 —— 扫描危险程序名时必须跳过它。
  */
-export function tokenizeDetailed(segment: string): Array<{ text: string; quoted: boolean }> {
+export function tokenizeDetailed(segment: string, shell: ShellKind = defaultShellKind()): Array<{ text: string; quoted: boolean }> {
   const tokens: Array<{ text: string; quoted: boolean }> = [];
   let current = '';
   let quote: '"' | "'" | null = null;
@@ -202,7 +223,7 @@ export function tokenizeDetailed(segment: string): Array<{ text: string; quoted:
       else current += char;
       continue;
     }
-    if (char === '"' || char === "'") { quote = char; started = true; quoted = true; continue; }
+    if (char === '"' || (char === "'" && shell === 'posix')) { quote = char; started = true; quoted = true; continue; }
     if (/\s/.test(char)) { flush(); continue; }
     current += char;
     started = true;
@@ -236,11 +257,13 @@ const CREDENTIAL_PATH_SEGMENTS = [
   '/.kube/',
   '/.docker/config.json',
   '/.git-credentials',
+  '/.gitconfig',
   '/.npmrc',
   '/.netrc',
   '/.pypirc',
   '/.config/gh/hosts.yml',
   '/.config/gcloud/',
+  '/.config/git/',
   '/appdata/roaming/github desktop/',
   '/appdata/roaming/gnupg/',
   '/appdata/roaming/putty/',
@@ -443,7 +466,10 @@ export type DestructiveGitPredicate = (subcommand: string, rest: string) => bool
 
 /** 从一段 token 里认出 git 真正的子命令（跳过 `-C dir` 这类全局开关的值）。 */
 function gitInvocation(detailed: Array<{ text: string }>): { subcommand: string; rest: string } | null {
-  const tokens = detailed.map((token) => token.text);
+  // Inline code lifted out of `execSync('git clean -fdx')` carries the closing
+  // quote/paren as part of the last token; strip that punctuation so the same
+  // flag regexes match whether the command came from a shell or a string.
+  const tokens = detailed.map((token) => token.text.replace(/^[\s()'"`{}\[\]]+|[\s()'"`{}\[\]]+$/g, ''));
   const program = baseName(tokens[0] ?? '');
   if (program !== 'git') return null;
   let index = 1;
@@ -458,10 +484,28 @@ function gitInvocation(detailed: Array<{ text: string }>): { subcommand: string;
   return { subcommand: subcommand.toLowerCase(), rest: tokens.slice(index + 1).join(' ') };
 }
 
+/**
+ * Destructive `git …` hidden inside interpreter code or a JS/Python string.
+ * `node -e "require('child_process').execSync('git clean -fdx')"` tokenizes as
+ * one JS expression, so walking shell tokens never finds `git`; this scans the
+ * text for a git invocation and applies the same policy rule set.
+ */
+function findDestructiveGitInText(text: string, predicate?: DestructiveGitPredicate): string | null {
+  if (!predicate) return null;
+  for (const match of text.matchAll(/\bgit(?:\.exe)?\s+[^;&|\n\r]*/gi)) {
+    const candidate = match[0] ?? '';
+    const invocation = gitInvocation(tokenizeDetailed(candidate, 'posix'));
+    if (invocation && predicate(invocation.subcommand, invocation.rest)) return candidate.trim();
+  }
+  return null;
+}
+
 type AnalyzeOptions = {
   workspaceRoot?: string;
   depth: number;
   piped: boolean;
+  /** Shell whose quoting rules apply; cmd.exe only honours double quotes. */
+  shell: ShellKind;
   /** 允许读取的根目录；给了就按它判绝对路径的读参数。 */
   readRoots?: string[];
   /** 网络白名单；给了就按它判 curl/ssh 之类。 */
@@ -478,6 +522,15 @@ function analyzeTokens(
   const segments = [tokens.join(' ')];
   const [rawProgram = '', ...args] = tokens;
   const program = baseName(rawProgram);
+  const rawProgramName = rawProgram.replace(/^["']|["']$/g, '');
+
+  // A script file executed through its own name (`.bat`, `.cmd`, `.ps1`, …):
+  // the shell resolves it through PATHEXT/association and its contents are not
+  // statically inspectable. `cmd /c C:\work\app\evil.bat` used to reach here
+  // as a harmless unknown program named "evil".
+  if (/\.(?:bat|cmd|ps1|psm1|vbs|vbe|wsf|hta|sh|py|js|mjs|cjs)$/i.test(rawProgramName)) {
+    return { verdict: 'prompt', reason: `${rawProgramName} 是脚本文件，内容无法静态检查`, segments };
+  }
 
   if (program === 'iex' || program === 'invoke-expression') {
     return { verdict: 'blocked', reason: '命令会执行动态拼接的字符串（Invoke-Expression / iex）', segments };
@@ -615,8 +668,14 @@ function analyzeTokens(
   if (INTERPRETERS.has(program)) {
     if (options.depth >= 2) return { verdict: 'prompt', reason: '嵌套层级过深，无法可靠静态检查', segments };
     const lowered = args.map((arg) => arg.toLowerCase());
-    // -EncodedCommand / -enc：解出来再看
-    const encodedIndex = lowered.findIndex((arg) => ['-encodedcommand', '-enc', '-ec', '/encodedcommand'].includes(arg));
+    const powershell = program === 'powershell' || program === 'pwsh';
+    // -EncodedCommand / -enc / -ec / -e: PowerShell's official aliases include
+    // bare `-e`. It used to fall through to the inline-command branch and the
+    // base64 blob was analysed as shell text, so the decoded payload never ran
+    // through any rule.
+    const encodedIndex = powershell
+      ? lowered.findIndex((arg) => ['-encodedcommand', '-encoded', '-enc', '-ec', '-e', '/encodedcommand'].includes(arg))
+      : lowered.findIndex((arg) => ['-encodedcommand', '-enc', '-ec', '/encodedcommand'].includes(arg));
     if (encodedIndex >= 0 && args[encodedIndex + 1]) {
       const decoded = decodePowerShellEncoded(args[encodedIndex + 1] as string);
       if (!decoded) return { verdict: 'prompt', reason: 'EncodedCommand 无法解码，必须人工确认', segments };
@@ -624,11 +683,30 @@ function analyzeTokens(
       if (inner.verdict !== 'ok') return { ...inner, segments: [...segments, ...inner.segments] };
       return { verdict: 'prompt', reason: 'EncodedCommand 解析后无危险特征，但仍需人工确认', segments };
     }
+    // `powershell -File script.ps1`: the script body is opaque. Prompt instead
+    // of executing it silently in auto/任意应用.
+    if (powershell) {
+      const fileIndex = lowered.findIndex((arg) => arg === '-file' || arg === '/file' || arg === '-f');
+      if (fileIndex >= 0) {
+        return { verdict: 'prompt', reason: 'PowerShell 执行脚本文件，内容无法静态检查', segments };
+      }
+    }
     const inlineIndex = lowered.findIndex((arg) => ['/c', '/k', '-c', '/command', '-command', '-e', '--eval', '-eval', '-p'].includes(arg));
     if (inlineIndex >= 0 && args[inlineIndex + 1]) {
       const inline = args.slice(inlineIndex + 1).join(' ');
       const inner = analyzeCommand(inline, { ...options, depth: options.depth + 1 });
       if (inner.verdict !== 'ok') return { ...inner, segments: [...segments, ...inner.segments] };
+      // Code hidden in a quoted string: `node -e "...execSync('git clean -fdx')"`.
+      // The shell-token scan cannot see across the JS/Python punctuation, so
+      // apply the destructive-git rules directly to the text.
+      const destructiveGit = findDestructiveGitInText(inline, options.destructiveGit);
+      if (destructiveGit) {
+        return {
+          verdict: 'blocked',
+          reason: `内联代码里包含破坏性 git 命令 ${destructiveGit}`,
+          segments: [...segments, inline],
+        };
+      }
       const dangerous = findDangerousProgramInText(inline);
       if (dangerous) {
         const verdict: CommandVerdict = INLINE_BLOCKING_PROGRAMS.has(dangerous) ? 'blocked' : 'prompt';
@@ -653,7 +731,18 @@ function analyzeTokens(
         .split(/[^A-Za-z0-9_.\-\\/:]+/)
         .map((piece) => baseName(piece))
         .find((piece) => SCANNABLE_PROGRAMS.has(piece));
-      if (!hit) continue;
+      if (!hit) {
+        // `call git clean -fdx`, `start git clean -fdx`,
+        // `for %i in (1) do git clean -fdx`, `& { git clean -fdx }` —
+        // wrappers put the real program after themselves and `git` is not in
+        // SCANNABLE_PROGRAMS (a task runner would false-positive). Re-analyse
+        // from the git token so the destructive-git predicate sees it.
+        if (baseName(token.text) === 'git' && options.destructiveGit) {
+          const innerGit = analyzeTokens(detailed.slice(index), options);
+          if (innerGit.verdict !== 'ok') return { ...innerGit, segments: [...segments, ...innerGit.segments] };
+        }
+        continue;
+      }
       const inner = analyzeTokens(detailed.slice(index), options);
       if (inner.verdict !== 'ok') return { ...inner, segments: [...segments, ...inner.segments] };
     }
@@ -671,6 +760,8 @@ export function analyzeCommand(
   options: {
     workspaceRoot?: string;
     depth?: number;
+    /** 强制指定分词壳层；默认按平台（Windows=cmd）并在显式 cmd 调用时用 cmd。 */
+    shell?: ShellKind;
     /** 允许读取的根目录（policy 层给；不给就用 DEFAULT_READ_ROOTS 兜底）。 */
     readRoots?: string[];
     /** 网络白名单（policy 层给；不给就不判出网）。 */
@@ -680,18 +771,20 @@ export function analyzeCommand(
   } = {},
 ): CommandAnalysis {
   const depth = options.depth ?? 0;
-  const segments = splitCommandSegments(command);
+  const shell = options.shell ?? shellKindForCommand(command);
+  const segments = splitCommandSegments(command, shell);
   if (segments.length === 0) return { verdict: 'ok', reason: '空命令', segments: [] };
   const collected: string[] = [];
   let worst: CommandAnalysis = { verdict: 'ok', reason: '没有命中危险结构', segments: [] };
   const rank: Record<CommandVerdict, number> = { ok: 0, prompt: 1, blocked: 2 };
   for (const segment of segments) {
-    const detailed = tokenizeDetailed(segment.text);
+    const detailed = tokenizeDetailed(segment.text, shell);
     if (detailed.length === 0) continue;
     const analysis = analyzeTokens(detailed, {
       workspaceRoot: options.workspaceRoot,
       depth,
       piped: segment.piped,
+      shell,
       readRoots: options.readRoots,
       networkAllowlist: options.networkAllowlist,
       destructiveGit: options.destructiveGit,

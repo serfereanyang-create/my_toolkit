@@ -70,6 +70,15 @@ const WIDTH_TABLE: Array<[string, number, string]> = [
   ['ＡＢＣ', 6, 'fullwidth latin'],
   ['😀', 2, 'emoji'],
   ['😀😀', 4, 'two emoji'],
+  ['👍🏽', 2, 'skin-tone modifier is part of the cluster'],
+  ['🏽', 2, 'standalone skin-tone modifier is EAW W'],
+  ['👩🏽‍💻', 2, 'skin tone + ZWJ sequence'],
+  ['☝🏽', 2, 'text-default base with skin tone'],
+  ['❤️‍🔥', 2, 'VS16 + ZWJ sequence'],
+  ['\u{17000}', 2, 'Tangut ideograph (EAW W)'],
+  ['\u{1B002}', 2, 'Hentaigana (EAW W)'],
+  ['\u{1F260}', 2, 'U+1F260 pictograph (EAW W)'],
+  ['\u{16FE0}', 2, 'Tangut iteration mark (EAW W)'],
   ['👨‍👩‍👧', 2, 'ZWJ family is one glyph'],
   ['👨‍👩‍👧‍👦', 2, 'ZWJ family of four'],
   ['🇨🇳', 2, 'regional-indicator flag'],
@@ -176,7 +185,7 @@ function mulberry32(seed: number) {
 }
 
 const POOL = [
-  'a', 'Z', '0', ' ', '中', '文', '日', '本', '語', '한', '국', '😀', '😀', '🚀',
+  'a', 'Z', '0', ' ', '中', '文', '日', '本', '語', '한', '국', '😀', '😀', '🚀', '👍', '🏽', '\u{17000}', '\u{1F260}',
   'e\u0301', '\u200d', '👨', '👩', '👧', '🇨', '🇳', '\ufe0f', '❤', '\u200b', 'Ａ', '！',
   '\u001b[31m', '\u001b[0m', '\u001b[2m', '\u001b[1;36m', '\t',
 ];
@@ -213,7 +222,11 @@ test('randomized width invariants hold across 2000 seeded cases', () => {
       const codePoint = character.codePointAt(0) ?? 0;
       return codePoint >= 0x1F1E6 && codePoint <= 0x1F1FF;
     });
-    const hasClusterFormingCodePoint = value.includes('\u200d') || hasRegionalIndicator || value.includes('\uFE0E') || value.includes('\uFE0F');
+    const hasClusterFormingCodePoint = value.includes('\u200d') || hasRegionalIndicator || value.includes('\uFE0E') || value.includes('\uFE0F')
+      || Array.from(value).some((character) => {
+        const codePoint = character.codePointAt(0) ?? 0;
+        return codePoint >= 0x1F3FB && codePoint <= 0x1F3FF; // emoji modifier
+      });
     if (!hasClusterFormingCodePoint) {
       assert.equal(displayWidth(stripAnsi(value)), width, `stripAnsi changed width; ${context}`);
     }
@@ -361,7 +374,7 @@ test('summarizeToolLine clips a CJK first line to 72 display columns', () => {
   assert.ok(line.endsWith('...'), 'clipped summaries keep the ellipsis marker');
 });
 
-test('home card keeps both frame edges at 20/40/80 columns', () => {
+test('home header keeps both frame edges at 20/40/80 columns', () => {
   const originalRows = process.stdout.rows;
   (process.stdout as { rows?: number }).rows = 30;
   try {
@@ -371,11 +384,16 @@ test('home card keeps both frame edges at 20/40/80 columns', () => {
         version: '0.1.0',
         logoOnly: false,
       }));
-      for (const raw of screen.split('\n')) {
-        const line = stripAnsi(raw);
+      const lines = screen.split('\n');
+      const top = lines.find((line) => stripAnsi(line).trimStart().startsWith('╭'));
+      assert.ok(top, `${columns} cols: session header missing`);
+      const frameWidth = displayWidth(stripAnsi(top!).trimStart());
+      assert.ok(frameWidth <= columns, `${columns} cols: header is ${frameWidth} wide`);
+      for (const raw of lines) {
+        const line = stripAnsi(raw).trimStart();
         if (!line.startsWith('│')) continue;
         assert.ok(line.endsWith('│'), `${columns} cols: inner row lost its right edge: ${JSON.stringify(line)}`);
-        assert.equal(displayWidth(line), Math.min(columns, 72), `${columns} cols: frame width drifted: ${JSON.stringify(line)}`);
+        assert.equal(displayWidth(line), frameWidth, `${columns} cols: frame width drifted: ${JSON.stringify(line)}`);
       }
     }
   } finally {

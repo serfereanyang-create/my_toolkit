@@ -1,11 +1,15 @@
 import { spawn, type ChildProcessWithoutNullStreams, type SpawnOptions } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { join, resolve } from 'node:path';
+import type { ApprovalMode } from '../providers/types.js';
+import { decideApproval } from './policy.js';
 import {
   buildSandboxEnv,
   isSandboxScrubEnabled,
+  prepareShellCommand,
   validateSandboxCommand,
 } from './sandbox.js';
+import { resolveResourceLimits, wrapWithUlimits } from './resourceLimits.js';
 
 /** States retained by the in-process command job manager. */
 export type CommandJobStatus = 'running' | 'completed' | 'failed' | 'timed_out' | 'killed';
@@ -34,6 +38,15 @@ export type StartCommandJobOptions = {
   env?: NodeJS.ProcessEnv;
   scrubSecrets?: boolean;
   shell?: boolean | string;
+  /**
+   * Optional approval context. When supplied, the job re-checks the same
+   * policy the foreground tool used and refuses a command that would need a
+   * prompt (there is no interactive prompt attached to a background job).
+   * Callers that already passed the tool registry leave this out; direct
+   * callers should pass it.
+   */
+  approvalMode?: ApprovalMode;
+  computerAnyApp?: boolean;
 };
 
 export type CommandJobStart = Pick<CommandJobSnapshot, 'jobId' | 'status' | 'startedAt'>;
@@ -79,13 +92,31 @@ export class CommandJobManager implements CommandJobService {
     options.signal?.throwIfAborted();
     if (this.closed) throw new Error('command job manager is closed');
     validateSandboxCommand(options.command);
+    if (options.approvalMode) {
+      const decision = decideApproval({
+        mode: options.approvalMode,
+        risk: 'shell',
+        command: options.command,
+        workspaceRoot: options.cwd,
+        computerAnyApp: options.computerAnyApp === true,
+      });
+      if (!decision.allowed || decision.needsPrompt) {
+        throw new Error(`background command requires explicit approval: ${decision.reason}`);
+      }
+    }
 
     const timeoutMs = normalizeTimeout(options.timeoutMs);
     const maxOutputBytes = normalizeMaxOutput(options.maxOutputBytes);
     const scrubbed = options.scrubSecrets ?? isSandboxScrubEnabled(options.env ?? process.env);
     const env = buildSandboxEnv(options.env ?? process.env, { scrubSecrets: scrubbed });
     const isWin = process.platform === 'win32';
-    const child = spawn(options.command, [], {
+    // Background jobs used to bypass the same channel prep the foreground
+    // runner applies: `&amp;&amp;` entity repair and the UTF-8 codepage flip.
+    // Reuse prepareShellCommand so both paths agree.
+    const prepared = prepareShellCommand(options.command, isWin);
+    const limits = resolveResourceLimits(options.env ?? process.env);
+    const finalCommand = isWin ? prepared : wrapWithUlimits(prepared, limits);
+    const child = spawn(finalCommand, [], {
       cwd: resolve(options.cwd),
       env,
       windowsHide: true,

@@ -57,6 +57,9 @@ test('the derived limits match the codex formulas', () => {
   assert.equal(EFFECTIVE_CONTEXT_WINDOW_PERCENT, 95);
   assert.equal(autoCompactTokenLimit(200_000), 180_000);
   assert.equal(effectiveContextWindow(200_000), 190_000);
+  // codex model_info.rs test: gpt-5 272k → (272_000, 258_400, 244_800).
+  assert.equal(effectiveContextWindow(272_000), 258_400);
+  assert.equal(autoCompactTokenLimit(272_000), 244_800);
   // Compacting at 90% must leave the summary request room to run.
   assert.ok(autoCompactTokenLimit(200_000) < effectiveContextWindow(200_000));
 });

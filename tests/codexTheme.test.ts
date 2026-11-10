@@ -1,6 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { displayWidth } from '../src/ui/width.js';
 import {
+  composerHint,
   contextWindowLine,
   fmtElapsedCompact,
   formatTokensCompact,
@@ -63,4 +65,26 @@ test('turnSeparatorLine only appears for turns longer than a minute', () => {
   const end = new Date(2026, 8, 11, 22, 45);
   assert.equal(turnSeparatorLine(30_000, end, true), '');
   assert.equal(turnSeparatorLine(90_000, end, true), 'Worked for 1m 30s · done 10:45 PM');
+});
+
+test('formatTokensCompact promotes values that would round to 1000 in a smaller unit', () => {
+  assert.equal(formatTokensCompact(999_500), '1M');
+  assert.equal(formatTokensCompact(999_500_000), '1B');
+  assert.equal(formatTokensCompact(999_499), '999K');
+});
+
+test('turnSeparatorLine appends real footer usage segments', () => {
+  const end = new Date(2026, 8, 11, 22, 45);
+  assert.equal(
+    turnSeparatorLine(90_000, end, true, ['12.3K used · cache 42%']),
+    'Worked for 1m 30s · done 10:45 PM · 12.3K used · cache 42%',
+  );
+  assert.equal(turnSeparatorLine(30_000, end, true, ['12.3K used']), '');
+});
+
+test('composerHint drops whole segments instead of cropping', () => {
+  assert.equal(composerHint(100), '/help commands   enter submit   esc cancel · ctrl+c twice to exit');
+  assert.equal(composerHint(20), '/help commands');
+  assert.ok(displayWidth(composerHint(40)) <= 40);
+  assert.equal(composerHint(5), 'esc');
 });

@@ -44,16 +44,23 @@ const DEFAULT_KEEP_PREFIX = 2;
  * smaller allowance for the newest messages.
  *
  * The tool limit follows codex's `truncation_policy` (models.json:
- * `{ "mode": "tokens", "limit": 10000 }`, and the fallback metadata's
- * `bytes(10_000)`), converted at APPROX_BYTES_PER_TOKEN. At 4_000 chars it was
- * ten times tighter than that, which is why tool output — 276k of the 277k
- * chars in the largest real session — arrived at the model as a few hundred
- * characters per call. Assistant and user messages are model- and human-
- * produced and naturally bounded, so they keep a smaller cap.
+ * `{ "mode": "tokens", "limit": 10000 }`), plus codex's 20%
+ * serialization/header allowance applied by `with_serialization_allowance`
+ * (utils/output-truncation): 10,000 × 1.2 = 12,000 tokens = 48,000 bytes at
+ * APPROX_BYTES_PER_TOKEN. At 4,000 chars it was ten times tighter than that,
+ * which is why tool output — 276k of the 277k chars in the largest real
+ * session — arrived at the model as a few hundred characters per call.
+ * Assistant and user messages are model- and human-produced and naturally
+ * bounded, so they keep smaller caps (1,500 / 2,000 tokens, the old 6k/8k char
+ * values expressed at 4 bytes per token).
  */
-const DEFAULT_TOOL_CHARS = 40_000;
-const DEFAULT_ASSISTANT_CHARS = 6_000;
-const DEFAULT_USER_CHARS = 8_000;
+export const TRUNCATION_POLICY_TOKENS = 10_000;
+/** codex `with_serialization_allowance`: +20% for serialization and headers. */
+export const TRUNCATION_SERIALIZATION_ALLOWANCE = 1.2;
+export const DEFAULT_TOOL_TOKENS = Math.round(TRUNCATION_POLICY_TOKENS * TRUNCATION_SERIALIZATION_ALLOWANCE);
+export const DEFAULT_TOOL_CHARS = DEFAULT_TOOL_TOKENS * APPROX_BYTES_PER_TOKEN;
+export const DEFAULT_ASSISTANT_CHARS = 6_000;
+export const DEFAULT_USER_CHARS = 8_000;
 
 export type ContextBudgetOptions = {
   budgetChars?: number;
@@ -320,21 +327,48 @@ function clipMessage(
   return message;
 }
 
-function truncateText(content: string, maxChars: number, label: string): string {
-  if (content.length <= maxChars) return content;
-  const head = Math.floor(maxChars * 0.7);
-  const tail = Math.max(0, maxChars - head - 80);
-  const omitted = content.length - head - tail;
-  return `${content.slice(0, head)}\n...[${label} truncated ${omitted} chars]...\n${content.slice(-tail)}`;
+function truncateText(content: string, maxBytes: number, label: string): string {
+  void label;
+  const totalBytes = Buffer.byteLength(content, 'utf8');
+  if (totalBytes <= maxBytes) return content;
+  // codex `truncate_middle_with_token_budget`: split the retained budget
+  // evenly between the head and the tail, keep UTF-8 boundaries intact, and put
+  // the marker outside the retained budget.
+  const headBudget = Math.floor(maxBytes / 2);
+  const tailBudget = maxBytes - headBudget;
+  const head = utf8Prefix(content, headBudget);
+  const tail = utf8Suffix(content, tailBudget);
+  const omittedTokens = Math.ceil((totalBytes - maxBytes) / APPROX_BYTES_PER_TOKEN);
+  return `${head}…${omittedTokens} tokens truncated…${tail}`;
+}
+
+/** Truncate a string to a token budget with codex's 4-bytes-per-token estimate. */
+export function truncateTextToTokenBudget(content: string, maxTokens: number): string {
+  return truncateText(content, Math.max(0, Math.floor(maxTokens)) * APPROX_BYTES_PER_TOKEN, 'text');
+}
+
+function utf8Prefix(text: string, maxBytes: number): string {
+  const bytes = Buffer.from(text, 'utf8');
+  let end = Math.min(Math.max(0, maxBytes), bytes.length);
+  // Do not cut in the middle of a UTF-8 sequence.
+  while (end > 0 && end < bytes.length && (bytes[end]! & 0xc0) === 0x80) end -= 1;
+  return bytes.subarray(0, end).toString('utf8');
+}
+
+function utf8Suffix(text: string, maxBytes: number): string {
+  const bytes = Buffer.from(text, 'utf8');
+  let start = Math.max(0, bytes.length - Math.max(0, maxBytes));
+  while (start < bytes.length && (bytes[start]! & 0xc0) === 0x80) start += 1;
+  return bytes.subarray(start).toString('utf8');
 }
 
 export function messageChars(message: AgentMessage): number {
-  let total = (message.content?.length ?? 0) + (message.name?.length ?? 0) + message.role.length + 8;
+  let total = Buffer.byteLength(message.content ?? '', 'utf8') + Buffer.byteLength(message.name ?? '', 'utf8') + message.role.length + 8;
   if (message.parts) {
     for (const part of message.parts) {
-      if (part.type === 'text') total += part.text.length;
+      if (part.type === 'text') total += Buffer.byteLength(part.text, 'utf8');
       // Count images by small constant, not base64 length (they should already be stripped in pack path).
-      if (part.type === 'image') total += Math.min(part.data.length, 256) + 32;
+      if (part.type === 'image') total += Math.min(Buffer.byteLength(part.data, 'utf8'), 256) + 32;
     }
   }
   return total;

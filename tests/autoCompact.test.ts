@@ -2,11 +2,14 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   AUTO_COMPACT_KEEP_RECENT_USER,
+  COMPACT_USER_MESSAGE_MAX_TOKENS,
+  SUMMARY_PREFIX,
   SUMMARIZATION_PROMPT,
   buildCompactRequestMessages,
   estimateTokens,
   maybeAutoCompact,
   resolveContextWindowTokens,
+  selectRecentUserMessages,
   shouldAutoCompact,
 } from '../src/agent/autoCompact.js';
 import { FALLBACK_CONTEXT_WINDOW_TOKENS } from '../src/agent/modelWindows.js';
@@ -44,12 +47,12 @@ test('resolveContextWindowTokens never returns "unknown"', () => {
   }
 });
 
-test('shouldAutoCompact fires at 90% of the window with enough messages', () => {
+test('shouldAutoCompact fires at 90% of the window regardless of message count', () => {
   assert.equal(shouldAutoCompact(89_000, 100_000, 20), false, 'below the 90% line');
   assert.equal(shouldAutoCompact(90_000, 100_000, 20), true, 'exactly at the limit');
-  assert.equal(shouldAutoCompact(95_000, 100_000, 20), true);
+  assert.equal(shouldAutoCompact(95_000, 100_000, 4), true, 'codex has no message-count floor');
+  assert.equal(shouldAutoCompact(95_000, 100_000, 1), true, 'one oversized message still compacts');
   assert.equal(shouldAutoCompact(95_000, undefined, 20), false, 'no window → never');
-  assert.equal(shouldAutoCompact(95_000, 100_000, 4), false, 'short session protected');
 });
 
 test('buildCompactRequestMessages appends the summarization prompt as a user message', () => {
@@ -66,9 +69,31 @@ test('buildCompactRequestMessages appends the summarization prompt as a user mes
   assert.equal(request[0], messages[0]);
 });
 
-test('auto-compact keeps the configured number of recent user messages', () => {
-  // AUTO_COMPACT_KEEP_RECENT_USER mirrors compact.rs's recent-user retention.
-  assert.ok(AUTO_COMPACT_KEEP_RECENT_USER >= 1);
+test('handoff retains the newest user messages within codex 20k-token window', () => {
+  assert.equal(COMPACT_USER_MESSAGE_MAX_TOKENS, 20_000);
+  assert.equal(AUTO_COMPACT_KEEP_RECENT_USER, 2, 'legacy count constant stays for compatibility');
+  const messages = Array.from({ length: 5 }, () => ({
+    role: 'user' as const,
+    content: 'x'.repeat(400), // 100 tokens each
+    createdAt: 't',
+  }));
+  // 250 tokens: keeps the newest two whole, truncates the next one to the
+  // remaining 50-token budget and drops everything older.
+  const kept = selectRecentUserMessages(messages, 250);
+  assert.equal(kept.length, 3);
+  assert.match(kept[0]!.content, /tokens truncated/);
+  assert.equal(kept[1], messages[3]);
+  assert.equal(kept[2], messages[4]);
+});
+
+test('handoff excludes a previous compaction summary from retained user messages', () => {
+  const messages = [
+    { role: 'user' as const, content: `${SUMMARY_PREFIX}\nold handoff`, createdAt: 't0' },
+    { role: 'assistant' as const, content: 'old answer', createdAt: 't1' },
+    { role: 'user' as const, content: 'real question', createdAt: 't2' },
+  ];
+  const kept = selectRecentUserMessages(messages, 20_000);
+  assert.deepEqual(kept.map((message) => message.content), ['real question']);
 });
 
 /** Minimal runtime that triggers auto-compact (window 100 tokens, ≥8 msgs). */
@@ -103,6 +128,7 @@ test('maybeAutoCompact emits started → completed with real message counts', as
     assert.equal(emitted[1].before, 10);
     assert.equal(emitted[1].after, runtime.session.messages.length);
     assert.ok(emitted[1].after < 10, 'history actually shrank');
+    assert.equal(runtime.session.messages[0]!.content, `${SUMMARY_PREFIX}\nhandoff summary here`);
   } finally {
     if (previous === undefined) delete process.env.AICODE_CONTEXT_WINDOW;
     else process.env.AICODE_CONTEXT_WINDOW = previous;

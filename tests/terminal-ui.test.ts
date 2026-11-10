@@ -188,3 +188,117 @@ test('TerminalUI still strips decorations from what it prints to an ANSI termina
   assert.match(output, /结论/);
   assert.match(output, /const x = 1;/);
 });
+
+import { formatContextFooter, formatPlanPanelLines } from '../src/ui/terminal.js';
+import { renderApprovalDiff } from '../src/ui/diffView.js';
+import { displayWidth } from '../src/ui/width.js';
+
+function withTTY<T>(run: () => T): T {
+  const original = process.stdout.isTTY;
+  try {
+    Object.defineProperty(process.stdout, 'isTTY', { value: true, configurable: true });
+    return run();
+  } finally {
+    Object.defineProperty(process.stdout, 'isTTY', { value: original, configurable: true });
+  }
+}
+
+test('turn end footer prints provider-reported context and cache numbers', () => {
+  const ui = new TerminalUI({ noColor: true });
+  const output = withTTY(() => captureStdout(() => {
+    ui.contextStats({ inputTokens: 1000, outputTokens: 100, cacheReadTokens: 500, providerCacheReported: true });
+    ui.turnEnd();
+  }));
+  assert.match(output, /· 1\.5K used · out 100 · cache 33%/);
+});
+
+test('turn end footer omits the cache segment when the provider never reported it', () => {
+  const ui = new TerminalUI({ noColor: true });
+  const output = withTTY(() => captureStdout(() => {
+    ui.contextStats({ inputTokens: 2000, outputTokens: 10, cacheReadTokens: 0, providerCacheReported: false });
+    ui.turnEnd();
+  }));
+  assert.match(output, /2K used/);
+  assert.doesNotMatch(output, /cache/);
+});
+
+test('formatContextFooter never renders absent cache data as 0%', () => {
+  assert.equal(
+    formatContextFooter({ inputTokens: 1000, outputTokens: 20, cacheReadTokens: 0, cacheReported: false }, 20),
+    '1K used · out 20',
+  );
+});
+
+test('plan panel renders the codex Updated Plan checkbox block', () => {
+  const board = {
+    id: 'b', title: 't', goal: 'g', status: 'active', createdAt: '', updatedAt: '',
+    tasks: [
+      { id: '1', title: 'scaffold', status: 'done', dependsOn: [] },
+      { id: '2', title: 'integrate auth', status: 'in_progress', dependsOn: [] },
+      { id: '3', title: 'write tests', status: 'pending', dependsOn: [] },
+    ],
+  } as never;
+  const lines = formatPlanPanelLines(board);
+  assert.deepEqual(lines, [
+    '• Updated Plan · 1/3 complete',
+    '  └ □ integrate auth',
+    '    □ write tests',
+    '    ✔ scaffold',
+  ]);
+});
+
+test('diff fold rows read "⋮ N unchanged" exactly once', () => {
+  const before = Array.from({ length: 60 }, (_, index) => `line ${index}`).join('\n');
+  const after = before.split('\n');
+  after[10] = 'CHANGED-A';
+  after[50] = 'CHANGED-B';
+  const block = renderApprovalDiff({ path: 'a.ts', originalContent: before, modifiedContent: after.join('\n') }, { noColor: true });
+  assert.match(block, /⋮ \d+ unchanged/);
+  assert.doesNotMatch(block, /unchanged unchanged/);
+});
+
+test('approval diff clips long CJK rows to the terminal width', () => {
+  for (const width of [20, 40]) {
+    const block = renderApprovalDiff(
+      { path: '长文件.ts', originalContent: '旧', modifiedContent: `新${'中'.repeat(400)}` },
+      { noColor: true, width },
+    );
+    for (const line of block.split('\n')) {
+      assert.ok(displayWidth(line) <= width, `${width} columns: ${displayWidth(line)} ${JSON.stringify(line)}`);
+    }
+  }
+});
+
+test('session header box never exceeds a 20-column terminal', () => {
+  const originalColumns = process.stdout.columns;
+  process.stdout.columns = 20;
+  try {
+    const ui = new TerminalUI({ noColor: true });
+    const output = captureStdout(() => ui.banner({ workspaceRoot: 'C:\very\deep\path' } as never, { name: 'openai', model: 'm' } as never));
+    for (const line of output.split('\n').filter(Boolean)) {
+      assert.ok(displayWidth(line) <= 20, `${displayWidth(line)} columns: ${JSON.stringify(line)}`);
+    }
+  } finally {
+    process.stdout.columns = originalColumns;
+  }
+});
+
+import { registerQuitShortcut } from '../src/cli/repl.js';
+
+test('Ctrl-C quits only on the second press inside the chord window', () => {
+  const state = { lastPressedAt: 0 };
+  assert.equal(registerQuitShortcut(state, 1000), 'armed');
+  assert.equal(registerQuitShortcut(state, 1500), 'quit');
+  assert.equal(registerQuitShortcut({ lastPressedAt: 0 }, 1000), 'armed');
+  assert.equal(registerQuitShortcut({ lastPressedAt: 1000 }, 2500), 'armed', 'outside the 1s window re-arms');
+});
+
+test('long turns print the separators.rs row with usage appended', () => {
+  const ui = new TerminalUI({ noColor: true });
+  (ui as unknown as { turnStartedAt: number }).turnStartedAt = Date.now() - 90_000;
+  const output = withTTY(() => captureStdout(() => {
+    ui.contextStats({ inputTokens: 1000, outputTokens: 100, cacheReadTokens: 500, providerCacheReported: true });
+    ui.turnEnd();
+  }));
+  assert.match(output, /Worked for 1m 30s · done \d{1,2}:\d{2} (AM|PM) · 1\.5K used · out 100 · cache 33%/);
+});

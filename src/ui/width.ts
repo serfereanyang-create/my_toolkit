@@ -29,7 +29,17 @@ const ANSI_GLOBAL = /\u001b(?:\[[0-?]*[ -/]*[@-~]|\][^\u0007]*?(?:\u0007|\u001b\
 const EMOJI_PRESENTATION = /\p{Emoji_Presentation}/u;
 const EMOJI = /\p{Emoji}/u;
 const EXTENDED_PICTOGRAPHIC = /\p{Extended_Pictographic}/u;
-const IS_EXTEND = /[\p{M}\p{Cf}]/u;
+/**
+ * Grapheme extenders. `\p{M}` covers combining marks, `\p{Cf}` the ZWJ /
+ * variation-selector format characters, and `\p{Emoji_Modifier}` the skin-tone
+ * modifiers (U+1F3FB–U+1F3FF, category Sk — not a mark, which is why 👍🏽 used
+ * to split into two two-column glyphs and measure 4 columns).
+ */
+const IS_EXTEND = /[\p{M}\p{Cf}\p{Emoji_Modifier}]/u;
+
+function isEmojiModifier(code: number): boolean {
+  return code >= 0x1f3fb && code <= 0x1f3ff;
+}
 
 function isRegionalIndicator(code: number): boolean {
   return code >= 0x1f1e6 && code <= 0x1f1ff;
@@ -58,8 +68,17 @@ function isWide(code: number): boolean {
     || (code >= 0xfe30 && code <= 0xfe6f)
     || (code >= 0xff00 && code <= 0xff60)
     || (code >= 0xffe0 && code <= 0xffe6)
-    || (code >= 0x1b000 && code <= 0x1b001)
+    // EastAsianWidth=W ranges the original table missed (Unicode 15/16):
+    // Tangut + Khitan, Hentaigana, legacy kana extensions, and the
+    // U+1F260–U+1F265 pictographs. These used to measure one column and
+    // silently pushed rows past the terminal edge.
+    || (code >= 0x16fe0 && code <= 0x16fe4)
+    || (code >= 0x16ff0 && code <= 0x16ff1)
+    || (code >= 0x17000 && code <= 0x18d08)
+    || (code >= 0x1aff0 && code <= 0x1affe)
+    || (code >= 0x1b000 && code <= 0x1b2fb)
     || (code >= 0x1f200 && code <= 0x1f251)
+    || (code >= 0x1f260 && code <= 0x1f265)
     || (code >= 0x20000 && code <= 0x3fffd)
   );
 }
@@ -68,6 +87,9 @@ function isWide(code: number): boolean {
 export function charDisplayWidth(char: string): number {
   const code = char.codePointAt(0) ?? 0;
   if (isControlCode(code)) return 0;
+  // A lone skin-tone modifier is EastAsianWidth=W; inside a cluster it is an
+  // extender and contributes no extra column (handled by clusterWidth).
+  if (isEmojiModifier(code)) return 2;
   if (isZeroWidth(code)) return 0;
   if (IS_EXTEND.test(char)) return 0; // standalone combining mark / format char
   if (isRegionalIndicator(code)) return 2; // flags are two columns even alone
@@ -81,6 +103,22 @@ function clusterWidth(cluster: string): number {
   for (const char of cluster) codes.push(char.codePointAt(0) ?? 0);
   if (codes.length === 0) return 0;
   if (codes.length === 2 && codes.every(isRegionalIndicator)) return 2;
+  // A skin-tone sequence (☝🏽) or a pictographic ZWJ sequence whose base is
+  // text-default (❤️‍🔥, 👁️‍🗨️) still renders as one two-column emoji. The base
+  // alone measures one column, so without these checks the whole cluster was
+  // undercounted.
+  const hasModifier = codes.length > 1 && codes.some(isEmojiModifier);
+  // Only a ZWJ followed by another pictograph makes the two-column glyph; a
+  // dangling ZWJ at the end (common when ANSI codes were stripped between the
+  // base and the join) must not promote a 1-column text glyph to 2.
+  let hasPictographicZwj = false;
+  for (let index = 0; index + 1 < codes.length; index += 1) {
+    if (codes[index] === 0x200d && EXTENDED_PICTOGRAPHIC.test(String.fromCodePoint(codes[index + 1]!))) {
+      hasPictographicZwj = true;
+      break;
+    }
+  }
+  if (hasModifier || hasPictographicZwj) return 2;
   let width = 0;
   for (let i = 0; i < cluster.length;) {
     const code = cluster.codePointAt(i) ?? 0;
@@ -132,9 +170,20 @@ export function displayTokens(value: string): DisplayToken[] {
       continue;
     }
     // GB12/13: a regional-indicator flag is exactly one base + one RI.
+    // Trailing extenders (skin tone, VS16, combining marks) stay in the
+    // cluster but add no width: a lone RI is still two columns.
     if (isRegionalIndicator(code)) {
       const next = value.codePointAt(i) ?? 0;
       if (isRegionalIndicator(next)) i += 2;
+      while (i < value.length) {
+        const trailing = value.codePointAt(i) ?? 0;
+        const trailingChar = String.fromCodePoint(trailing);
+        if (isZeroWidth(trailing) || IS_EXTEND.test(trailingChar)) {
+          i += trailing > 0xffff ? 2 : 1;
+          continue;
+        }
+        break;
+      }
       tokens.push({ text: value.slice(start, i), width: 2, ansi: false });
       continue;
     }
@@ -192,8 +241,18 @@ export function takeByDisplayWidth(value: string, max: number): string {
     width += token.width;
   }
   // Drop trailing zero-width escape codes only when we actually cut content;
-  // keeping them would leave a dangling SGR on the caller's line.
-  if (truncated) output = output.replace(ANSI_GLOBAL, '');
+  // keeping them would leave a dangling SGR on the caller's line. Removing an
+  // escape can join a base with a following extender (a + ANSI + 🏽), which
+  // changes the cluster width — re-measure and trim until the budget holds.
+  if (truncated) {
+    output = output.replace(ANSI_GLOBAL, '');
+    while (output && displayWidth(output) > max) {
+      const tokens = displayTokens(output);
+      const last = tokens[tokens.length - 1];
+      if (!last) break;
+      output = output.slice(0, output.length - last.text.length);
+    }
+  }
   return output;
 }
 

@@ -5,14 +5,14 @@ import type { ApprovalRequest } from '../tools/types.js';
 import type { TaskBoard } from '../tasks/types.js';
 import { renderApprovalDiff } from './diffView.js';
 import {
+  composerHint,
   contextWindowLine,
-  fmtElapsedCompact,
-  formatDoneClock,
   formatTokensCompact,
   paint,
   statusIndicatorLine,
   TOOL_CALL_MAX_LINES,
   TRANSCRIPT_HINT,
+  turnSeparatorLine,
 } from './codexTheme.js';
 import { disableConsoleSoftWrap } from './consoleWrap.js';
 import { MarkdownStreamCleaner, stripMarkdownDecorations } from './markdown.js';
@@ -91,16 +91,47 @@ export function formatContextFooter(
 }
 
 /**
- * Pure compact task-board progress line (Codex plan-panel style).
- * Example: `board 3/8 ✓ · ▶ integrate auth · ○2 pending`.
+ * Codex plan-panel progress block (history_cell/plans.rs PlanUpdateCell):
+ *
+ *   • Updated Plan · 3/8 complete
+ *     └ □ integrate auth
+ *       □ write tests
+ *       ✔ scaffold
+ *
+ * In-progress work sorts first, then pending, then completed — the same order
+ * as upstream's compact plan cell — and only the three most relevant steps are
+ * shown (activity_preview.rs DETAIL_PREVIEW_LINES).
  */
+export function formatPlanPanelLines(board: TaskBoard, columns?: number): string[] {
+  const tasks = board.tasks ?? [];
+  if (tasks.length === 0) return [];
+  const width = Math.max(1, columns ?? ((process.stdout.columns ?? 100) - 2));
+  const done = tasks.filter((task) => task.status === 'done').length;
+  const rank = (status: string): number => {
+    if (status === 'in_progress') return 0;
+    if (status === 'pending') return 1;
+    if (status === 'blocked') return 2;
+    return 3;
+  };
+  const sorted = [...tasks].sort((left, right) => rank(left.status) - rank(right.status));
+  const lines = [`• Updated Plan · ${done}/${tasks.length} complete`];
+  const visible = sorted.slice(0, 3);
+  visible.forEach((task, index) => {
+    const marker = task.status === 'done' ? '✔' : task.status === 'blocked' ? '✗' : '□';
+    lines.push(`${index === 0 ? '  └ ' : '    '}${marker} ${task.title}`);
+  });
+  if (sorted.length > visible.length) lines.push(`    … +${sorted.length - visible.length} more`);
+  return lines.map((line) => truncateToWidth(line, width, '…'));
+}
+
+/** Compact single-line variant retained for callers that need one row. */
 export function formatBoardProgressLine(board: TaskBoard): string {
   const tasks = board.tasks ?? [];
   if (tasks.length === 0) return '';
-  const done = tasks.filter((t) => t.status === 'done').length;
-  const pending = tasks.filter((t) => t.status === 'pending').length;
-  const blocked = tasks.filter((t) => t.status === 'blocked').length;
-  const current = tasks.find((t) => t.status === 'in_progress');
+  const done = tasks.filter((task) => task.status === 'done').length;
+  const pending = tasks.filter((task) => task.status === 'pending').length;
+  const blocked = tasks.filter((task) => task.status === 'blocked').length;
+  const current = tasks.find((task) => task.status === 'in_progress');
   const parts = [`board ${done}/${tasks.length}`];
   if (current) parts.push(`▶ ${current.title}`);
   if (pending > 0) parts.push(`○${pending} pending`);
@@ -241,20 +272,22 @@ export class TerminalUI {
   }
 
   /** Codex turn end (separators.rs): one dim row `Worked for … · done … ·
-   *  <usage segments>` for turns over a minute; usage-only row otherwise. */
+   *  <usage segments>` for turns over a minute; usage-only row otherwise.
+   *  Usage comes from the provider's real token counts (contextStats), never
+   *  from a local estimate. */
   turnEnd() {
     if (this.options.json || this.options.quiet || !process.stdout.isTTY) return;
     const usage = this.lastContext && (this.lastContext.inputTokens > 0 || this.lastContext.cacheReadTokens > 0)
       ? formatContextFooter(this.lastContext, this.turnOutputTokens)
       : '';
     const elapsed = Date.now() - this.turnStartedAt;
+    const noColor = this.options.noColor ?? false;
     if (elapsed > 60_000) {
-      const segments = ['Worked for ' + fmtElapsedCompact(elapsed), `done ${formatDoneClock(new Date())}`];
-      if (usage) segments.push(usage);
-      this.write(`${this.color('dim')}${segments.join(' · ')}${this.color('reset')}`);
+      const line = turnSeparatorLine(elapsed, new Date(), noColor, usage ? [usage] : []);
+      if (line) this.write(line);
       return;
     }
-    if (usage) this.write(`${this.color('dim')}· ${usage}${this.color('reset')}`);
+    if (usage) this.write(paint(`· ${usage}`, ['dim'], noColor));
   }
 
   /**
@@ -265,15 +298,25 @@ export class TerminalUI {
   approvalDiff(request?: ApprovalRequest) {
     if (!request?.diff || this.options.quiet) return;
     if (this.options.json) return; // desktop renders its own diff card from the event
-    const block = renderApprovalDiff(request.diff, { noColor: this.options.noColor });
+    const block = renderApprovalDiff(request.diff, {
+      noColor: this.options.noColor,
+      width: terminalColumns(),
+    });
     if (block) process.stdout.write(`${block}\n`);
   }
 
-  /** Compact task-board progress row (Codex plan-panel style, append-only safe). */
+  /** Codex plan-panel progress block (plans.rs PlanUpdateCell). */
   boardProgress(board: TaskBoard) {
     if (this.options.json || this.options.quiet) return;
-    const line = formatBoardProgressLine(board);
-    if (line) this.write(`${this.color('dim')}${line}${this.color('reset')}`);
+    const lines = formatPlanPanelLines(board, terminalColumns());
+    for (const line of lines) {
+      const header = /^• Updated Plan · (.*)$/.exec(line);
+      if (header) {
+        this.write(`${this.color('dim')}• ${this.color('reset')}${this.style('Updated Plan', 'bold')}${this.color('dim')} · ${header[1]}${this.color('reset')}`);
+      } else {
+        this.write(`${this.color('dim')}${line}${this.color('reset')}`);
+      }
+    }
   }
 
   assistantDelta(delta: string) {
@@ -479,8 +522,10 @@ export class TerminalUI {
     const nameLine = `${dim('>_ ')}${this.style('aicode', 'bold')}${this.options.version ? dim(` (v${this.options.version})`) : ''}`;
     const modelRow = `${dim('model: ')}${provider.model || provider.name}`;
     const dirRow = `${dim('directory: ')}${config.workspaceRoot}`;
-    const cap = Math.min(56, Math.max(24, terminalColumns() - 2));
+    // Never let the box exceed the terminal: the old 32-column terminal floor
+    // plus the 24-column inner floor produced a 32-column frame at 20 columns.
     // `inner` counts the two `│ ` + ` │` columns, so content gets `inner - 4`.
+    const cap = Math.min(56, Math.max(8, terminalColumns() - 2));
     const inner = Math.min(cap, Math.max(
       displayWidth(stripAnsi(nameLine)),
       displayWidth(stripAnsi(modelRow)),
@@ -489,7 +534,7 @@ export class TerminalUI {
     const contentWidth = Math.max(1, inner - 4);
     const fold = (row: string) => foldMiddle(row, contentWidth);
     this.write(dim(`╭${'─'.repeat(inner)}╮`));
-    for (const row of [nameLine, '', fold(modelRow), fold(dirRow)]) {
+    for (const row of [fold(nameLine), '', fold(modelRow), fold(dirRow)]) {
       const pad = ' '.repeat(Math.max(0, inner - 2 - displayWidth(stripAnsi(row))));
       this.write(`${dim('│ ')}${row}${pad}${dim(' │')}`);
     }
@@ -539,11 +584,16 @@ export class TerminalUI {
       ['/review', 'review the current changes'],
       ['/help', 'floating command palette'],
     ];
-    this.write(dim('  To get started, describe a task or try one of these commands:'));
+    const width = Math.max(1, terminalColumns());
+    this.write(truncateToWidth(dim('  To get started, describe a task or try one of these commands:'), width, '…'));
     this.write('');
     for (const [command, description] of rows) {
-      this.write(`  ${command}${dim(` - ${description}`)}`);
+      this.write(truncateToWidth(`  ${command}${dim(` - ${description}`)}`, width, '…'));
     }
+    this.write('');
+    // chat_composer.rs footer hints: Esc interrupts a running turn (and
+    // backtracks when idle); Ctrl-C is a double-press quit.
+    this.write(dim(`  ${composerHint(terminalColumns() - 2)}`));
   }
 
   private writeBlock(content: string, color: string, options: { indent?: string; maxLines?: number; noWrap?: boolean } = {}) {
@@ -646,7 +696,7 @@ function truncate(value: string, max: number) {
 }
 
 function terminalColumns() {
-  return Math.min(Math.max(process.stdout.columns || 88, 32), 120);
+  return Math.min(Math.max(process.stdout.columns || 88, 12), 120);
 }
 
 function wrapLines(content: string, width: number) {
