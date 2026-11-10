@@ -211,6 +211,24 @@ test('a truncated board is reported as corrupt, not as missing', async () => {
   }
 });
 
+test('a board with a malformed task list stays loadable and is blocked by the runtime', async () => {
+  const f = await workspaceFixture([task('t1')]);
+  try {
+    const file = f.store.filePath(f.board.id);
+    const raw = JSON.parse(await readFile(file, 'utf8')) as Record<string, unknown>;
+    raw.tasks = null;
+    await writeFile(file, JSON.stringify(raw), 'utf8');
+    const loaded = await f.store.load(f.board.id);
+    const result = await runTaskBoardLoop({ ...f, board: loaded, runTurn: async () => { assert.fail('malformed graph must not call the model'); } });
+    assert.equal(result.status, 'blocked');
+    const saved = JSON.parse(await readFile(file, 'utf8')) as Record<string, unknown>;
+    assert.equal(saved.status, 'blocked');
+    assert.equal(saved.tasks, null, 'the original malformed evidence must remain inspectable');
+  } finally {
+    await f.cleanup();
+  }
+});
+
 test('a corrupt index never crashes list, even while a lease exists', async () => {
   const f = await workspaceFixture([task('t1')]);
   try {

@@ -8,6 +8,7 @@ import { loadConfig, requireProviderAuth, safeConfig } from '../src/config/confi
 import { createMockProvider } from '../src/providers/mock.js';
 import { SessionStore } from '../src/session/store.js';
 import { createDefaultToolRegistry } from '../src/tools/index.js';
+import { buildToolSystemPrompt } from '../src/providers/protocol.js';
 
 test('loadConfig applies config profiles with CLI and env precedence', async () => {
   const workspace = await mkdtemp(join(tmpdir(), 'aicode-config-'));
@@ -34,6 +35,56 @@ test('loadConfig applies config profiles with CLI and env precedence', async () 
   assert.equal(config.profile, 'local');
   assert.equal(config.configPath, configPath);
 
+  await rm(workspace, { recursive: true, force: true });
+});
+
+test('the built-in beginner profile is conservative and explicit flags still win', async () => {
+  const beginner = await loadConfig({ profile: 'beginner', provider: 'mock' }, {});
+  assert.equal(beginner.profile, 'beginner');
+  assert.equal(beginner.approval, 'ask');
+  assert.equal(beginner.toolScope, 'compact');
+  assert.equal(beginner.delegation, 'balanced');
+  assert.equal(beginner.reasoningEffort, 'low');
+  assert.equal(beginner.maxTokens, 12_000);
+  assert.equal(beginner.locale, 'zh');
+
+  const overridden = await loadConfig(
+    { profile: 'beginner', provider: 'mock', approval: 'auto', toolScope: 'full' },
+    { AICODE_DELEGATION: 'off', AICODE_REASONING_EFFORT: 'medium' },
+  );
+  assert.equal(overridden.approval, 'auto');
+  assert.equal(overridden.toolScope, 'full');
+  assert.equal(overridden.delegation, 'off');
+  assert.equal(overridden.reasoningEffort, 'medium');
+  assert.equal(overridden.locale, 'zh');
+});
+
+test('beginner identity adds plain-language guidance without changing the provider wire shape', () => {
+  const prompt = buildToolSystemPrompt([], undefined, undefined, { beginner: true });
+  assert.match(prompt, /Beginner mode/);
+  assert.match(prompt, /next safe step/);
+});
+
+test('/beginner switches the live session to the same preset as --profile beginner', async () => {
+  const config = await loadConfig({ provider: 'mock' }, {});
+  const provider = createMockProvider(config.model);
+  const workspace = await mkdtemp(join(tmpdir(), 'aicode-beginner-command-'));
+  const sessions = new SessionStore(config.sessionDir);
+  const session = await sessions.create({ provider: provider.name, model: provider.model, workspaceRoot: workspace });
+  const tools = createDefaultToolRegistry();
+  const enabled = await handleSlashCommand({ line: '/beginner', config, provider, tools, sessions, session });
+  assert.match(enabled, /已开启入门模式/);
+  assert.equal(config.profile, 'beginner');
+  assert.equal(config.approval, 'ask');
+  assert.equal(config.toolScope, 'compact');
+  assert.equal(config.locale, 'zh');
+  const status = await handleSlashCommand({ line: '/beginner status', config, provider, tools, sessions, session });
+  assert.match(status, /入门模式已开启/);
+  const off = await handleSlashCommand({ line: '/beginner off', config, provider, tools, sessions, session });
+  assert.match(off, /恢复到开启前/);
+  assert.equal(config.profile, undefined);
+  assert.equal(config.approval, 'ask');
+  assert.equal(config.toolScope, undefined);
   await rm(workspace, { recursive: true, force: true });
 });
 

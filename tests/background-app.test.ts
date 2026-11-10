@@ -110,3 +110,34 @@ test('a readonly sub-agent keeps its role boundary after background and delegati
     assert.equal(invoked, 0, 'an unoffered write tool must also be unexecutable');
   } finally { await created.close(); await rm(workspace, { recursive: true, force: true }); }
 });
+
+for (const [operation, input] of [
+  ['fill', { appId, selector: '#field', value: 'actual text' }],
+  ['click', { appId, selector: '#submit' }],
+  ['type', { appId, text: 'typed text' }],
+  ['key', { appId, key: 'Enter' }],
+] as const) {
+  test(`automatic ${operation} frames reach the model without entering persisted call records`, async () => {
+    const workspace = await mkdtemp(join(tmpdir(), 'yoy-bgapp-auto-'));
+    const sessionDir = join(workspace, 'sessions');
+    const created = await createAgentRuntime({ provider: 'mock', model: 'mock-code-agent-v1', approval: 'auto', workspaceRoot: workspace, sessionDir, backgroundBrowser: true, backgroundBrowserOnly: true, noBanner: true, json: true, maxSteps: 3 });
+    const requests: ProviderRequest[] = [];
+    const toolName = `background_app_${operation}`;
+    try {
+      created.runtime.hostToolInvoke = async tool => {
+        assert.equal(tool, toolName);
+        return { ok: true, output: 'interaction completed', data: { appId, windowId: 2, computerImage: { mediaType: 'image/png', data: png, path: '.aicode/screenshots/app-current.png' } } };
+      };
+      created.runtime.provider = { name: 'mock', model: 'mock-code-agent-v1', async complete(request) {
+        requests.push(structuredClone({ ...request, onTextDelta: undefined, onThinkingDelta: undefined }));
+        return { actions: requests.length === 1 ? [{ type: 'tool', tool: toolName, input }] : [{ type: 'message', content: 'verified the updated frame' }] };
+      } };
+      assert.equal((await runAgentTurn(created.runtime, 'Use the hidden application and inspect the resulting frame')).ok, true);
+      assert.equal(requests.length, 2);
+      assert.ok(requests[1].messages.some(message => message.parts?.some(part => part.type === 'image' && part.data === png)));
+      const saved = JSON.parse(await readFile(join(sessionDir, `${created.runtime.session.id}.json`), 'utf8'));
+      assert.equal(JSON.stringify(saved.toolCalls).includes(png), false);
+      assert.equal(saved.toolCalls.at(-1).data.computerImage.path, '.aicode/screenshots/app-current.png');
+    } finally { await created.close(); await rm(workspace, { recursive: true, force: true }); }
+  });
+}

@@ -1,4 +1,4 @@
-import { safeConfig } from '../config/config.js';
+import { applyBeginnerProfile, restoreBeginnerProfile, safeConfig } from '../config/config.js';
 import type { AppConfig } from '../config/types.js';
 import { archiveCurrentRequirement, cancelCurrentRequirement, ensureLazyDevGuard, resumeBlockedRequirement } from '../guard/lazyDevGuard.js';
 import { describeTier, resolveTiers, TIER_ORDER, DISPATCH_TIER_LABELS, TIER_KEY_TO_ID } from '../dispatch/tierRouter.js';
@@ -198,6 +198,9 @@ export async function handleSlashCommand(options: {
   if (command === '/不准偷懒开发' || command.startsWith('/不准偷懒开发 ')) {
     return handleLazyDevGuardCommand(command, options.session, options.sessions);
   }
+  if (command === '/beginner' || command.startsWith('/beginner ')) {
+    return handleBeginnerCommand(command, options.config);
+  }
   // Tiered model dispatch: /省钱分级 贵=<model> 便宜=<model>
   if (command === '/省钱分级' || command.startsWith('/省钱分级 ')) {
     return handleDispatchCommand(command, options.session, options.sessions);
@@ -396,6 +399,23 @@ export async function handleSlashCommand(options: {
     default:
       return `Unknown command: ${command}. Try /help.`;
   }
+}
+
+function handleBeginnerCommand(command: string, config: AppConfig): string {
+  const action = command.slice('/beginner'.length).trim().toLowerCase() || 'on';
+  if (action === 'status' || action === '状态') {
+    return config.profile === 'beginner'
+      ? '入门模式已开启：中文指导、紧凑工具面、写入前确认、低推理、平衡委派。'
+      : '入门模式未开启。输入 /beginner 开启，或启动时使用 --profile beginner。';
+  }
+  if (action === 'off' || action === '关闭') {
+    return restoreBeginnerProfile(config)
+      ? '已关闭入门模式，恢复到开启前的会话设置。'
+      : '当前没有可恢复的入门模式设置；如果进程启动时直接使用了 --profile beginner，请重启时换回原 profile。';
+  }
+  if (action !== 'on' && action !== '开启') return '用法：/beginner、/beginner status、/beginner off';
+  applyBeginnerProfile(config);
+  return '已开启入门模式：后续回答使用白话中文，优先只读检查，写入和系统改变前需要确认。';
 }
 
 async function handleAttachCommand(

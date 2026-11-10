@@ -14,6 +14,7 @@ export type AgentMessage = {
   role: AgentRole;
   content: string;
   name?: string;
+  providerCallId?: string;
   createdAt: string;
   /** Optional multimodal parts (vision images). content remains a text summary for tools/logs. */
   parts?: MessagePart[];
@@ -62,10 +63,13 @@ export type ProviderRequest = {
    * cached prefix is lost.
    */
   delegation?: import('../config/types.js').DelegationLevel;
+  /** Built-in beginner profile is active; providers keep the same wire shape. */
+  beginner?: boolean;
   /** True when the wire provider is a user-configured custom endpoint. */
   customProvider?: boolean;
   /** Responses continuation state for the next function_call_output turn. */
   continuation?: ResponsesContinuation;
+  continuationInput?: AgentMessage[];
 };
 
 export type ProviderToolSpec = {

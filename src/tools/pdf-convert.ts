@@ -79,7 +79,9 @@ export const convertToPdfTool: ToolDefinition<{
     
     return {
       source,
-      output: typeof record.output === 'string' && record.output.trim() ? record.output.trim() : undefined,
+      output: typeof record.output === 'string' && record.output.trim()
+        ? record.output.trim()
+        : source.replace(/\.[^.]+$/, '.pdf'),
     };
   },
   async execute(input, context) {

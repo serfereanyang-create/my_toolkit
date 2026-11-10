@@ -101,9 +101,14 @@ test('unknown, duplicate and stale request ids cannot revive work', async () => 
 });
 
 test('an unanswered request times out instead of hanging the turn', async () => {
-  const { broker } = makeBroker({ timeoutMs: 60 });
+  const { broker, emitted, requestId } = makeBroker({ timeoutMs: 60 });
   await assert.rejects(() => broker.request('background_browser_open', {}), /timed out/);
   assert.equal(broker.pendingCount, 0);
+  assert.deepEqual(emitted.at(-1), {
+    type: 'host_tool_cancel',
+    sessionId: 'sess-1',
+    requestIds: [requestId(0)],
+  });
 });
 
 test('a reply arriving after the deadline is refused even if the timer has not run', async () => {

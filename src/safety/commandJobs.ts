@@ -179,7 +179,10 @@ export class CommandJobManager implements CommandJobService {
       record.closeRequested = true;
       clearTimeout(record.timer);
       record.snapshot.status = 'killed';
-      killProcessTree(record.child.pid, process.platform === 'win32');
+      // Keep the same promise on the record that the close handler awaits.
+      // On Windows taskkill is asynchronous; dropping this promise lets close()
+      // return while the owned process tree is still being terminated.
+      record.killPromise = killProcessTree(record.child.pid, process.platform === 'win32');
     }
     await Promise.all(active.map((record) => record.closePromise));
     this.jobs.clear();

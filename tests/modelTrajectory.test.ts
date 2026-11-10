@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { mkdtempSync, rmSync, appendFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, appendFileSync, readFileSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -52,7 +52,48 @@ test('a corrupt line does not take the whole trace down', () => {
     recordTrajectoryRow(sessionPath, { step: 1 } as never);
     const file = trajectoryPathFor(sessionPath);
     appendFileSync(file, 'not json\n', 'utf-8');
-    assert.deepEqual(readTrajectoryRecords(sessionPath), [], 'unparseable trace reads as empty rather than throwing');
+    recordTrajectoryRow(sessionPath, { step: 2 } as never);
+    const before = readFileSync(file);
+    assert.deepEqual(readTrajectoryRecords(sessionPath).map(row => row.step), [1, 2]);
+    assert.deepEqual(readFileSync(file), before, 'reading must not rewrite the damaged trace');
+  } finally {
+    cleanup();
+  }
+});
+
+test('an incomplete final line preserves earlier rows and appears after its write completes', () => {
+  const { sessionPath, cleanup } = tempSession();
+  try {
+    recordTrajectoryRow(sessionPath, { requestId: 'first', step: 1 } as never);
+    const file = trajectoryPathFor(sessionPath);
+    appendFileSync(file, '{"requestId":"second","step":', 'utf-8');
+    assert.deepEqual(readTrajectoryRecords(sessionPath).map(row => row.requestId), ['first']);
+    appendFileSync(file, '2}\n', 'utf-8');
+    assert.deepEqual(readTrajectoryRecords(sessionPath).map(row => row.requestId), ['first', 'second']);
+  } finally {
+    cleanup();
+  }
+});
+
+test('non-object JSON values are skipped without dropping valid trajectory rows', () => {
+  const { sessionPath, cleanup } = tempSession();
+  try {
+    recordTrajectoryRow(sessionPath, { step: 1 } as never);
+    appendFileSync(trajectoryPathFor(sessionPath), 'null\nfalse\n[]\n42\n"text"\n', 'utf-8');
+    recordTrajectoryRow(sessionPath, { step: 2 } as never);
+    assert.deepEqual(readTrajectoryRecords(sessionPath).map(row => row.step), [1, 2]);
+  } finally {
+    cleanup();
+  }
+});
+
+test('an unreadable trajectory path reports its filesystem error instead of an empty history', () => {
+  const { sessionPath, cleanup } = tempSession();
+  try {
+    mkdirSync(trajectoryPathFor(sessionPath));
+    assert.throws(() => readTrajectoryRecords(sessionPath), (failure: NodeJS.ErrnoException) =>
+      ['EISDIR', 'EACCES', 'EPERM'].includes(failure.code ?? ''),
+    );
   } finally {
     cleanup();
   }

@@ -23,10 +23,9 @@ import type { ResolvedTarget } from './target.js';
  * logic — the same choice codex makes. A review that could block work would
  * make the reviewer's false positives the user's problem.
  *
- * The read-only-ness rests entirely on `codeReviewExpert.toolFilter`, because
- * `runSubAgent` hardcodes `confirm: () => Promise.resolve(true)` — the reviewer
- * can never be stopped by an approval prompt, so it must not be offered a tool
- * that needs one.
+ * The read-only-ness rests entirely on `codeReviewExpert.toolFilter`; approval
+ * channels are inherited from the parent runtime, but this profile still must
+ * not be offered a tool that needs one.
  */
 
 export type ReviewRunResult = {

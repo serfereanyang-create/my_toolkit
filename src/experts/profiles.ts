@@ -232,9 +232,9 @@ export const CODE_REVIEW_EXPERT_ID = 'code_review';
  * `intent: 'code_search'` 是有意的复用：ExpertIntent 是路由器的封闭联合类型，
  * 加一个新成员要动分类器，而审查在路由意义上确实就是"调研代码、不改动"。
  *
- * **只读性完全由这里的 toolFilter 保证**：runSubAgent 把 confirm/toolConfirm
- * 硬编码为 `() => true`（子智能体一律自动批准），所以过滤器是唯一的边界 —— 放
- * 宽它等于放开写权限。`risk === 'read'` 同时也挡掉了 run_command（shell 风险）。
+ * **只读性由这里的 toolFilter 保证**：子会话会继承父级审批通道，但审查者
+ * 仍然不应拿到需要写入或执行的工具。`risk === 'read'` 同时也挡掉了
+ * run_command（shell 风险）。
  *
  * rubric 就是它的 system prompt（codex 的做法：`rubric.md` 逐字当系统提示），
  * 所以判定标准与代码分开维护在 `review/rubric.ts`。

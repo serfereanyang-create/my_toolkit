@@ -4,6 +4,8 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { createDefaultToolRegistry } from '../src/tools/index.js';
+import { ToolRegistry } from '../src/tools/registry.js';
+import type { ToolContext, ToolDefinition } from '../src/tools/types.js';
 import {
   isAutoAllowedCommand,
   isAutoAllowedWrite,
@@ -124,6 +126,7 @@ test('ask approval cancels write tools when rejected', async () => {
 
   assert.equal(result.ok, false);
   assert.match(result.output, /cancelled by user/);
+  assert.equal(result.outcome, 'approval_declined');
 
   await rm(workspace, { recursive: true, force: true });
 });
@@ -209,4 +212,109 @@ test('patch and line-edit approvals expose transformed content without writing o
   assert.equal(await readFile(patchPath, 'utf8'), 'one\ntwo\n');
   assert.equal(await readFile(linesPath, 'utf8'), 'a\nb\nc\n');
   await rm(workspace, { recursive: true, force: true });
+});
+
+function boundaryTool(name: string, risk: ToolDefinition['risk'] = 'read'): ToolDefinition<Record<string, unknown>> {
+  return {
+    name,
+    description: 'boundary fixture',
+    inputHint: '{}',
+    risk,
+    validate: (input) => (input ?? {}) as Record<string, unknown>,
+    async execute() { return { ok: true, output: 'executed' }; },
+  };
+}
+
+test('policy exceptions become structured failures instead of escaping the registry', async () => {
+  const registry = ToolRegistry.fromTools([boundaryTool('boundary_shell', 'shell')]);
+  const context = { workspaceRoot: null, approval: 'auto' } as unknown as ToolContext;
+  const result = await registry.execute('boundary_shell', { command: 'echo ok' }, context);
+
+  assert.equal(result.ok, false);
+  assert.match(result.output, /Tool boundary_shell failed/);
+  assert.match(result.output, /paths\[0\]/i);
+});
+
+test('approval callback failures restore the prompt state and stay recoverable', async () => {
+  const registry = ToolRegistry.fromTools([boundaryTool('boundary_write', 'write')]);
+  let before = 0;
+  let after = 0;
+  const result = await registry.execute('boundary_write', { path: 'note.md' }, {
+    workspaceRoot: 'C:/workspace',
+    approval: 'ask',
+    beforeConfirm: () => { before += 1; },
+    afterConfirm: () => { after += 1; },
+    autoReview: async () => { throw new Error('review service unavailable'); },
+    confirm: async () => true,
+  });
+
+  assert.equal(result.ok, false);
+  assert.match(result.output, /Tool boundary_write failed/);
+  assert.match(result.output, /review service unavailable/);
+  assert.equal(before, 1);
+  assert.equal(after, 1);
+});
+
+test('hook failures remain structured even when onError also fails', async () => {
+  const registry = ToolRegistry.fromTools([boundaryTool('boundary_hooks')]);
+  const result = await registry.execute('boundary_hooks', {}, {
+    workspaceRoot: 'C:/workspace',
+    approval: 'auto',
+    hooks: {
+      beforeTool: async () => { throw new Error('before hook failed'); },
+      afterTool: async () => {},
+      onError: async () => { throw new Error('error hook failed'); },
+    },
+  });
+
+  assert.equal(result.ok, false);
+  assert.match(result.output, /before hook failed/);
+  assert.doesNotMatch(result.output, /error hook failed/);
+});
+
+test('an already-cancelled request returns a structured cancellation result', async () => {
+  const registry = ToolRegistry.fromTools([boundaryTool('boundary_cancel')]);
+  const controller = new AbortController();
+  controller.abort(new Error('stop now'));
+  const result = await registry.execute('boundary_cancel', {}, {
+    workspaceRoot: 'C:/workspace',
+    approval: 'auto',
+    signal: controller.signal,
+  });
+
+  assert.equal(result.ok, false);
+  assert.match(result.output, /Tool boundary_cancel cancelled by user/);
+  assert.deepEqual(result.data, { cancelled: true });
+});
+
+test('malformed tool return values become structured failures', async () => {
+  const malformed: ToolDefinition<Record<string, unknown>> = {
+    ...boundaryTool('boundary_malformed_return'),
+    async execute() { return undefined as never; },
+  };
+  const registry = ToolRegistry.fromTools([malformed]);
+  const result = await registry.execute('boundary_malformed_return', {}, { workspaceRoot: 'C:/workspace', approval: 'auto' });
+
+  assert.equal(result.ok, false);
+  assert.match(result.output, /invalid result/);
+  assert.deepEqual(result.data, { invalidResult: true });
+});
+
+test('validation failures carry a structured invalid-input marker', async () => {
+  const registry = ToolRegistry.fromTools([{
+    ...boundaryTool('boundary_invalid_input'),
+    validate() { throw new Error('path is required'); },
+  }]);
+  const result = await registry.execute('boundary_invalid_input', { wrong: true }, { workspaceRoot: 'C:/workspace', approval: 'auto' });
+
+  assert.equal(result.ok, false);
+  assert.match(result.output, /path is required/);
+  assert.deepEqual(result.data, { invalidInput: true });
+});
+
+test('conversion validation exposes its default output for write approval', () => {
+  const tool = createDefaultToolRegistry().get('convert_to_pdf');
+  assert.ok(tool);
+  const parsed = tool.validate({ source: 'docs/report.docx' }) as { output?: string };
+  assert.equal(parsed.output, 'docs/report.pdf');
 });

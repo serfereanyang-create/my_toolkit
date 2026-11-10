@@ -38,7 +38,7 @@ export function isMcpDisabled(env: NodeJS.ProcessEnv = process.env) {
 
 function normalizeServer(name: string, value: unknown): McpServerConfig | undefined {
   if (!isRecord(value)) throw new Error(`server ${name} must be an object`);
-  if (value.enabled === false) {
+  if (value.enabled === false && value.transport !== 'streamable-http' && value.url === undefined) {
     return {
       name,
       command: typeof value.command === 'string' ? value.command : '',
@@ -48,8 +48,29 @@ function normalizeServer(name: string, value: unknown): McpServerConfig | undefi
       enabled: false,
     };
   }
+  if (value.transport === 'streamable-http' || value.url !== undefined) {
+    if (value.transport !== 'streamable-http') throw new Error(`server ${name} remote transport must set transport="streamable-http"`);
+    if (typeof value.url !== 'string' || !/^https?:\/\//i.test(value.url.trim())) {
+      throw new Error(`server ${name} requires an http(s) url`);
+    }
+    const headers = normalizeHeaders(value.headers, name);
+    if (Object.keys(headers).some((key) => key.toLowerCase() === 'authorization')) {
+      throw new Error(`server ${name} must use authEnv instead of an authorization header`);
+    }
+    if (value.authEnv !== undefined && (typeof value.authEnv !== 'string' || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(value.authEnv))) {
+      throw new Error(`server ${name} authEnv must be an environment variable name`);
+    }
+    return {
+      name,
+      transport: 'streamable-http',
+      url: value.url.trim(),
+      headers,
+      ...(typeof value.authEnv === 'string' ? { authEnv: value.authEnv } : {}),
+      enabled: value.enabled !== false,
+    };
+  }
   if (typeof value.command !== 'string' || value.command.trim() === '') {
-    throw new Error(`server ${name} requires a non-empty command`);
+    throw new Error(`server ${name} requires a non-empty command or url`);
   }
   const args = Array.isArray(value.args)
     ? value.args.map((item) => {
@@ -59,12 +80,25 @@ function normalizeServer(name: string, value: unknown): McpServerConfig | undefi
     : [];
   return {
     name,
+    transport: 'stdio',
     command: value.command,
     args,
     env: normalizeEnv(value.env),
     cwd: typeof value.cwd === 'string' ? value.cwd : undefined,
     enabled: value.enabled !== false,
   };
+}
+
+function normalizeHeaders(value: unknown, name: string): Record<string, string> {
+  if (value === undefined) return {};
+  if (!isRecord(value)) throw new Error(`server ${name} headers must be an object of string values`);
+  const headers: Record<string, string> = {};
+  for (const [key, item] of Object.entries(value)) {
+    if (!/^[A-Za-z0-9!#$%&'*+.^_`|~-]+$/.test(key)) throw new Error(`server ${name} has an invalid header name`);
+    if (typeof item !== 'string') throw new Error(`server ${name} header ${key} must be a string`);
+    headers[key] = item;
+  }
+  return headers;
 }
 
 function normalizeEnv(value: unknown): Record<string, string> {

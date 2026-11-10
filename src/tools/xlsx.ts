@@ -1,9 +1,9 @@
 import { mkdir, writeFile } from 'node:fs/promises';
-import { pathScopeFor, resolveWorkspacePath } from '../safety/policy.js';
+import { pathScopeFor } from '../safety/policy.js';
 import { dirname } from 'node:path';
 import { deflateRawSync } from 'node:zlib';
 import type { ToolDefinition } from './types.js';
-import { escapeXml } from './docx.js';
+import { escapeXml, resolveOfficeOutputPath } from './docx.js';
 
 /*
  * create_xlsx — generate an Excel spreadsheet (.xlsx) with multiple sheets, formulas, and formatting.
@@ -34,6 +34,10 @@ import { escapeXml } from './docx.js';
  */
 
 type CellValue = string | number;
+export function resolveXlsxTarget(workspaceRoot: string, inputPath: string, scope: import('../safety/policy.js').PathScope) {
+  return resolveOfficeOutputPath(workspaceRoot, inputPath, scope);
+}
+
 type Sheet = {
   name: string;
   headers: string[];
@@ -126,7 +130,7 @@ export const createXlsxTool: ToolDefinition<{
     // resolved an absolute path with no check at all, so create_xlsx could write
     // anywhere on the machine regardless of the approval mode — the one write
     // tool that ignored the workspace boundary.
-    const targetPath = resolveWorkspacePath(workspaceRoot, inputPath, pathScopeFor(context.approval));
+    const targetPath = resolveXlsxTarget(workspaceRoot, inputPath, pathScopeFor(context.approval));
     const finalTarget = targetPath.toLowerCase().endsWith('.xlsx') ? targetPath : `${targetPath}.xlsx`;
     const checkpoint = await context.checkpoints?.beforeWrite(finalTarget);
     await mkdir(dirname(finalTarget), { recursive: true });

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { formatResultCard, isMetaTranslatedDone } from '../src/ui/resultCard.js';
+import { formatGenericResultCard, formatResultCard, isMetaTranslatedDone } from '../src/ui/resultCard.js';
 
 test('formatResultCard builds disk conclusion card in Chinese', () => {
   const card = formatResultCard({
@@ -29,6 +29,13 @@ test('formatResultCard builds process memory card', () => {
 test('isMetaTranslatedDone detects mock meta finals', () => {
   assert.equal(isMetaTranslatedDone('Done. I translated the natural-language request into 1 tool call(s).'), true);
   assert.equal(isMetaTranslatedDone('结论：C: 磁盘还有可用空间。'), false);
+});
+
+test('formatGenericResultCard gives beginner mode a conclusion/data/next-step shape', () => {
+  const card = formatGenericResultCard({ tool: 'read_file', output: 'package contents', locale: 'zh' });
+  assert.match(card, /结论：/);
+  assert.match(card, /数据：package contents/);
+  assert.match(card, /下一步：/);
 });
 
 test('formatResultCard builds cache probe card', () => {

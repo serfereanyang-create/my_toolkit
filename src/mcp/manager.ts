@@ -1,11 +1,11 @@
 import type { ToolDefinition } from '../tools/types.js';
 import { bridgeMcpTools } from './bridge.js';
-import { createMcpClient, type McpClient } from './client.js';
+import { createMcpClient, type McpClientLike } from './client.js';
 import { isMcpDisabled, readMcpConfig } from './config.js';
 import type { McpServerConfig, McpServerStatus } from './types.js';
 
 export type McpManager = {
-  clients: McpClient[];
+  clients: McpClientLike[];
   tools: ToolDefinition[];
   statuses: McpServerStatus[];
   close(): Promise<void>;
@@ -18,7 +18,7 @@ export type LoadMcpOptions = {
   workspaceRoot: string;
   env?: NodeJS.ProcessEnv;
   existingNames?: Set<string>;
-  createClient?: (server: McpServerConfig) => McpClient;
+  createClient?: (server: McpServerConfig) => McpClientLike;
 };
 
 export async function loadMcpManager(options: LoadMcpOptions): Promise<McpManager> {
@@ -46,7 +46,7 @@ export async function loadMcpManager(options: LoadMcpOptions): Promise<McpManage
   }
 
   const existingNames = new Set(baseExistingNames);
-  const clients: McpClient[] = [];
+  const clients: McpClientLike[] = [];
   const tools: ToolDefinition[] = [];
   const toolNames: string[] = [];
   const statuses: McpServerStatus[] = [];
@@ -59,6 +59,7 @@ export async function loadMcpManager(options: LoadMcpOptions): Promise<McpManage
         connected: false,
         toolCount: 0,
         error: 'disabled',
+        transport: server.transport ?? 'stdio',
         command: formatCommand(server),
       });
       continue;
@@ -91,6 +92,7 @@ export async function loadMcpManager(options: LoadMcpOptions): Promise<McpManage
         enabled: true,
         connected: true,
         toolCount: registered,
+        transport: server.transport ?? 'stdio',
         command: formatCommand(server),
         ...(collisions.length > 0
           ? { warning: `skipped ${collisions.length} colliding tool name(s): ${collisions.join(', ')}` }
@@ -104,6 +106,7 @@ export async function loadMcpManager(options: LoadMcpOptions): Promise<McpManage
         connected: false,
         toolCount: 0,
         error: message,
+        transport: server.transport ?? 'stdio',
         command: formatCommand(server),
       });
       try {
@@ -158,5 +161,6 @@ function emptyManager(options: LoadMcpOptions): McpManager {
 }
 
 function formatCommand(server: McpServerConfig) {
+  if (server.transport === 'streamable-http') return server.url;
   return [server.command, ...server.args].filter(Boolean).join(' ');
 }

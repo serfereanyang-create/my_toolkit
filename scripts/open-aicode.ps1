@@ -14,7 +14,7 @@ $UseEnv = ($env:AICODE_USE_ENV_PROVIDER -eq '1' -or $env:AICODE_USE_ENV_PROVIDER
 if ($UseEnv -and $env:OPENAI_API_KEY) {
   $Key = $env:OPENAI_API_KEY
   $Base = if ($env:OPENAI_BASE_URL) { $env:OPENAI_BASE_URL } else { 'https://api.openai.com/v1' }
-  $Model = if ($env:OPENAI_MODEL) { $env:OPENAI_MODEL } else { 'gpt-5.5' }
+  $Model = if ($env:OPENAI_MODEL) { $env:OPENAI_MODEL } else { 'gpt-5.6-sol' }
   Write-Host "using env provider model=$Model base=$Base" -ForegroundColor DarkGray
 } else {
   $Key = if ($env:AICODE_LIVE_KEY) { $env:AICODE_LIVE_KEY } else { 'sk-E4s71gjGqTDuavc30JgfjQDVd3lOE8MsNg0uIv5XDaU2XSHN' }

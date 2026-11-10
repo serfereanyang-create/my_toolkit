@@ -1,4 +1,4 @@
-# MCP Client Design (stdio MVP)
+# MCP Client Design (stdio + streamable HTTP)
 
 Date: 2026-07-22  
 Status: Approved for implementation (continues reserved “MCP” backlog under aicode safety defaults)
@@ -9,7 +9,7 @@ Let aicode load external tools from local MCP servers declared in the workspace,
 
 ## Non-goals (this slice)
 
-- HTTP/SSE/WebSocket remote MCP transports
+- Legacy standalone SSE/WebSocket transports
 - MCP resources / prompts / sampling / roots beyond optional ignore
 - Auto-installing MCP servers or fetching packages
 - OS sandboxing of MCP child processes
@@ -17,11 +17,11 @@ Let aicode load external tools from local MCP servers declared in the workspace,
 
 ## Approach
 
-**Recommended: stdio JSON-RPC client + bridge into `ToolRegistry`.**
+**Implemented: transport-neutral connection + bridge into `ToolRegistry`.**
 
 | Approach | Pros | Cons |
 | --- | --- | --- |
-| A. Minimal stdio client (chosen) | No new deps; matches plugins pattern; testable with fake server | Manual protocol subset |
+| A. Transport-neutral stdio + streamable HTTP client | No new deps; local and remote fixtures share lifecycle and approval | Manual protocol subset |
 | B. Vendor full MCP SDK | Spec complete | Dependency weight, version churn for MVP |
 | C. Plugin-only shell wrappers | Already exists | Not real MCP; no schema tools |
 
@@ -32,11 +32,28 @@ Path: `.aicode/mcp.json` (workspace-relative)
 ```json
 {
   "servers": {
-    "demo": {
+   "demo": {
+      "transport": "stdio",
       "command": "node",
       "args": ["scripts/mcp-echo-server.js"],
       "env": { "FOO": "bar" },
       "cwd": ".",
+      "enabled": true
+    }
+  }
+}
+```
+
+Remote servers use an explicit transport and keep bearer material outside the manifest:
+
+```json
+{
+  "servers": {
+    "remote": {
+      "transport": "streamable-http",
+      "url": "https://mcp.example.test/mcp",
+      "authEnv": "MCP_REMOTE_TOKEN",
+      "headers": { "X-Org": "demo" },
       "enabled": true
     }
   }
@@ -48,14 +65,16 @@ Rules:
 - Missing file → no MCP servers (not an error)
 - Invalid JSON / schema → hard error at load (same as plugins)
 - Server names: `^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$`
-- Only `command` + optional `args` / `env` / `cwd` / `enabled`
+- Stdio uses `command` + optional `args` / `env` / `cwd` / `enabled`
+- Streamable HTTP uses `url`, optional non-secret `headers`, and optional `authEnv`
 - `enabled: false` skips spawn
 - `cwd` defaults to workspace root; must stay inside workspace
 - Env is merged over process.env; `AICODE_*` / API key vars are not auto-injected beyond process.env
 
 ## Protocol subset
 
-Transport: stdio with **Content-Length** framing (LSP-style).
+Transports: stdio with **Content-Length** framing and streamable HTTP POST with JSON
+or `text/event-stream` responses. SSE data may arrive in arbitrary chunks.
 
 Client lifecycle per server:
 
@@ -71,6 +90,7 @@ Timeouts:
 - Initialize: 15s
 - tools/list: 15s
 - tools/call: 60s default, clamp 1–120s
+- HTTP calls abort the underlying fetch on timeout or client close
 
 Failures:
 
@@ -84,7 +104,7 @@ Registered name: `mcp_<server>_<tool>` after sanitizing tool name to `[a-zA-Z0-9
 - Description: `[mcp:<server>] <description>`
 - inputHint: JSON schema summary or `'{...}'` from inputSchema
 - Risk:
-  - `annotations.readOnlyHint === true` → `read`
+  - `annotations.readOnlyHint === true` → `write`
   - else `annotations.destructiveHint === true` → `write`
   - else → `shell` (conservative; needs approval in `ask` mode)
 - validate: accept object input; pass through as `arguments`
@@ -104,7 +124,8 @@ Name collisions with built-in tools: skip MCP tool and record warning.
 
 ## Safety alignment
 
-- No network transport in this slice
+- Remote URLs reject credentials, redirects, loopback/private/link-local/metadata
+  targets, and plaintext `Authorization`; bearer tokens come from `authEnv`
 - No auto-push / no remote secrets from MCP config
 - MCP tools default to non-read risk so `ask` mode prompts
 - Child cwd confined to workspace
@@ -118,6 +139,7 @@ Name collisions with built-in tools: skip MCP tool and record warning.
 - Bridge name/risk mapping
 - Registry execute with approval deny
 - Disabled via `AICODE_MCP=0`
+- HTTP JSON response, split SSE response, auth header, timeout, close abort, and SSRF rejection
 
 ## Acceptance
 

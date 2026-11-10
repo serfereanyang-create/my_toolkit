@@ -209,7 +209,12 @@ test('randomized width invariants hold across 2000 seeded cases', () => {
     // cluster membership (and width). The UI never emits ANSI inside a grapheme
     // cluster — it styles whole cells — so strip-equality is asserted only for
     // inputs without cluster-forming code points around escapes.
-    if (!/[‍\u{1F1E6}-\u{1F1FF}︎️]/u.test(value)) {
+    const hasRegionalIndicator = Array.from(value).some((character) => {
+      const codePoint = character.codePointAt(0) ?? 0;
+      return codePoint >= 0x1F1E6 && codePoint <= 0x1F1FF;
+    });
+    const hasClusterFormingCodePoint = value.includes('\u200d') || hasRegionalIndicator || value.includes('\uFE0E') || value.includes('\uFE0F');
+    if (!hasClusterFormingCodePoint) {
       assert.equal(displayWidth(stripAnsi(value)), width, `stripAnsi changed width; ${context}`);
     }
     assert.ok(ansiIsWellFormed(value), `random input itself was malformed (test bug); ${context}`);

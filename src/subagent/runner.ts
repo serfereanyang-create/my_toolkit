@@ -375,25 +375,26 @@ export function expertIdForSubAgentRequest(options?: { readonly?: boolean }): st
 }
 
 /**
- * 子 agent（无头）的确认回调：常规确认自动放行，破坏性确认一律拒绝。
- * `policy.ts` 对 `alwaysPrompt` 工具无条件返回 needsPrompt（注释写的是
- * 「任何模式下都不静默批准」），而 `registry.ts` 只在 `context.confirm` 缺失
- * 时才拒绝。子 runtime 过去注入 `() => Promise.resolve(true)`，于是
- * `git_restore`（不带 --staged，丢弃未提交改动）和 `computer_close` 在子
- * agent 里被静默放行——父 agent 在 ask 模式下会被拒绝的操作，交给子 agent
- * 就能执行。
- *
- * 修法：子 agent 的普通自动确认（write 类工具）保持不动，只对 alwaysPrompt
- * 这一类拒绝。registry 把 policy 的 `reason` 原样放进 `ApprovalRequest`，
- * `alwaysPrompt` 分支的 reason 是固定字符串，据此区分。拒绝时向子 UI 说明
- * 原因，模型收到的是 registry 的标准取消结果（不是静默成功）。
+ * 子 agent 的确认回调：优先继承父级审批通道；没有通道时，只有 auto 模式
+ * 保留无头快速路径，ask/plan 失败关闭。`alwaysPrompt` 工具在没有父级确认
+ * 通道时仍拒绝，避免把破坏性操作变成静默执行。
  */
 export function createSubAgentConfirm(
   onDestructiveRefusal?: (tool: string) => void,
+  inheritedConfirm?: (
+    message: string,
+    request?: import('../tools/types.js').ApprovalRequest,
+  ) => Promise<boolean | 'allow_session'>,
+  fallbackApproval: import('../providers/types.js').ApprovalMode = 'auto',
 ): NonNullable<AgentRuntime['confirm']> {
   return async (_message, request) => {
-    // registry 从不传 request 给 git-safety 等非工具路径；没有 request 就不是
-    // 工具审批，按常规放行，保持 headless 子 agent 的既有行为。
+    if (inheritedConfirm) {
+      const decision = await inheritedConfirm(_message, request);
+      return decision === true || decision === 'allow_session';
+    }
+    // Without a parent channel, only auto mode may keep the headless fast path.
+    // Prompting modes fail closed instead of silently authorizing delegated work.
+    if (fallbackApproval !== 'auto') return false;
     if (request && isDestructiveApprovalRequest(request)) {
       onDestructiveRefusal?.(request.tool);
       return false;
@@ -611,14 +612,14 @@ export async function runSubAgent(
       // 合入档位的 config 再覆盖 maxSteps —— 写成 parentRuntime.config 会把档位的
       // provider/model/apiKey 一起丢掉，等于档位没生效。
       config: { ...(tierConfig ?? parentRuntime.config), maxSteps: segmentSteps },
-      // 子 agent 使用简单的自动批准确认（headless 模式）——但只对「常规确认」。
-      // `alwaysPrompt` 的破坏性确认必须拒绝，见 createSubAgentConfirm。
-      confirm: createSubAgentConfirm((tool) => subUI.info(
+      // Inherit the parent's approval channel. When no channel exists, ask/plan
+      // fail closed and auto keeps the headless fast path for ordinary writes.
+      confirm: parentRuntime.confirm ?? createSubAgentConfirm((tool) => subUI.info(
         `子 agent 无法执行破坏性操作 ${tool}：需要主会话用户确认`,
-      )),
-      toolConfirm: createSubAgentConfirm((tool) => subUI.info(
+      ), parentRuntime.toolConfirm, parentRuntime.config.approval),
+      toolConfirm: parentRuntime.toolConfirm ?? createSubAgentConfirm((tool) => subUI.info(
         `子 agent 无法执行破坏性操作 ${tool}：需要主会话用户确认`,
-      )),
+      ), parentRuntime.confirm, parentRuntime.config.approval),
       // 深度递增：子 agent 再派生时 spawn_subagent 会检查该值（root=0，子=+1）
       subAgentDepth: (parentRuntime.subAgentDepth ?? 0) + 1,
       // Stamp the tier so the turn's usage block can write the dispatch ledger.

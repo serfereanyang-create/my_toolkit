@@ -8,7 +8,7 @@ import { GitRepository } from '../git-safety/repository.js';
 import { GitRollbackService } from '../git-safety/rollback.js';
 import { GitSafetyService } from '../git-safety/service.js';
 import { GitSnapshotStore } from '../git-safety/snapshot.js';
-import { createNoopHooks } from '../hooks/hooks.js';
+import { createConfiguredHooks } from '../hooks/config.js';
 import { loadMcpManager } from '../mcp/manager.js';
 import { loadPluginTools } from '../plugins/loader.js';
 import { createProvider } from '../providers/index.js';
@@ -118,7 +118,7 @@ async function buildRuntime(
     session.model = provider.model;
   }
 
-  const hooks = createNoopHooks();
+  const hooks = createConfiguredHooks(config.workspaceRoot);
   const commandJobs = new CommandJobManager();
 
   // Crash recovery (D4): tasks left in_progress by a previous process are
@@ -152,6 +152,7 @@ async function buildRuntime(
     // `normalizeToolScope`, `'auto'` stays `'auto'`, because that is a legal
     // user choice the per-turn resolver is supposed to interpret.
     toolScope: scopeOrAuto(config.toolScope),
+    locale: config.locale,
     gitSafety,
     gitRollback,
     gitPublisher,

@@ -59,8 +59,10 @@ export class ToolRegistry {
   }
 
   async execute(name: string, input: unknown, context: ToolContext): Promise<ToolResult> {
-    throwIfAborted(context.signal);
     const locale = context.locale ?? 'en';
+    if (context.signal?.aborted) {
+      return cancelledResult(locale, name);
+    }
     const tool = this.tools.get(name);
     if (!tool) {
       return { ok: false, output: formatApprovalOutcome({ locale, kind: 'unknown_tool', tool: name }) };
@@ -78,99 +80,113 @@ export class ToolRegistry {
           tool: name,
           detail: invalidInputDetail(tool, input, error, locale),
         }),
+        data: { invalidInput: true },
+        outcome: 'invalid_input',
       };
     }
 
     const inputRecord = isRecord(parsed) ? parsed : {};
-    const decision = decideApproval({
-      mode: context.approval,
-      risk: tool.risk,
-      workspaceRoot: context.workspaceRoot,
-      command: typeof inputRecord.command === 'string' ? inputRecord.command : undefined,
-      targetPath: approvalTargetPath(inputRecord),
-      url: typeof inputRecord.url === 'string' ? inputRecord.url : undefined,
-      networkAllowlist: context.networkAllowlist,
-      autoApprove: tool.autoApprove === true,
-      alwaysPrompt: resolveAlwaysPrompt(tool, inputRecord),
-      computerAnyApp: context.computerAnyApp === true,
-      allowedApps: context.computerAllowedApps,
-      computerUse: context.computerUse === true,
-    });
-
-    if (!decision.allowed) {
-      return {
-        ok: false,
-        output: formatApprovalOutcome({ locale, kind: 'blocked', tool: name, reason: decision.reason }),
-      };
-    }
-
-    if (decision.needsPrompt) {
-      if (!context.confirm) {
-        return {
-          ok: false,
-          output: formatApprovalOutcome({ locale, kind: 'no_confirm', tool: name, reason: decision.reason }),
-        };
-      }
-      context.beforeConfirm?.();
-      const message = await approvalMessage(name, tool.risk, inputRecord, context, locale);
-      // Attach a structured before/after diff for write tools so desktop UIs
-      // can render the real change during confirmation. Zero disk access after
-      // this point if the user denies.
-      const diff = tool.risk === 'write' ? await buildWriteDiff(name, inputRecord, context) : undefined;
-      const request: ApprovalRequest = {
-        tool: name,
-        risk: tool.risk,
-        input: inputRecord,
-        reason: decision.reason,
-        message,
-        diff,
-      };
-
-      // Automatic review, before the user is asked.
-      //
-      // This is the only place it can go and still be safe: `!decision.allowed`
-      // returned above, so the command blocklist, the SSRF guard, `deny` mode
-      // and `alwaysPrompt` destructive tools are all already decided and out of
-      // the reviewer's reach. Nothing has touched disk yet either — the diff
-      // above is computed from the arguments.
-      //
-      // A verdict only decides whether to ASK. Approving must not bypass the
-      // execution path below (hooks, the tool call itself) — returning early
-      // here once skipped the tool entirely.
-      let approved: boolean;
-      const autoReview = await context.autoReview?.(request);
-      throwIfAborted(context.signal);
-      if (autoReview?.decision === 'allow') {
-        approved = true;
-      } else if (autoReview?.decision === 'deny') {
-        context.afterConfirm?.();
-        return {
-          ok: false,
-          output: `${formatApprovalOutcome({ locale, kind: 'cancelled', tool: name })}\n自动审核拒绝：${autoReview.rationale}\n这是审核判定，不是执行失败；可以换一种更窄的做法，或请用户明确授权。`,
-          data: { autoReviewed: true, decision: 'deny', riskLevel: autoReview.riskLevel, rationale: autoReview.rationale },
-        };
-      } else {
-        // abstain → ask the user, which is the pre-existing behaviour.
-        const decisionFromUser = await context.confirm(message, request);
-        approved = decisionFromUser === true || decisionFromUser === 'allow_session';
-      }
-      context.afterConfirm?.();
-      if (!approved) {
-        return { ok: false, output: formatApprovalOutcome({ locale, kind: 'cancelled', tool: name }) };
-      }
-    }
-
     try {
+      throwIfAborted(context.signal);
+      const decision = decideApproval({
+        mode: context.approval,
+        risk: tool.risk,
+        workspaceRoot: context.workspaceRoot,
+        command: typeof inputRecord.command === 'string' ? inputRecord.command : undefined,
+        targetPath: approvalTargetPath(inputRecord),
+        url: typeof inputRecord.url === 'string' ? inputRecord.url : undefined,
+        networkAllowlist: context.networkAllowlist,
+        autoApprove: tool.autoApprove === true,
+        alwaysPrompt: resolveAlwaysPrompt(tool, inputRecord),
+        computerAnyApp: context.computerAnyApp === true,
+        allowedApps: context.computerAllowedApps,
+        computerUse: context.computerUse === true,
+      });
+
+      if (!decision.allowed) {
+        return {
+          ok: false,
+          output: formatApprovalOutcome({ locale, kind: 'blocked', tool: name, reason: decision.reason }),
+          outcome: 'blocked',
+        };
+      }
+
+      if (decision.needsPrompt) {
+        if (!context.confirm) {
+          return {
+            ok: false,
+            output: formatApprovalOutcome({ locale, kind: 'no_confirm', tool: name, reason: decision.reason }),
+            outcome: 'blocked',
+          };
+        }
+        let approved = false;
+        try {
+          context.beforeConfirm?.();
+          const message = await approvalMessage(name, tool.risk, inputRecord, context, locale);
+          // Attach a structured before/after diff for write tools so desktop UIs
+          // can render the real change during confirmation. Zero disk access after
+          // this point if the user denies.
+          const diff = tool.risk === 'write' ? await buildWriteDiff(name, inputRecord, context) : undefined;
+          const request: ApprovalRequest = {
+            tool: name,
+            risk: tool.risk,
+            input: inputRecord,
+            reason: decision.reason,
+            message,
+            diff,
+          };
+
+          // Automatic review, before the user is asked.
+          //
+          // This is the only place it can go and still be safe: `!decision.allowed`
+          // returned above, so the command blocklist, the SSRF guard, `deny` mode
+          // and `alwaysPrompt` destructive tools are all already decided and out of
+          // the reviewer's reach. Nothing has touched disk yet either — the diff
+          // above is computed from the arguments.
+          //
+          // A verdict only decides whether to ASK. Approving must not bypass the
+          // execution path below (hooks, the tool call itself) — returning early
+          // here once skipped the tool entirely.
+          const autoReview = await context.autoReview?.(request);
+          throwIfAborted(context.signal);
+          if (autoReview?.decision === 'allow') {
+            approved = true;
+          } else if (autoReview?.decision === 'deny') {
+            return {
+              ok: false,
+              output: `${formatApprovalOutcome({ locale, kind: 'cancelled', tool: name })}\n自动审核拒绝：${autoReview.rationale}\n这是审核判定，不是执行失败；可以换一种更窄的做法，或请用户明确授权。`,
+              data: { autoReviewed: true, decision: 'deny', riskLevel: autoReview.riskLevel, rationale: autoReview.rationale },
+              outcome: 'approval_declined',
+            };
+          } else {
+            // abstain → ask the user, which is the pre-existing behaviour.
+            const decisionFromUser = await context.confirm(message, request);
+            approved = decisionFromUser === true || decisionFromUser === 'allow_session';
+          }
+        } finally {
+          context.afterConfirm?.();
+        }
+        if (!approved) {
+          return { ok: false, output: formatApprovalOutcome({ locale, kind: 'cancelled', tool: name }), outcome: 'approval_declined' };
+        }
+      }
+
       throwIfAborted(context.signal);
       await context.hooks?.beforeTool({ tool: name, input: parsed });
       throwIfAborted(context.signal);
-      const result = await tool.execute(parsed, context);
-      if (context.signal?.aborted) return result;
+      const rawResult = await tool.execute(parsed, context);
+      if (context.signal?.aborted) return cancelledResult(locale, name);
+      const result = normalizeToolResult(rawResult, name, locale);
       await context.hooks?.afterTool({ tool: name, input: parsed, result });
       return result;
     } catch (error) {
-      if (context.signal?.aborted) return { ok: false, output: formatApprovalOutcome({ locale, kind: 'cancelled', tool: name }), data: { cancelled: true } };
-      await context.hooks?.onError({ tool: name, input: parsed, error });
+      if (context.signal?.aborted) return cancelledResult(locale, name);
+      try {
+        await context.hooks?.onError({ tool: name, input: parsed, error });
+      } catch {
+        // Error reporting must never turn a recoverable tool failure into an
+        // unhandled rejection at the registry boundary.
+      }
       return {
         ok: false,
         output: formatApprovalOutcome({
@@ -179,9 +195,29 @@ export class ToolRegistry {
           tool: name,
           detail: errorMessage(error),
         }),
+        outcome: 'failed',
       };
     }
   }
+}
+
+function cancelledResult(locale: import('../i18n/locale.js').Locale, tool: string): ToolResult {
+  return { ok: false, output: formatApprovalOutcome({ locale, kind: 'cancelled', tool }), data: { cancelled: true }, outcome: 'cancelled' };
+}
+
+function normalizeToolResult(value: unknown, tool: string, locale: import('../i18n/locale.js').Locale): ToolResult {
+  if (isRecord(value) && typeof value.ok === 'boolean' && typeof value.output === 'string') return value as ToolResult;
+  return {
+    ok: false,
+    output: formatApprovalOutcome({
+      locale,
+      kind: 'failed',
+      tool,
+      detail: 'tool returned an invalid result; expected { ok: boolean, output: string }',
+    }),
+    data: { invalidResult: true },
+    outcome: 'failed',
+  };
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -192,6 +228,7 @@ function approvalTargetPath(input: Record<string, unknown>) {
   if (typeof input.path === 'string') return input.path;
   if (typeof input.to === 'string') return input.to;
   if (typeof input.from === 'string') return input.from;
+  if (typeof input.output === 'string') return input.output;
   return undefined;
 }
 

@@ -79,10 +79,52 @@ test('parallelSafe read actions run concurrently but append records in action or
     await rm(root, { recursive: true, force: true });
   }
 });
-test('create_docx success stops the agent loop instead of re-calling the tool', async () => {
+
+test('beginner mode replaces a generic meta final with a conclusion card', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'aicode-beginner-card-'));
+  const sessionDir = join(root, 'sessions');
+  let calls = 0;
+  const provider: Provider = {
+    name: 'openai',
+    model: 'test-model',
+    async complete() {
+      calls += 1;
+      if (calls === 1) return { actions: [{ type: 'tool', tool: 'read_probe', input: {} }] };
+      return { actions: [{ type: 'message', content: 'Done. I translated the natural-language request into 1 tool call(s).' }] };
+    },
+  };
+  const tool: ToolDefinition<Record<string, never>> = {
+    name: 'read_probe',
+    description: 'probe',
+    inputHint: '{}',
+    risk: 'read',
+    validate: () => ({}),
+    async execute() { return { ok: true, output: 'workspace has package.json' }; },
+  };
+  try {
+    const sessions = new SessionStore(sessionDir);
+    const session = await sessions.create({ provider: 'openai', model: 'test-model', workspaceRoot: root });
+    const result = await runAgentTurn({
+      config: { provider: 'openai', model: 'test-model', approval: 'ask', workspaceRoot: root, sessionDir, profile: 'beginner', maxSteps: 4, noBanner: true, quiet: true },
+      provider,
+      tools: ToolRegistry.fromTools([tool]),
+      sessions,
+      session,
+      ui: new TerminalUI({ quiet: true }),
+    }, '查看环境');
+    assert.equal(result.ok, true);
+    assert.match(result.finalAnswer ?? '', /结论：/);
+    assert.match(result.finalAnswer ?? '', /数据：workspace has package\.json/);
+    assert.match(result.finalAnswer ?? '', /下一步：/);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+test('create_docx success waits for the model final without re-calling the tool', async () => {
   const root = await mkdtemp(join(tmpdir(), 'aicode-docx-loop-'));
   const sessionDir = join(root, 'sessions');
   const fileName = `loop-once-${Date.now()}.docx`;
+  const documentPath = join(root, fileName);
   let providerTurns = 0;
 
   const provider: Provider = {
@@ -90,14 +132,16 @@ test('create_docx success stops the agent loop instead of re-calling the tool', 
     model: 'test-model',
     async complete(_request: ProviderRequest) {
       providerTurns += 1;
-      // Keep trying to create forever if the agent loop does not stop.
+      if (providerTurns > 1) {
+        return { actions: [{ type: 'message', content: 'Word 文档已完成。' }] };
+      }
       return {
         actions: [
           {
             type: 'tool',
             tool: 'create_docx',
             input: {
-              path: `desktop/${fileName}`,
+              path: documentPath,
               title: 'once',
               body: 'should only create once',
             },
@@ -133,25 +177,23 @@ test('create_docx success stops the agent loop instead of re-calling the tool', 
       locale: 'zh',
     };
 
-    const result = await runAgentTurn(runtime, '写个word放到桌面');
+    const result = await runAgentTurn(runtime, '创建工作区内的 Word 测试文档并确认结果');
     assert.equal(result.ok, true);
-    // One provider turn is enough; must not burn maxSteps re-creating.
-    assert.equal(providerTurns, 1);
+    assert.equal(providerTurns, 2);
     assert.equal(session.toolCalls.filter((call) => call.tool === 'create_docx').length, 1);
     assert.match(result.finalAnswer ?? '', /已完成|Created Word document|Word 文档/);
 
-    const desktopPath = join(process.env.USERPROFILE || process.env.HOME || '', 'Desktop', fileName);
-    await access(desktopPath);
-    await rm(desktopPath, { force: true });
+    await access(documentPath);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
 });
 
-test('duplicate create_docx with same path is skipped after success', async () => {
+test('duplicate create_docx with identical input is skipped after success', async () => {
   const root = await mkdtemp(join(tmpdir(), 'aicode-docx-dup-'));
   const sessionDir = join(root, 'sessions');
   const fileName = `loop-dup-${Date.now()}.docx`;
+  const documentPath = join(root, fileName);
   let providerTurns = 0;
 
   const provider: Provider = {
@@ -165,17 +207,17 @@ test('duplicate create_docx with same path is skipped after success', async () =
             {
               type: 'tool',
               tool: 'create_docx',
-              input: { path: `desktop/${fileName}`, title: 'a', body: '1' },
+              input: { path: documentPath, title: 'a', body: '1' },
             },
             {
               type: 'tool',
               tool: 'create_docx',
-              input: { path: `desktop/${fileName}`, title: 'a', body: '1' },
+              input: { path: documentPath, title: 'a', body: '1' },
             },
           ],
         };
       }
-      return { actions: [{ type: 'message', content: 'should not reach second model turn' }] };
+      return { actions: [{ type: 'message', content: 'Word 文档已完成。' }] };
     },
   };
 
@@ -208,10 +250,10 @@ test('duplicate create_docx with same path is skipped after success', async () =
       '创建 word',
     );
     assert.equal(result.ok, true);
-    assert.equal(providerTurns, 1);
+    assert.equal(providerTurns, 2);
     // Only one real execution; second action skipped as duplicate.
     assert.equal(session.toolCalls.filter((call) => call.tool === 'create_docx' && call.ok).length, 1);
-    await rm(join(process.env.USERPROFILE || process.env.HOME || '', 'Desktop', fileName), { force: true });
+    await access(documentPath);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

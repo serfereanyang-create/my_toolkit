@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict';
 import { access, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
-import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { test } from 'node:test';
@@ -9,21 +8,23 @@ import { CheckpointStore } from '../src/session/checkpoint.js';
 import type { SessionRecord } from '../src/session/store.js';
 import { createDefaultToolRegistry } from '../src/tools/index.js';
 
-test('rename_file renames a Desktop docx file', async () => {
+test('rename_file renames an approved absolute file without touching the user Desktop', async () => {
+  const workspace = await mkdtemp(join(tmpdir(), 'aicode-rename-'));
   const registry = createDefaultToolRegistry();
-  const fromName = `aicode-rename-from-${Date.now()}.docx`;
-  const toName = `aicode-rename-to-${Date.now()}.docx`;
-  const from = join(homedir(), 'Desktop', fromName);
-  const to = join(homedir(), 'Desktop', toName);
+  const from = join(workspace, 'from.docx');
+  const to = join(workspace, 'to.docx');
+  try {
   await writeFile(from, 'placeholder');
 
-  const result = await registry.execute('rename_file', { from: `desktop/${fromName}`, to: `desktop/${toName}` }, { workspaceRoot: process.cwd(), approval: 'auto' });
+  const result = await registry.execute('rename_file', { from, to }, { workspaceRoot: workspace, approval: 'auto' });
 
   assert.equal(result.ok, true);
   await access(to);
   assert.equal(await readFile(to, 'utf8'), 'placeholder');
 
-  await rm(to, { force: true });
+  } finally {
+    await rm(workspace, { recursive: true, force: true });
+  }
 });
 
 test('rename_file reports path and checkpointId for the undo rollup', async () => {

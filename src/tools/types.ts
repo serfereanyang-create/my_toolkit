@@ -92,6 +92,8 @@ export type ToolResult = {
   ok: boolean;
   output: string;
   data?: unknown;
+  /** Machine-readable outcome for agent recovery; absent remains legacy-compatible. */
+  outcome?: 'failed' | 'blocked' | 'approval_declined' | 'invalid_input' | 'cancelled';
 };
 
 export type ToolDefinition<TInput = unknown> = {

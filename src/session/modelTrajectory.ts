@@ -1,4 +1,4 @@
-import { appendFileSync, mkdirSync, existsSync, readFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { dirname } from 'node:path';
 import type { StreamMetrics } from '../providers/streamMetrics.js';
@@ -347,17 +347,24 @@ export function recordTrajectoryRow(sessionPath: string, row: TrajectoryRecord):
   }
 }
 
-/** Read the rows back, oldest first. Missing or corrupt file yields []. */
+/** Read complete object rows, oldest first, retaining rows around corrupt or unfinished lines. */
 export function readTrajectoryRecords(sessionPath: string): TrajectoryRecord[] {
   const file = trajectoryPathFor(sessionPath);
-  if (!existsSync(file)) return [];
   try {
     return readFileSync(file, 'utf-8')
       .split('\n')
       .filter((line) => line.trim())
-      .map((line) => JSON.parse(line) as TrajectoryRecord);
-  } catch {
-    return [];
+      .flatMap((line) => {
+        try {
+          const row: unknown = JSON.parse(line);
+          return row && typeof row === 'object' && !Array.isArray(row) ? [row as TrajectoryRecord] : [];
+        } catch {
+          return [];
+        }
+      });
+  } catch (failure) {
+    if ((failure as NodeJS.ErrnoException).code === 'ENOENT') return [];
+    throw failure;
   }
 }
 

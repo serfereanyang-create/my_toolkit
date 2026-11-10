@@ -91,7 +91,7 @@ function latestUserMessage(request: ProviderRequest): string | undefined {
 }
 
 test('prompt mode passes non-development chat through without creating requirement', async () => {
-  const fixture = await createFixture([]);
+  const fixture = await createFixture();
   try {
     const result = await runPromptMode(fixture.runtime, '你好');
     const saved = await loadSavedLazyDev(fixture);
@@ -126,7 +126,7 @@ test('prompt mode guard blocks development before provider and tools', async () 
 });
 
 test('prompt mode enters development allow path after low-risk translation confirmation', async () => {
-  const fixture = await createFixture([]);
+  const fixture = await createFixture();
   const originalPrompt = '写一个 hello world demo';
   try {
     await runPromptMode(fixture.runtime, originalPrompt);
@@ -145,7 +145,7 @@ test('prompt mode enters development allow path after low-risk translation confi
 });
 
 test('prompt mode enters development with original requirement after correct guard answer', async () => {
-  const fixture = await createFixture([]);
+  const fixture = await createFixture();
   const originalPrompt = '做一个保存按钮，失败时提醒用户';
   const correctAnswer = '用户会看到失败原因和重试提示';
   try {

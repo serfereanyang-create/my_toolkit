@@ -12,6 +12,8 @@ import {
   resolveWorkspacePath,
 } from '../src/safety/policy.js';
 import type { ApprovalMode } from '../src/providers/types.js';
+import { resolveOfficeOutputPath } from '../src/tools/docx.js';
+import { resolveXlsxTarget } from '../src/tools/xlsx.js';
 
 /*
  * 审批模式是唯一的沙箱分级旋钮：它同时决定确认频率和可及的文件范围。
@@ -144,4 +146,18 @@ test('create_xlsx resolves through the shared policy, not the raw input', async 
     await rm(dir, { recursive: true, force: true });
     await rm(OUTSIDE, { force: true });
   }
+});
+
+test('create_xlsx desktop alias targets the same user Desktop as other office writers', () => {
+  const workspace = 'C:/workspace/fixture';
+  const target = resolveXlsxTarget(workspace, 'desktop/report.xlsx', 'unrestricted');
+  assert.equal(target.toLowerCase(), join(homedir(), 'Desktop', 'report.xlsx').toLowerCase());
+});
+
+test('office writers resolve desktop aliases, workspace-relative paths and absolute paths consistently', () => {
+  const workspace = 'C:/workspace/fixture';
+  assert.equal(resolveOfficeOutputPath(workspace, 'desktop/report.pptx', 'unrestricted').toLowerCase(), join(homedir(), 'Desktop', 'report.pptx').toLowerCase());
+  assert.equal(resolveOfficeOutputPath(workspace, 'reports/report.pptx', 'workspace').toLowerCase(), 'c:\\workspace\\fixture\\reports\\report.pptx');
+  assert.equal(resolveOfficeOutputPath(workspace, 'report.pptx', 'workspace').toLowerCase(), join(homedir(), 'Desktop', 'report.pptx').toLowerCase());
+  assert.equal(resolveOfficeOutputPath(workspace, 'C:/workspace/fixture/report.pptx', 'workspace').toLowerCase(), 'c:\\workspace\\fixture\\report.pptx');
 });

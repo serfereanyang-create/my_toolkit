@@ -1,4 +1,4 @@
-import type { AgentAction, Provider, ProviderRequest, ProviderResponse } from './types.js';
+import type { AgentAction, AgentMessage, Provider, ProviderRequest, ProviderResponse } from './types.js';
 import { controlledProvider } from './requestControl.js';
 import { fetchWithRetry, iterateSseDataLines, readProviderJson, resolveProviderBodyKind, toOpenAIResponsesTools, buildToolSystemPromptParts } from './protocol.js';
 import { isReasoningParamRejection, openaiReasoningEffort } from './reasoning.js';
@@ -61,6 +61,23 @@ function parseResponseActions(output: unknown): AgentAction[] {
   });
 }
 
+function serializeMessages(messages: AgentMessage[]): unknown[] {
+  return messages.filter(message => message.role !== 'system').flatMap(message => {
+    const items: unknown[] = [{
+      role: message.role === 'assistant' ? 'assistant' : 'user',
+      content: message.name ? `[tool:${message.name}] ${message.content}` : message.content,
+    }];
+    if ((message.role === 'user' || message.role === 'tool') && message.parts) {
+      for (const part of message.parts) {
+        if (part.type === 'image') {
+          items.push({ role: 'user', content: [{ type: 'input_image', image_url: `data:${part.mediaType};base64,${part.data}` }] });
+        }
+      }
+    }
+    return items;
+  });
+}
+
 export function createOpenAIResponsesProvider(options: OpenAIResponsesProviderOptions): Provider {
   const provider: Provider = {
     name: 'openai-responses',
@@ -72,10 +89,13 @@ export function createOpenAIResponsesProvider(options: OpenAIResponsesProviderOp
       // custom endpoints (proxy/relay gateways) reject it with 400. For those,
       // replay the whole conversation from request.messages instead — tool
       // results are already appended there, so context stays complete.
-      const officialOpenAI = !options.baseUrl || options.baseUrl.startsWith('https://api.openai.com');
+      const officialOpenAI = new URL(base).origin === 'https://api.openai.com';
+      const unmappedToolImages = request.messages.some(message => message.role === 'tool' && (typeof message.providerCallId !== 'string' || !message.providerCallId)
+        && message.parts?.some(part => part.type === 'image'));
       const useServerContinuation = Boolean(request.continuation?.responseId)
         && request.customProvider !== true
-        && officialOpenAI;
+        && officialOpenAI
+        && !unmappedToolImages;
       // Responses API: instructions 是独立于 input 的稳定前缀段（自动缓存）。
       // 只放 stable 部分；每轮变化的 toolStrategy 尾置为最后一条 input 项，
       // 否则 instructions 每轮字节变化 → 自动前缀缓存整体失效。
@@ -85,23 +105,19 @@ export function createOpenAIResponsesProvider(options: OpenAIResponsesProviderOp
         delegation: request.delegation,
       });
       const input: unknown[] = useServerContinuation && request.continuation?.toolOutputs?.length
-        ? request.continuation.toolOutputs.map((item) => ({ type: 'function_call_output', call_id: item.callId, output: item.output }))
-        : request.messages.filter((message) => message.role !== 'system').flatMap((message) => {
-          const items: unknown[] = [{
-            role: message.role === 'assistant' ? 'assistant' : 'user',
-            content: message.name ? `[tool:${message.name}] ${message.content}` : message.content,
-          }];
-          // Computer-control screenshots ride on tool messages; the Responses
-          // API takes images as a separate user input_image item.
-          if ((message.role === 'user' || message.role === 'tool') && message.parts) {
-            for (const part of message.parts) {
-              if (part.type === 'image') {
-                items.push({ role: 'user', content: [{ type: 'input_image', image_url: `data:${part.mediaType};base64,${part.data}` }] });
-              }
-            }
+        ? [...request.continuation.toolOutputs.flatMap((item) => {
+          const items: unknown[] = [{ type: 'function_call_output', call_id: item.callId, output: item.output }];
+          const message = [...request.messages].reverse().find(message => message.role === 'tool' && message.providerCallId === item.callId);
+          const images = message?.parts?.filter(part => part.type === 'image') ?? [];
+          if (images.length) {
+            items.push({ role: 'user', content: [
+              { type: 'input_text', text: `[tool:${message?.name ?? 'screenshot'} call_id:${item.callId}]` },
+              ...images.map(part => ({ type: 'input_image', image_url: `data:${part.mediaType};base64,${part.data}` })),
+            ] });
           }
           return items;
-        });
+        }), ...serializeMessages(request.continuationInput ?? [])]
+        : serializeMessages(request.messages);
       if (systemParts.dynamic && systemParts.dynamic.trim()) {
         input.push({ role: 'system', content: systemParts.dynamic });
       }

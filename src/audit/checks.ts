@@ -628,10 +628,10 @@ function buildChecks(root: string): Check[] {
   const sessionTestNeedles = ['parseArgs supports --resume', 'SessionStore loads a saved session for resume', 'second turn'];
   sessionTestNeedles.forEach((needle) => checks.push({ name: `session test contains ${needle}`, run: () => contains('tests/session.test.ts', needle) }));
 
-  const docxTestNeedles = ['create_docx creates a Word document on the Desktop', 'PK'];
+  const docxTestNeedles = ['create_docx creates a real Word document at the approved absolute path', 'PK'];
   docxTestNeedles.forEach((needle) => checks.push({ name: `docx test contains ${needle}`, run: () => contains('tests/docx.test.ts', needle) }));
 
-  const renameTestNeedles = ['rename_file renames a Desktop docx file', 'local fallback plans rename'];
+  const renameTestNeedles = ['rename_file renames an approved absolute file without touching the user Desktop', 'local fallback plans rename'];
   renameTestNeedles.forEach((needle) => checks.push({ name: `rename test contains ${needle}`, run: () => contains('tests/rename.test.ts', needle) }));
 
   const checkpointTestNeedles = ['checkpoints undo the last write_file change', 'project_index reports key files'];

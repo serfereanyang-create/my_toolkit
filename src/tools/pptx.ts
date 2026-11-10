@@ -2,7 +2,8 @@ import { mkdir, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { deflateRawSync } from 'node:zlib';
 import type { ToolDefinition } from './types.js';
-import { escapeXml, resolveDesktopPath } from './docx.js';
+import { escapeXml, resolveOfficeOutputPath } from './docx.js';
+import { pathScopeFor } from '../safety/policy.js';
 
 /*
  * create_pptx — generate a PowerPoint presentation (.pptx) with title slide and content slides.
@@ -124,7 +125,7 @@ export const createPptxTool: ToolDefinition<{
     };
   },
   async execute(input, context) {
-    const target = resolveDesktopPath(input.path ?? 'desktop/演示文稿.pptx');
+    const target = resolveOfficeOutputPath(context.workspaceRoot, input.path ?? 'desktop/演示文稿.pptx', pathScopeFor(context.approval));
     const finalTarget = target.toLowerCase().endsWith('.pptx') ? target : `${target}.pptx`;
     const checkpoint = await context.checkpoints?.beforeWrite(finalTarget);
     await mkdir(dirname(finalTarget), { recursive: true });

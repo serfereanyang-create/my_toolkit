@@ -227,6 +227,7 @@ export class SessionStore {
       role: 'tool',
       name: call.tool,
       content: call.output,
+      ...(call.providerCallId !== undefined ? { providerCallId: call.providerCallId } : {}),
       ...(options?.parts?.length ? { parts: options.parts } : {}),
     });
     return record;
@@ -621,7 +622,7 @@ function sameMessage(left: AgentMessage | undefined, right: AgentMessage | undef
 }
 
 function messageKey(message: AgentMessage): string {
-  return `${message.createdAt}\u0000${message.role}\u0000${message.name ?? ''}\u0000${message.content}`;
+  return JSON.stringify([message.createdAt, message.role, message.name ?? '', message.content, message.providerCallId]);
 }
 
 function isMessage(value: unknown): value is AgentMessage {
@@ -634,9 +635,9 @@ function isMessage(value: unknown): value is AgentMessage {
 /**
  * Union of both histories, ordered by append time.
  *
- * Messages carry no id of their own; `createdAt` is stamped when the store
- * appends them, so (createdAt, role, name, content) is unique in practice for
- * anything that came through `appendMessage`. Hand-made fixtures lack
+ * Tool messages can carry a providerCallId to distinguish otherwise identical
+ * results at the same timestamp. Messages without one keep their identity from
+ * (createdAt, role, name, content). Hand-made fixtures lack
  * `createdAt`; they are dropped rather than written into a record every reader
  * assumes is well-formed.
  */

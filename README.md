@@ -17,7 +17,7 @@ Current defaults:
 
 - provider: `openai`
 - base URL: `https://ai.furry.edu.gr/v1`
-- model: `gpt-5.5`
+- model: `gpt-5.6-sol`
 
 Interactive mode from the repository root:
 
@@ -68,7 +68,7 @@ Override endpoint or model:
 ```bash
 set OPENAI_API_KEY=...
 set AICODE_OPENAI_BASE_URL=https://ai.furry.edu.gr/v1
-set OPENAI_MODEL=gpt-5.5
+set OPENAI_MODEL=gpt-5.6-sol
 node cli/dist/src/index.js --provider openai
 ```
 
@@ -109,7 +109,7 @@ Example config with profiles:
     },
     "openai-work": {
       "provider": "openai",
-      "model": "gpt-5.5",
+      "model": "gpt-5.6-sol",
       "baseUrl": "https://ai.furry.edu.gr/v1"
     }
   }
@@ -121,6 +121,16 @@ Use a profile or custom config path:
 ```bash
 node cli/dist/src/index.js --config .aicode/config.json --profile local --prompt "帮我看看项目索引"
 ```
+
+The built-in `beginner` profile needs no config entry. It uses Chinese guidance,
+the compact tool surface, ask-before-write approval, low reasoning effort, and a
+bounded token budget while preserving the same JSONL event contract:
+
+```bash
+node cli/dist/src/index.js --profile beginner --prompt "C盘还有多少空间"
+```
+
+In an interactive session, `/beginner` enables the same preset, `/beginner status` reports whether it is active, and `/beginner off` restores settings captured before the hot switch.
 
 `/config` shows the effective configuration with API keys redacted.
 
@@ -391,7 +401,7 @@ The runtime exposes no-op hook lifecycle points for `beforeTool`, `afterTool`, a
 
 ## MCP
 
-Local stdio MCP servers can be declared in `.aicode/mcp.json`. On startup aicode initializes each enabled server, lists tools, and registers them as `mcp_<server>_<tool>` into the same approval-gated tool registry.
+Local stdio and remote streamable-HTTP MCP servers can be declared in `.aicode/mcp.json`. On startup aicode initializes each enabled server, lists tools, and registers them as `mcp_<server>_<tool>` into the same approval-gated tool registry.
 
 Server-declared tools are treated as untrusted claims: `readOnlyHint` maps to the `write` tier (never `read`, which would skip approval in every mode), `destructiveHint` additionally forces an explicit confirmation, and an unannotated tool stays at `shell`. Arguments are checked against the declared schema (object shape, required fields, property types, enums) before the call is forwarded.
 
@@ -403,6 +413,13 @@ Server-declared tools are treated as untrusted claims: `readOnlyHint` maps to th
       "args": ["tests/fixtures/mcp-echo-server.mjs"],
       "env": {},
       "enabled": true
+    },
+    "remote": {
+      "transport": "streamable-http",
+      "url": "https://mcp.example.test/mcp",
+      "authEnv": "MCP_REMOTE_TOKEN",
+      "headers": { "X-Org": "demo" },
+      "enabled": true
     }
   }
 }
@@ -413,7 +430,7 @@ Slash commands:
 - `/mcp` — show server connection status and tool counts
 - `/mcp reload` — reconnect servers and refresh tools
 
-Disable all MCP loading with `AICODE_MCP=0`. This MVP supports stdio + Content-Length framing only (no HTTP/SSE remote transport yet).
+Disable all MCP loading with `AICODE_MCP=0`. Remote transport uses POST requests that accept JSON or split `text/event-stream` responses. Remote URLs reject credentials, redirects, loopback/private/link-local/metadata targets, and plaintext `Authorization` headers; put bearer tokens in an environment variable named by `authEnv`.
 
 ## Desktop Bridge
 

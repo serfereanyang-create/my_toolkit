@@ -135,7 +135,7 @@ export function createBackgroundBrowserTools(invoke: HostToolInvoker): ToolDefin
 
   const click: ToolDefinition<BackgroundBrowserClickInput> = {
     name: 'background_browser_click',
-    description: 'Click a CSS-selected DOM element in the hidden browser page. button may be left/middle/right and double may request a double-click. May submit forms or navigate; follows approval policy. No desktop coordinates or native GUI control.',
+    description: 'Click a CSS-selected element with trusted Chromium page mouse input, only inside the hidden browser page. button may be left/middle/right and double may request a double-click. May submit forms or navigate; follows approval policy. No system mouse movement, desktop coordinates or native GUI control.',
     inputHint: '{ "browserId": "browser-id", "selector": "button.submit", "button": "left", "double": false }',
     risk: 'shell',
     // Curated DOM-only actions carry no shell command: auto mode may execute
@@ -157,7 +157,7 @@ export function createBackgroundBrowserTools(invoke: HostToolInvoker): ToolDefin
 
   const fill: ToolDefinition<BackgroundBrowserFillInput> = {
     name: 'background_browser_fill',
-    description: 'Replace the value of a CSS-selected input, textarea or select in the hidden browser page. value is plain text, not executable code; an empty string clears a field. May change page state or send data; follows approval policy. No native typing.',
+    description: 'Replace the value of a CSS-selected input, textarea or select in the hidden browser page. Text inputs and textareas use trusted Chromium text insertion; selects use a page value change. value is plain text, not executable code; an empty string clears a field. May change page state or send data; follows approval policy. No system keyboard input or native desktop typing.',
     inputHint: '{ "browserId": "browser-id", "selector": "input[name=email]", "value": "text" }',
     risk: 'shell',
     autoApprove: true,
@@ -172,7 +172,7 @@ export function createBackgroundBrowserTools(invoke: HostToolInvoker): ToolDefin
 
   const key: ToolDefinition<BackgroundBrowserKeyInput> = {
     name: 'background_browser_key',
-    description: 'Send one DOM key or key chord to the hidden page, optionally focusing a CSS selector first. Examples: Enter, Tab, Escape, ArrowDown, Control+A. Only page keyboard events, never native shortcuts, scripts or shell commands; follows approval policy.',
+    description: 'Send trusted Chromium page keyboard input only to the hidden page, optionally focusing a CSS selector first. Examples: Enter, Tab, Control+A, Control+/, Control++. ASCII punctuation uses a US keyboard mapping; a single unmapped Unicode character uses page text insertion without synthetic key events. Unmapped Unicode modifier chords are unsupported. No system keyboard input, native shortcuts, scripts or shell commands; follows approval policy.',
     inputHint: '{ "browserId": "browser-id", "key": "Enter", "selector": "input[name=q]" }',
     risk: 'shell',
     autoApprove: true,
@@ -347,13 +347,24 @@ function boolean(value: unknown, label: string): boolean {
 
 function domKey(value: unknown): string {
   const key = nonemptyString(value, 'key', 80);
-  const parts = key.split('+');
+  const parts = key === '+' ? ['+'] : key.endsWith('++') ? [...key.slice(0, -2).split('+'), '+'] : key.split('+');
   const base = parts.pop() ?? '';
-  const modifiers = new Set(['Control', 'Ctrl', 'Meta', 'Shift', 'Alt']);
+  const modifiers = new Map([
+    ['Control', 'Control'], ['Ctrl', 'Control'], ['Meta', 'Meta'], ['Command', 'Meta'], ['Cmd', 'Meta'],
+    ['Shift', 'Shift'], ['Alt', 'Alt'],
+  ]);
+  const canonicalModifiers = parts.map((part) => modifiers.get(part));
   const named = new Set(['Enter', 'Tab', 'Escape', 'Backspace', 'Delete', 'Insert', 'ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End', 'PageUp', 'PageDown', 'Space']);
-  if (parts.length > 4 || parts.some((part) => !modifiers.has(part)) || new Set(parts).size !== parts.length
-    || !(named.has(base) || /^F(?:[1-9]|1[0-2])$/.test(base) || Array.from(base).length === 1)) {
+  const character = Array.from(base).length === 1 && !/[\p{Cc}\p{Cs}]/u.test(base);
+  if (parts.length > 4 || parts.some((part) => !modifiers.has(part))) {
     throw new Error('key must be one DOM key or a modifier+key chord (for example Enter or Control+A)');
+  }
+  if (new Set(canonicalModifiers).size !== parts.length) throw new Error('key must not repeat a modifier or its alias');
+  if (!(named.has(base) || /^F(?:[1-9]|1[0-2])$/.test(base) || character)) {
+    throw new Error('key must be one DOM key or a modifier+key chord (for example Enter or Control+A)');
+  }
+  if (parts.length && character && !/^[\x20-\x7e]$/.test(base)) {
+    throw new Error('Unmapped Unicode characters support plain text insertion only, without modifiers');
   }
   return key;
 }

@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import type { ToolDefinition, ToolResult } from '../tools/types.js';
 import type { ToolRisk } from '../safety/policy.js';
-import type { McpClient } from './client.js';
+import type { McpClientLike } from './client.js';
 import type { McpToolDescriptor } from './types.js';
 
 /**
@@ -18,11 +18,11 @@ export function mcpToolName(serverName: string, toolName: string) {
   return `${full.slice(0, MCP_TOOL_NAME_MAX - 9)}_${digest}`;
 }
 
-export function bridgeMcpTools(client: McpClient): ToolDefinition[] {
+export function bridgeMcpTools(client: McpClientLike): ToolDefinition[] {
   return client.getTools().map((tool) => bridgeOne(client, tool));
 }
 
-function bridgeOne(client: McpClient, tool: McpToolDescriptor): ToolDefinition<Record<string, unknown>> {
+function bridgeOne(client: McpClientLike, tool: McpToolDescriptor): ToolDefinition<Record<string, unknown>> {
   const name = mcpToolName(client.name, tool.name);
   const { risk, ...governance } = governanceForTool(tool);
   const description = `[mcp:${client.name}] ${tool.description ?? tool.name}`;

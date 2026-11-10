@@ -21,6 +21,13 @@ export function createBackgroundAppTools(invoke: HostToolInvoker): ToolDefinitio
   return [...BACKGROUND_APP_TOOL_NAMES].map(name => {
     const operation = name.slice('background_app_'.length);
     const open = operation === 'open';
+    const description = open
+      ? 'Run a trusted workspace Electron project with a CommonJS or ESM main entry in a separate background process without displaying/focusing windows. Executes actual application code with real preload/IPC and isolated userData. Requires built JavaScript main entry. Not a security sandbox or a launcher for arbitrary native apps.'
+      : operation === 'fill'
+        ? 'Fill a selector in this conversation\'s hidden Electron app with trusted Chromium text input; select controls use a page value change. Optional windowId selects a window returned by inspect. Does not control foreground windows.'
+        : operation === 'type'
+          ? 'Type trusted Chromium text into this conversation\'s hidden Electron app. Optional selector/windowId choose the target. Does not control foreground windows.'
+          : `Perform ${operation} on this conversation's hidden Electron app. Optional windowId selects a window returned by inspect. Screenshot returns real PNG computerImage for model vision; inspect returns DOM text/elements and window visibility. Does not control foreground windows.`;
     const allowed = open ? ['path', 'width', 'height'] : ['appId', ...(['close', 'windows'].includes(operation) ? [] : ['windowId']), ...(operation === 'click' ? ['selector', 'x', 'y', 'button', 'double'] : []), ...(operation === 'fill' ? ['selector', 'value'] : []), ...(operation === 'type' ? ['selector', 'text'] : []), ...(operation === 'key' ? ['key', 'selector'] : [])];
     const hint = open ? '{ "path": ".", "width": 1280, "height": 800 }' : operation === 'click' ? '{ "appId": "app-id", "x": 120, "y": 80 } or an object with selector; optional button/double and windowId; exactly one selector or coordinate pair' : operation === 'fill' ? '{ "appId": "app-id", "selector": "#name", "value": "hello" }' : operation === 'type' ? '{ "appId": "app-id", "text": "你好" } with optional selector/windowId' : operation === 'key' ? '{ "appId": "app-id", "key": "Control+A" } with optional selector/windowId' : '{ "appId": "app-id" }';
     return {
@@ -39,7 +46,7 @@ export function createBackgroundAppTools(invoke: HostToolInvoker): ToolDefinitio
         ...(operation === 'click' ? { oneOf: [{ required: ['selector'] }, { required: ['x', 'y'] }] } : {}),
         additionalProperties: false,
       },
-      description: open ? 'Run a trusted workspace Electron project with a CommonJS or ESM main entry in a separate background process without displaying/focusing windows. Executes actual application code with real preload/IPC and isolated userData. Requires built JavaScript main entry. Not a security sandbox or a launcher for arbitrary native apps.' : `Perform ${operation} on this conversation's hidden Electron app. Optional windowId selects a window returned by inspect. Screenshot returns real PNG computerImage for model vision; inspect returns DOM text/elements and window visibility. Does not control foreground windows.`,
+      description,
       inputHint: hint,
       risk: open ? 'shell' : ['windows', 'inspect', 'screenshot'].includes(operation) ? 'read' : 'write',
       autoApprove: true,

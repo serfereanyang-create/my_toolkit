@@ -1,8 +1,9 @@
 import { mkdir, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { basename, dirname, join, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { deflateRawSync } from 'node:zlib';
 import type { ToolDefinition } from './types.js';
+import { pathScopeFor, resolveWorkspacePath, type PathScope } from '../safety/policy.js';
 
 /*
  * create_docx — generate a real, properly formatted Microsoft Word .docx with
@@ -175,7 +176,7 @@ export const createDocxTool: ToolDefinition<{
     };
   },
   async execute(input, context) {
-    const target = resolveDocxPath(input.path ?? 'desktop/新建文档.docx');
+    const target = resolveOfficeOutputPath(context.workspaceRoot, input.path ?? 'desktop/新建文档.docx', pathScopeFor(context.approval));
     const checkpoint = await context.checkpoints?.beforeWrite(target);
     await mkdir(dirname(target), { recursive: true });
     await writeFile(target, buildDocx(input.title, input.body, input.format));
@@ -205,8 +206,13 @@ export function resolveDesktopPath(path: string, defaultName = '新建文档.doc
   return join(desktop, basename(path));
 }
 
-function resolveDocxPath(path: string) {
-  return withDocxExtension(resolveDesktopPath(path));
+export function resolveOfficeOutputPath(workspaceRoot: string, targetPath: string, scope: PathScope = 'workspace') {
+  const normalized = targetPath.replace(/\\/g, '/');
+  if (/^desktop(?:\/|$)/i.test(normalized) || isAbsolute(targetPath) || /^[A-Za-z]:[\\/]/.test(targetPath)) {
+    return resolveDesktopPath(targetPath);
+  }
+  if (normalized.includes('/')) return resolveWorkspacePath(workspaceRoot, targetPath, scope);
+  return resolveDesktopPath(targetPath);
 }
 
 function withDocxExtension(path: string) {

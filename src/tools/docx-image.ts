@@ -2,7 +2,8 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { dirname, extname } from 'node:path';
 import { deflateRawSync } from 'node:zlib';
 import type { ToolDefinition } from './types.js';
-import { escapeXml, resolveDesktopPath } from './docx.js';
+import { escapeXml, resolveOfficeOutputPath } from './docx.js';
+import { pathScopeFor } from '../safety/policy.js';
 
 /*
  * insert_docx_image — create a Word document with embedded images.
@@ -124,7 +125,7 @@ export const insertDocxImageTool: ToolDefinition<{
     };
   },
   async execute(input, context) {
-    const target = resolveDesktopPath(input.path ?? 'desktop/图片文档.docx');
+    const target = resolveOfficeOutputPath(context.workspaceRoot, input.path ?? 'desktop/图片文档.docx', pathScopeFor(context.approval));
     const finalTarget = target.toLowerCase().endsWith('.docx') ? target : `${target}.docx`;
     const checkpoint = await context.checkpoints?.beforeWrite(finalTarget);
     await mkdir(dirname(finalTarget), { recursive: true });

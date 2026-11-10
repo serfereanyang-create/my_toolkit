@@ -1,11 +1,25 @@
-export type McpServerConfig = {
+export type McpStdioServerConfig = {
   name: string;
+  transport?: 'stdio';
   command: string;
   args: string[];
   env: Record<string, string>;
   cwd?: string;
   enabled: boolean;
 };
+
+export type McpStreamableHttpServerConfig = {
+  name: string;
+  transport: 'streamable-http';
+  url: string;
+  /** Non-secret headers such as tenant or organization identifiers. */
+  headers: Record<string, string>;
+  /** Environment variable containing a bearer token; the token never enters the manifest. */
+  authEnv?: string;
+  enabled: boolean;
+};
+
+export type McpServerConfig = McpStdioServerConfig | McpStreamableHttpServerConfig;
 
 export type McpConfig = {
   servers: McpServerConfig[];
@@ -52,7 +66,18 @@ export type McpServerStatus = {
   error?: string;
   /** Non-fatal load problems, e.g. tool names skipped because they collided. */
   warning?: string;
+  transport?: 'stdio' | 'streamable-http';
   command: string;
+};
+
+export type McpConnection = {
+  readonly name: string;
+  getTools(): McpToolDescriptor[];
+  getLastError?(): string | undefined;
+  isConnected?(): boolean;
+  connect(): Promise<void>;
+  callTool(name: string, args: Record<string, unknown>, timeoutMs?: number): Promise<McpToolsCallResult>;
+  close(): Promise<void>;
 };
 
 export type McpContentBlock = {

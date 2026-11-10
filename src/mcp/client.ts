@@ -7,9 +7,12 @@ import type {
   McpJsonRpcRequest,
   McpJsonRpcResponse,
   McpServerConfig,
+  McpStdioServerConfig,
   McpToolDescriptor,
   McpToolsCallResult,
 } from './types.js';
+import type { McpConnection } from './types.js';
+import { createMcpHttpClient } from './httpClient.js';
 
 const PROTOCOL_VERSION = '2024-11-05';
 const execFile = promisify(execFileCallback);
@@ -28,7 +31,11 @@ export type McpClientOptions = {
   initializeTimeoutMs?: number;
   listTimeoutMs?: number;
   callTimeoutMs?: number;
+  allowLocalhost?: boolean;
+  fetchImpl?: typeof fetch;
 };
+
+export type McpClientLike = McpConnection;
 
 type Pending = {
   resolve: (value: unknown) => void;
@@ -36,10 +43,10 @@ type Pending = {
   timer: NodeJS.Timeout;
 };
 
-export class McpClient {
+export class McpClient implements McpConnection {
   readonly name: string;
   private readonly workspaceRoot: string;
-  private readonly server: McpServerConfig;
+  private readonly server: McpStdioServerConfig;
   private readonly spawnImpl: typeof spawn;
   private readonly initializeTimeoutMs: number;
   private readonly listTimeoutMs: number;
@@ -54,13 +61,14 @@ export class McpClient {
   private lastError: string | undefined;
 
   constructor(options: McpClientOptions) {
+    if (options.server.transport === 'streamable-http') throw new Error('McpClient only supports stdio servers');
     this.name = options.server.name;
     this.workspaceRoot = options.workspaceRoot;
     this.server = options.server;
     this.spawnImpl = options.spawnImpl ?? spawn;
-    this.initializeTimeoutMs = options.initializeTimeoutMs ?? 15_000;
-    this.listTimeoutMs = options.listTimeoutMs ?? 15_000;
-    this.callTimeoutMs = options.callTimeoutMs ?? 60_000;
+    this.initializeTimeoutMs = clampTimeout(options.initializeTimeoutMs, 15_000);
+    this.listTimeoutMs = clampTimeout(options.listTimeoutMs, 15_000);
+    this.callTimeoutMs = clampTimeout(options.callTimeoutMs, 60_000);
   }
 
   getTools() {
@@ -133,7 +141,7 @@ export class McpClient {
   }
 
   async callTool(name: string, args: Record<string, unknown>, timeoutMs = this.callTimeoutMs): Promise<McpToolsCallResult> {
-    const result = await this.request('tools/call', { name, arguments: args }, timeoutMs);
+    const result = await this.request('tools/call', { name, arguments: args }, clampTimeout(timeoutMs, this.callTimeoutMs));
     if (!isRecord(result)) return { content: [{ type: 'text', text: String(result) }] };
     return result as McpToolsCallResult;
   }
@@ -268,6 +276,17 @@ export class McpClient {
 }
 
 export function createMcpClient(options: McpClientOptions) {
+  if (options.server.transport === 'streamable-http') {
+    return createMcpHttpClient({
+      workspaceRoot: options.workspaceRoot,
+      server: options.server,
+      initializeTimeoutMs: options.initializeTimeoutMs,
+      listTimeoutMs: options.listTimeoutMs,
+      callTimeoutMs: options.callTimeoutMs,
+      allowLocalhost: options.allowLocalhost,
+      fetchImpl: options.fetchImpl,
+    });
+  }
   return new McpClient(options);
 }
 
@@ -322,4 +341,9 @@ async function terminateProcessTree(child: ChildProcessWithoutNullStreams) {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function clampTimeout(value: number | undefined, fallback: number) {
+  if (!Number.isFinite(value) || (value ?? 0) <= 0) return fallback;
+  return Math.min(Math.floor(value!), 120_000);
 }

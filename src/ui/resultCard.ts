@@ -45,6 +45,23 @@ export function isMetaTranslatedDone(content: string) {
     || /完成。?已把自然语言请求翻译成 \d+ 次工具调用/.test(content);
 }
 
+export function formatGenericResultCard(options: { tool: string; output: string; locale?: Locale }) {
+  const locale = options.locale ?? 'en';
+  const data = options.output.trim().slice(0, 1200) || (locale === 'zh' ? '工具没有返回文字数据。' : 'The tool returned no text data.');
+  if (locale === 'zh') {
+    return [
+      `结论：已完成 ${options.tool} 这一步。`,
+      `数据：${data}`,
+      '下一步：如果还要继续，请告诉我目标；我会先说明将要做什么，再执行下一步。',
+    ].join('\n');
+  }
+  return [
+    `Conclusion: ${options.tool} completed this step.`,
+    `Data: ${data}`,
+    'Next: tell me the next goal; I will explain the next action before running it.',
+  ].join('\n');
+}
+
 export function summarizeToolLine(options: {
   tool: string;
   ok: boolean;

@@ -1,6 +1,6 @@
 import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
-import type { AppConfig, CliArgs, DelegationLevel, FileConfig, FileProfileConfig } from './types.js';
+import type { AppConfig, BeginnerRestoreConfig, CliArgs, DelegationLevel, FileConfig, FileProfileConfig } from './types.js';
 import type { ApprovalMode, ProviderName, ReasoningEffort } from '../providers/types.js';
 import type { ToolScope } from '../tools/scope.js';
 import { VENDOR_PROFILES, firstEnv, isVendorId } from '../providers/vendors.js';
@@ -19,8 +19,8 @@ export function delegationLevelOf(config: Pick<AppConfig, 'delegation'>): Delega
 
 const defaultModels: Record<ProviderName, string> = {
   mock: 'mock-code-agent-v1',
-  openai: 'gpt-5.5',
-  'openai-responses': 'gpt-5.5',
+  openai: 'gpt-5.6-sol',
+  'openai-responses': 'gpt-5.6-sol',
   anthropic: 'claude-3-5-sonnet-latest',
   gemini: 'gemini-2.5-flash',
   grok: VENDOR_PROFILES.grok.defaultModel,
@@ -29,13 +29,50 @@ const defaultModels: Record<ProviderName, string> = {
   deepseek: VENDOR_PROFILES.deepseek.defaultModel,
 };
 
+export const BEGINNER_PROFILE: FileProfileConfig = {
+  approval: 'ask',
+  toolScope: 'compact',
+  delegation: 'balanced',
+  reasoningEffort: 'low',
+  maxTokens: 12_000,
+  locale: 'zh',
+};
+
+/** Apply the same built-in preset used by `--profile beginner` to a live session. */
+export function applyBeginnerProfile(config: AppConfig): void {
+  if (config.profile !== 'beginner' && !config.beginnerPrevious) {
+    const previous: BeginnerRestoreConfig = {
+      approval: config.approval,
+      toolScope: config.toolScope,
+      delegation: config.delegation,
+      reasoningEffort: config.reasoningEffort,
+      maxTokens: config.maxTokens,
+      locale: config.locale,
+      profile: config.profile,
+    };
+    config.beginnerPrevious = previous;
+  }
+  Object.assign(config, BEGINNER_PROFILE);
+  config.profile = 'beginner';
+}
+
+/** Restore the live settings captured by `/beginner`, if this was a hot switch. */
+export function restoreBeginnerProfile(config: AppConfig): boolean {
+  if (!config.beginnerPrevious) return false;
+  Object.assign(config, config.beginnerPrevious);
+  delete config.beginnerPrevious;
+  return true;
+}
+
 export async function loadConfig(args: CliArgs, env: NodeJS.ProcessEnv = process.env): Promise<AppConfig> {
   const workspaceRoot = resolve(args.workspace ?? process.cwd());
   const configPath = resolve(args.configPath ?? resolve(workspaceRoot, '.aicode/config.json'));
   const fileConfig = await readFileConfig(configPath);
   const profileName = args.profile ?? fileConfig.defaultProfile;
-  const profileConfig = profileName ? fileConfig.profiles?.[profileName] : undefined;
-  if (profileName && fileConfig.profiles && !profileConfig) throw new Error(`Profile not found in config: ${profileName}`);
+  const profileConfig = profileName
+    ? fileConfig.profiles?.[profileName] ?? (profileName === 'beginner' ? BEGINNER_PROFILE : undefined)
+    : undefined;
+  if (profileName && fileConfig.profiles && !profileConfig && profileName !== 'beginner') throw new Error(`Profile not found in config: ${profileName}`);
   const mergedFileConfig = { ...withoutProfiles(fileConfig), ...profileConfig };
 
   const provider = args.provider ?? providerFromEnv(env) ?? mergedFileConfig.provider ?? 'openai';
@@ -90,6 +127,7 @@ export async function loadConfig(args: CliArgs, env: NodeJS.ProcessEnv = process
     usageLog: args.usageLog ?? env.AICODE_USAGE_LOG,
     reasoningEffort: args.reasoningEffort ?? reasoningEffortFromEnv(env) ?? mergedFileConfig.reasoningEffort,
     toolScope: args.toolScope ?? toolScopeFromEnv(env) ?? mergedFileConfig.toolScope,
+    locale: mergedFileConfig.locale,
     // Per-call tier dispatch is ON for a real CLI/desktop run (this function is
     // the only place that assembles the user's live config) and OFF for
     // hand-built runtimes, which is what keeps tests and fixtures on one model:
@@ -162,6 +200,7 @@ export function safeConfig(config: AppConfig) {
     debug: config.debug,
     ci: config.ci,
     noInput: config.noInput,
+    locale: config.locale,
   };
 }
 
@@ -320,6 +359,7 @@ function normalizeProfile(input: Record<string, unknown>): FileProfileConfig {
     dispatch: typeof input.dispatch === 'boolean' ? input.dispatch : undefined,
     delegation: delegationValue(input.delegation),
     toolScope: toolScopeValue(input.toolScope),
+    locale: input.locale === 'zh' || input.locale === 'en' ? input.locale : undefined,
     network: normalizeNetwork(input.network),
   };
 }

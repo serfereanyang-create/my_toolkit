@@ -139,7 +139,13 @@ export class DesktopHostToolBroker {
 
   private timeout(requestId: string) {
     const entry = this.take(requestId);
-    entry?.reject(new Error(`Desktop host tool timed out after ${this.timeoutMs}ms: ${entry.tool}`));
+    if (!entry) return;
+    try {
+      this.options.emit({ type: 'host_tool_cancel', sessionId: this.sessionId, requestIds: [requestId] });
+    } catch {
+      // The local timeout must still settle even if the bridge has already gone.
+    }
+    entry.reject(new Error(`Desktop host tool timed out after ${this.timeoutMs}ms: ${entry.tool}`));
   }
 }
 

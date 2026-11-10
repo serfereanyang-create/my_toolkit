@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type { AppConfig } from '../config/types.js';
 import type { GitProcess } from '../git-safety/git.js';
 import type { GitRemotePublisher } from '../git-safety/publisher.js';
@@ -32,8 +32,8 @@ import { PLANNING_TURN_FINAL_CALL, PLANNING_TURN_INSTRUCTION, PLANNING_TURN_MAX_
 import { SURVEY_READ_TOOLS, shouldSurveyFirst, surveyBlocksTool, surveyRefusal } from '../tasks/survey.js';
 import { formatToolStrategy, planToolStrategy, recentToolResultsFromSession, recoveryHintForToolFailure, nextStepHint } from './toolStrategy.js';
 import { resolveSessionLocale, type Locale } from '../i18n/locale.js';
-import { isBlockedOutput } from '../i18n/messages.js';
-import { formatResultCard, isMetaTranslatedDone } from '../ui/resultCard.js';
+import { isBlockedOutput, isCancelledOutput } from '../i18n/messages.js';
+import { formatGenericResultCard, formatResultCard, isMetaTranslatedDone } from '../ui/resultCard.js';
 import { appendUsage, resolveUsageLogPath } from '../usage/ledger.js';
 import { buildDispatchRows, foldCompactionOutcome, turnHasSpend, type TierBucket, type TierUsage } from '../usage/turnAccounting.js';
 import { recordDispatch } from '../dispatch/dispatchLedger.js';
@@ -695,6 +695,8 @@ async function runAgentTurnCore(
   compactUsage?: CompactUsageSink,
   compactIdentity?: { provider: string; model: string },
 ): Promise<AgentTurnResult> {
+  const turnToolStart = runtime.session.toolCalls.length;
+  const readObservations = new Map<string, string>();
   // codex turn.rs:1231-1260 — pre-turn auto-compact fires BEFORE the new user
   // input enters history, when the conversation nears the context window.
   //
@@ -718,6 +720,7 @@ async function runAgentTurnCore(
     parts: options.parts,
     ...(options.displayText !== undefined ? { displayText: options.displayText } : {}),
   });
+  const currentUserMessage = runtime.session.messages.at(-1)!;
   const baseContext = formatProjectContext(await readProjectContext(runtime.config.workspaceRoot));
   // Inject relevant project memories (.aicode/memory) so ordinary chat turns —
   // not just the task board — benefit from cross-session recall of conventions,
@@ -743,7 +746,13 @@ async function runAgentTurnCore(
   if (commandPlan.mode === 'execute' && (runtime.provider.name !== 'mock' || pureDirectOnly)) {
     try {
       const direct = await executeCommandPlan(runtime, commandPlan, locale);
-      if (direct.status === 'completed') return direct.result;
+      if (direct.status === 'completed') {
+        if (runtime.session.providerContinuation) {
+          runtime.session.providerContinuation = undefined;
+          await runtime.sessions.save(runtime.session);
+        }
+        return direct.result;
+      }
       runtime.ui.info(locale === 'zh' ? `直接命令链回退：${direct.reason}` : `Direct command chain fallback: ${direct.reason}`);
     } catch (error) {
       runtime.ui.info(
@@ -995,14 +1004,11 @@ async function runAgentTurnCore(
   const MAX_TOTAL_TOOL_FAILURES = 8;
   let totalToolFailures = 0;
   /**
-   * Steps that only re-requested an already-completed call.
+   * Steps containing only repeated observations with unchanged results.
    *
-   * A response made entirely of duplicate calls changes nothing — no tool runs,
-   * no message is added, so the next request is identical and the model asks for
-   * the same thing again. With no step budget (the default) that is an infinite
-   * loop, and it is reachable by any model that repeats itself, not just by a
-   * fixture. Two such steps are tolerated (a duplicate is often a model
-   * re-reading its own plan); the third ends the turn with a plain explanation.
+   * Reads still execute so filesystem, page and job changes can be observed.
+   * Without a new observation or a state-changing action, three repeated steps
+   * end the turn while retaining the actual read results.
    */
   const MAX_STUCK_STEPS = 3;
   let stuckSteps = 0;
@@ -1083,6 +1089,13 @@ async function runAgentTurnCore(
       const packed = compactMessagesForModel(runtime.session.messages, {
         model: runtime.provider.model,
       });
+      const currentUserIndex = step === 0 ? runtime.session.messages.findIndex(message => message.role === 'user'
+        && message.createdAt === currentUserMessage.createdAt && message.content === currentUserMessage.content) : -1;
+      const continuationInput = step === 0 ? compactMessagesForModel(currentUserIndex >= 0
+        ? runtime.session.messages.slice(currentUserIndex) : [currentUserMessage], { model: runtime.provider.model }).messages : [];
+      if (step === 0 && !continuationInput.some(message => message.role === 'user' && message.createdAt === currentUserMessage.createdAt)) {
+        continuationInput.unshift(...compactMessagesForModel([currentUserMessage], { model: runtime.provider.model }).messages);
+      }
       // These blocks are injected on EVERY step, not just step 0.
       //
       // They used to be step-0-only "to avoid re-injecting on loops", which
@@ -1137,6 +1150,11 @@ async function runAgentTurnCore(
           };
         }
       }
+      if (step === 0 && planningBlock) {
+        const inputIndex = continuationInput.findIndex(message => message.role === 'user' && message.createdAt === currentUserMessage.createdAt);
+        const userInput = continuationInput[inputIndex];
+        if (userInput) continuationInput[inputIndex] = { ...userInput, content: `${userInput.content}\n\n${planningBlock}` };
+      }
       // Survey guidance lives in the stable system prompt, not here: a per-turn
       // instruction appended to the user message would be read as part of the
       // user's request (providers that plan from the newest message see new
@@ -1156,11 +1174,13 @@ async function runAgentTurnCore(
       // Appending here (rather than trusting the opening instruction) is what
       // makes the cap a guarantee instead of a hope.
       if (lastCall) {
-        packed.messages.push({
-          role: 'user',
+        const finalCall = {
+          role: 'user' as const,
           content: PLANNING_TURN_FINAL_CALL,
           createdAt: new Date().toISOString(),
-        });
+        };
+        packed.messages.push(finalCall);
+        continuationInput.push(finalCall);
       }
       if (packed.truncated && !warnedAboutCompaction) {
         const detail = [
@@ -1180,6 +1200,7 @@ async function runAgentTurnCore(
         workspaceRoot: runtime.config.workspaceRoot,
         desktopBridge: runtime.config.desktopBridge,
         delegation: runtime.config.delegation,
+        beginner: runtime.config.profile === 'beginner',
       });
       const predictedPromptCacheRate = predictPromptCacheReuse(runtime.lastPromptCacheBasis, promptCacheBasis);
       // Counted before the call: a model round-trip that throws still happened,
@@ -1221,8 +1242,10 @@ async function runAgentTurnCore(
           reasoningEffort: effectiveEffort,
           desktopBridge: runtime.config.desktopBridge,
           delegation: runtime.config.delegation,
+          beginner: runtime.config.profile === 'beginner',
           customProvider: runtime.config.customProvider,
           continuation: runtime.session.providerContinuation,
+          continuationInput: continuationInput.length ? continuationInput : undefined,
         }, request => withModelRetry(
         () => runtime.provider.complete(request),
         {
@@ -1336,6 +1359,7 @@ async function runAgentTurnCore(
       throwIfCancelled(runtime);
       const fallbackActions = planLocalFallback(prompt, runtime.session);
       if (fallbackActions.length > 0) {
+        runtime.session.providerContinuation = undefined;
         runtime.ui.assistant(
           locale === 'zh'
             ? `模型请求失败：${errorMessage(error)}。改用本地兜底。`
@@ -1361,19 +1385,21 @@ async function runAgentTurnCore(
           }
           lastToolName = action.tool;
         }
-        const message = locale === 'zh' ? '已使用本地兜底工具完成操作。' : 'Completed with local fallback tools.';
+        const message = locale === 'zh'
+          ? `本地兜底步骤已执行，但模型请求失败，整体任务尚未确认完成：${friendlyModelError(errorMessage(error))}`
+          : `Local fallback steps ran, but the model request failed and the full task remains unconfirmed: ${friendlyModelError(errorMessage(error))}`;
         runtime.ui.assistant(message);
         await runtime.sessions.appendFinalAnswer(runtime.session, message);
-        return { ok: true, session: runtime.session, finalAnswer: message, outcome: 'done' };
+        return { ok: false, session: runtime.session, reason: message, finalAnswer: message, hadTerminalFailure: true, outcome: 'failed' };
       }
 
-      // Tools already succeeded this turn, but the follow-up model stream died (e.g. "terminated").
-      // Prefer a conclusion from tool results over a bare provider error.
-      const recovered = recoverFromSuccessfulTools(runtime, lastToolName, locale, errorMessage(error));
+      // Retain successful tool results when the model follow-up fails, without confirming the task.
+      const recovered = recoverFromSuccessfulTools(runtime, lastToolName, locale, errorMessage(error), turnToolStart);
       if (recovered) {
-        runtime.ui.assistant(recovered);
-        await runtime.sessions.appendFinalAnswer(runtime.session, recovered);
-        return { ok: true, session: runtime.session, finalAnswer: recovered, outcome: 'done' };
+        const message = `${locale === 'zh' ? '模型后续请求失败，整体任务尚未确认完成。已完成的操作和产物仍保留。' : 'The model follow-up failed; the full task remains unconfirmed. Completed operations and artifacts are retained.'}\n\n${recovered}`;
+        runtime.ui.assistant(message);
+        await runtime.sessions.appendFinalAnswer(runtime.session, message);
+        return { ok: false, session: runtime.session, reason: message, finalAnswer: message, hadTerminalFailure: true, outcome: 'failed' };
       }
 
       const message = locale === 'zh'
@@ -1393,13 +1419,18 @@ async function runAgentTurnCore(
 
     let sawTool = false;
     const responseToolOutputs: Array<{ callId: string; output: string }> = [];
-    let terminalCreateDone: { tool: string; output: string } | undefined;
-    /** Whether anything actually happened this step (a tool ran, or a call was refused). */
+    const saveToolContinuation = async () => {
+      if (!response.continuation || !responseToolOutputs.length || runtime.provider.name !== 'openai-responses') return;
+      runtime.session.providerContinuation = { responseId: response.continuation.responseId, toolOutputs: responseToolOutputs };
+      await runtime.sessions.save(runtime.session);
+    };
+    /** Whether this step produced a new observation, an action or a refusal. */
     let stepProgressed = false;
     for (let actionIndex = 0; actionIndex < response.actions.length; actionIndex += 1) {
       throwIfCancelled(runtime);
       const action = response.actions[actionIndex]!;
       if (action.type === 'message') {
+        if (!action.content.trim()) continue;
         const card = maybeUpgradeMetaMessage(runtime, action.content, lastToolName, locale);
         const content = card ?? action.content;
         runtime.ui.assistant(content);
@@ -1409,7 +1440,8 @@ async function runAgentTurnCore(
       }
 
       // Model sometimes re-issues create_docx after it already succeeded — do not re-run.
-      if (isDuplicateSuccessfulTool(runtime, action.tool, action.input)) {
+      const duplicate = duplicateSuccessfulCreate(runtime, action.tool, action.input, turnToolStart);
+      if (duplicate) {
         runtime.ui.info(
           locale === 'zh'
             ? `跳过重复工具 ${action.tool}（本轮已成功执行过相同操作）。`
@@ -1417,10 +1449,7 @@ async function runAgentTurnCore(
         );
         lastToolName = action.tool;
         sawTool = true;
-        if (isTerminalCreateTool(action.tool)) {
-          const prior = latestSuccessfulTool(runtime, action.tool);
-          terminalCreateDone = { tool: action.tool, output: prior?.output ?? '' };
-        }
+        if (action.callId) responseToolOutputs.push({ callId: action.callId, output: duplicate.output });
         continue;
       }
 
@@ -1431,7 +1460,7 @@ async function runAgentTurnCore(
       if (isParallelSafeAction(runtime, action)) {
         while (actionIndex + batch.length < response.actions.length) {
           const next = response.actions[actionIndex + batch.length];
-          if (!isParallelSafeAction(runtime, next) || isDuplicateSuccessfulTool(runtime, next.tool, next.input)) break;
+          if (!isParallelSafeAction(runtime, next)) break;
           batch.push(next);
         }
       }
@@ -1491,21 +1520,34 @@ async function runAgentTurnCore(
       }
 
       sawTool = true;
-      stepProgressed = true;
       const executions = batch.length > 1
         ? await Promise.all(batch.map((item) => executeToolAction(runtime, item, locale)))
         : [await executeToolAction(runtime, action, locale)];
       for (let batchIndex = 0; batchIndex < batch.length; batchIndex += 1) {
+        const completed = executions[batchIndex]!;
+        await appendToolActionResult(runtime, completed);
+        const toolName = batch[batchIndex]!.tool;
+        if (!completed.record.ok || runtime.tools.get(toolName)?.risk !== 'read') {
+          stepProgressed = true;
+        } else {
+          const fingerprint = toolFingerprint(toolName, batch[batchIndex]!.input);
+          const observation = observationFingerprint(completed);
+          if (!observation || readObservations.get(fingerprint) !== observation) stepProgressed = true;
+          if (observation) readObservations.set(fingerprint, observation);
+        }
+        const callId = batch[batchIndex]!.callId;
+        if (callId) responseToolOutputs.push({ callId, output: completed.output ?? completed.reason ?? '' });
+      }
+      for (let batchIndex = 0; batchIndex < batch.length; batchIndex += 1) {
         const batchAction = batch[batchIndex]!;
-        const toolResult = await appendToolActionResult(runtime, executions[batchIndex]!);
+        const toolResult = executions[batchIndex]!;
         lastToolName = batchAction.tool;
         // A successful read is what unlocks the edit tools for the rest of this
         // turn; a failed one does not, or a typo'd path would open the gate.
         if (toolResult.ok && SURVEY_READ_TOOLS.has(batchAction.tool)) surveyed = true;
-        if (batchAction.callId) responseToolOutputs.push({ callId: batchAction.callId, output: toolResult.output ?? toolResult.reason ?? '' });
         if (!toolResult.ok) {
           const reason = toolFailureReason(toolResult, batchAction.tool, locale);
-          consecutiveToolFailures += 1;
+          if (!toolResult.approvalDeclined) consecutiveToolFailures += 1;
           totalToolFailures += 1;
           const outcome = toolResult.outcome ?? 'failed';
           lastStepFailed = true;
@@ -1518,6 +1560,7 @@ async function runAgentTurnCore(
             // The final answer is written here, not in appendToolActionResult:
             // a refusal that the model gets a chance to work around must not
             // leave a "stopped here" line in the transcript first.
+            await saveToolContinuation();
             await runtime.sessions.appendFinalAnswer(runtime.session, reason);
             return {
               ok: false,
@@ -1531,6 +1574,10 @@ async function runAgentTurnCore(
           pendingRecoveryHint = outcome === 'blocked'
             ? buildBlockedRecoveryHint(batchAction.tool, reason, locale, consecutiveBlockedFailures, MAX_BLOCKED_RETRIES + 1)
             : buildToolRecoveryHint(batchAction.tool, reason, locale, consecutiveToolFailures, MAX_TOOL_FAILURE_RETRIES);
+          if (runtime.provider.name === 'openai-responses' && batchAction.callId) {
+            const outgoing = responseToolOutputs.find(item => item.callId === batchAction.callId);
+            if (outgoing) outgoing.output += `\n\n${pendingRecoveryHint}`;
+          }
           runtime.ui.info(locale === 'zh'
             ? `${batchAction.tool} 失败，换一种做法（${outcome === 'blocked' ? `被拦 ${consecutiveBlockedFailures}/${MAX_BLOCKED_RETRIES + 1}` : `第 ${consecutiveToolFailures}/${MAX_TOOL_FAILURE_RETRIES} 次`}）`
             : `${batchAction.tool} failed; trying another route (${outcome === 'blocked' ? `blocked ${consecutiveBlockedFailures}/${MAX_BLOCKED_RETRIES + 1}` : `${consecutiveToolFailures}/${MAX_TOOL_FAILURE_RETRIES}`})`);
@@ -1541,15 +1588,12 @@ async function runAgentTurnCore(
         consecutiveToolFailures = 0;
         consecutiveBlockedFailures = 0;
         turnRanTool = true;
-        if (isTerminalCreateTool(batchAction.tool)) {
-          const prior = latestSuccessfulTool(runtime, batchAction.tool);
-          terminalCreateDone = { tool: batchAction.tool, output: prior?.output ?? '' };
-        }
       }
       actionIndex += batch.length - 1;
     }
 
-    if (stepProgressed) {
+    if (lastStepFailed) finalAnswer = undefined;
+    if (stepProgressed || finalAnswer) {
       stuckSteps = 0;
     } else if (!planningBlock) {
       // A planning turn is already bounded by PLANNING_TURN_MAX_STEPS, and its
@@ -1558,9 +1602,10 @@ async function runAgentTurnCore(
       stuckSteps += 1;
       if (stuckSteps >= MAX_STUCK_STEPS) {
         const message = locale === 'zh'
-          ? `连续 ${stuckSteps} 步都在重复请求已经完成的工具调用，本回合结束。换个说法或告诉我下一步做什么，我接着来。`
-          : `The same completed tool call was re-requested for ${stuckSteps} steps, so this turn ends. Rephrase, or tell me what to do next.`;
+          ? `连续 ${stuckSteps} 步没有新的工具结果或最终回复，任务已停滞，本回合结束；已执行记录仍保留。换一种方法或告诉我下一步。`
+          : `Stagnation: no new tool results or final reply were produced for ${stuckSteps} consecutive steps, so this turn ends. Completed operation records are retained; choose another approach or tell me what to do next.`;
         runtime.ui.assistant(message);
+        await saveToolContinuation();
         await runtime.sessions.appendFinalAnswer(runtime.session, message);
         return { ok: false, session: runtime.session, reason: message, finalAnswer: message, hadTerminalFailure: true, outcome: 'failed' };
       }
@@ -1568,25 +1613,12 @@ async function runAgentTurnCore(
 
     throwIfCancelled(runtime);
 
-    if (response.continuation && responseToolOutputs.length > 0 && runtime.provider.name === 'openai-responses') {
-      runtime.session.providerContinuation = {
-        responseId: response.continuation.responseId,
-        toolOutputs: responseToolOutputs,
-      };
-      await runtime.sessions.save(runtime.session);
-    } else if (!sawTool && runtime.provider.name === 'openai-responses') {
+    await saveToolContinuation();
+    if (!sawTool && finalAnswer && runtime.provider.name === 'openai-responses') {
       runtime.session.providerContinuation = undefined;
     }
 
-    // create_docx / rename_file etc. already finished the user goal — stop looping.
-    if (terminalCreateDone) {
-      const message = formatTerminalCreateDone(terminalCreateDone, locale);
-      runtime.ui.assistant(message);
-      await runtime.sessions.appendFinalAnswer(runtime.session, message);
-      return { ok: true, session: runtime.session, finalAnswer: message, outcome: 'done' };
-    }
-
-    if (!sawTool) {
+    if (!sawTool && finalAnswer) {
       return {
         ok: true,
         session: runtime.session,
@@ -1604,16 +1636,6 @@ async function runAgentTurnCore(
         finalAnswer,
         outcome: 'done',
       };
-    }
-  }
-
-  // Tools ran across steps but no final assistant message: still try one conclusion card.
-  if (!finalAnswer && lastToolName) {
-    const card = maybeUpgradeMetaMessage(runtime, '', lastToolName, locale);
-    if (card) {
-      runtime.ui.assistant(card);
-      await runtime.sessions.appendFinalAnswer(runtime.session, card);
-      return { ok: true, session: runtime.session, finalAnswer: card, outcome: 'done' };
     }
   }
 
@@ -1637,6 +1659,7 @@ async function runAgentTurnCore(
 
 type ToolActionExecution = {
   ok: boolean;
+  approvalDeclined?: boolean;
   output: string;
   reason?: string;
   outcome?: GitUnitOutcome;
@@ -1660,7 +1683,7 @@ type ToolActionExecution = {
  * stripHistoricalImages removes older ones to bound token cost.
  */
 function computerScreenshotImageParts(tool: string, result: { ok: boolean; data?: unknown }): import('../providers/types.js').MessagePart[] | undefined {
-  if (!['computer_screenshot', 'computer_window_shot', 'background_browser_screenshot', 'background_app_screenshot', 'background_native_window_screenshot'].includes(tool) || result.ok !== true) return undefined;
+  if (!['computer_screenshot', 'computer_window_shot', 'background_browser_screenshot', 'background_app_screenshot', 'background_app_click', 'background_app_fill', 'background_app_type', 'background_app_key', 'background_native_window_screenshot'].includes(tool) || result.ok !== true) return undefined;
   const data = result.data as { computerImage?: { mediaType?: unknown; data?: unknown; path?: unknown } } | undefined;
   const image = data?.computerImage;
   if (!image || typeof image.mediaType !== 'string' || typeof image.data !== 'string' || !image.data) return undefined;
@@ -1760,8 +1783,10 @@ async function executeToolAction(
   // not the tool's health: counting it cooled every file tool down in sequence
   // and pushed the model to route around the very tool it needed.
   const cancelled = runtime.cancelRequested?.() === true || runtime.requestSignal?.aborted === true;
+  const approvalDeclined = !result.ok && (result.outcome === 'approval_declined' || (!result.outcome && isCancelledOutput(result.output)));
   const unparsedArguments = isRecord(action.input) && typeof action.input.raw === 'string';
-  if (!cancelled && !unparsedArguments) globalToolHealth.observe(action.tool, result.ok === true);
+  const invalidInput = isRecord(result.data) && result.data.invalidInput === true;
+  if (!cancelled && !approvalDeclined && !unparsedArguments && !invalidInput) globalToolHealth.observe(action.tool, result.ok === true);
   runtime.ui.toolResult(action.tool, result);
   const recoveryHint = result.ok || cancelled ? undefined : recoveryHintForToolFailure(action.tool, result.output);
   const successHint = result.ok && !cancelled ? nextStepHint(action.tool, result.output, result.output?.length ?? 0) : undefined;
@@ -1790,12 +1815,13 @@ async function executeToolAction(
     const reason = locale === 'zh'
       ? `在 ${action.tool} 失败后停止：${output}`
       : `Stopped after ${action.tool} failed: ${output}`;
-    if (isTerminalToolFailure(result.output)) {
+    const terminal = result.outcome === 'blocked' || (!result.outcome && isTerminalToolFailure(result.output));
+    if (terminal) {
       return {
         ok: false,
         output,
         reason,
-        outcome: classifyTerminalFailure(result.output),
+        outcome: 'blocked',
         terminal: true,
         record,
       };
@@ -1808,7 +1834,7 @@ async function executeToolAction(
         ? (locale === 'zh' ? `工具 ${action.tool} 失败：${failureDetail}；恢复提示：${recoveryHint}` : `${action.tool} failed: ${failureDetail}; recovery hint: ${recoveryHint}`)
         : (locale === 'zh' ? `工具 ${action.tool} 失败：${failureDetail}；交给模型继续恢复` : `${action.tool} failed: ${failureDetail}; asking model to recover`),
     );
-    return { ok: true, output, record };
+    return { ok: false, output, record, approvalDeclined };
   }
   return { ok: true, output, record };
 }
@@ -2015,13 +2041,18 @@ function maybeUpgradeMetaMessage(
   for (let index = runtime.session.toolCalls.length - 1; index >= 0; index -= 1) {
     const call = runtime.session.toolCalls[index];
     if (call?.tool === preferred && call.ok && call.output.trim()) {
-      return formatResultCard({
+      const card = formatResultCard({
         tool: call.tool,
         output: call.output,
         data: call.data,
         locale,
       });
+      if (card) return card;
     }
+  }
+  if (runtime.config.profile === 'beginner') {
+    const call = runtime.session.toolCalls.find((item) => item.tool === preferred && item.ok && item.output.trim());
+    if (call) return formatGenericResultCard({ tool: call.tool, output: call.output, locale });
   }
   return undefined;
 }
@@ -2031,8 +2062,9 @@ function recoverFromSuccessfulTools(
   lastToolName: string | undefined,
   locale: Locale,
   error: string,
+  fromIndex: number,
 ) {
-  const call = latestSuccessfulTool(runtime, lastToolName);
+  const call = latestSuccessfulTool(runtime, lastToolName, fromIndex);
   if (!call) return undefined;
   const card = formatResultCard({
     tool: call.tool,
@@ -2212,11 +2244,11 @@ async function recordTurnReflection(
   });
 }
 
-function latestSuccessfulTool(runtime: AgentRuntime, lastToolName: string | undefined) {
+function latestSuccessfulTool(runtime: AgentRuntime, lastToolName: string | undefined, fromIndex = 0) {
   const preferred = lastToolName
-    ?? [...runtime.session.toolCalls].reverse().find((call) => call.ok && call.output.trim())?.tool;
+    ?? runtime.session.toolCalls.slice(fromIndex).reverse().find((call) => call.ok && call.output.trim())?.tool;
   if (!preferred) return undefined;
-  for (let index = runtime.session.toolCalls.length - 1; index >= 0; index -= 1) {
+  for (let index = runtime.session.toolCalls.length - 1; index >= fromIndex; index -= 1) {
     const call = runtime.session.toolCalls[index];
     if (call?.tool === preferred && call.ok && call.output.trim()) return call;
   }
@@ -2257,55 +2289,44 @@ function unescapeJsonString(value: string) {
     .replace(/\\\\/g, '\\');
 }
 
-/** Tools that complete a user-facing goal — do not keep calling the model after success. */
-function isTerminalCreateTool(tool: string) {
+/** Creation operations whose exact current-turn duplicates can reuse a result. */
+function isCreationTool(tool: string) {
   return tool === 'create_docx' || tool === 'rename_file';
 }
 
 function toolFingerprint(tool: string, input: unknown) {
   try {
-    return `${tool}:${JSON.stringify(input ?? {})}`;
+    return `${tool}:${JSON.stringify(input ?? {}, (_key, value: unknown) => isRecord(value)
+      ? Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]])) : value)}`;
   } catch {
     return `${tool}:[unserializable]`;
   }
 }
 
-function isDuplicateSuccessfulTool(runtime: AgentRuntime, tool: string, input: unknown) {
-  const needle = toolFingerprint(tool, input);
-  for (let index = runtime.session.toolCalls.length - 1; index >= 0; index -= 1) {
-    const call = runtime.session.toolCalls[index];
-    if (!call || call.tool !== tool || !call.ok) continue;
-    if (toolFingerprint(call.tool, call.input) === needle) return true;
-    // Same create_docx path even if title/body differ slightly — still treat as done.
-    if (isTerminalCreateTool(tool) && sameCreatePath(call.input, input)) return true;
+function observationFingerprint(execution: ToolActionExecution): string | undefined {
+  const images = execution.record.parts?.filter(part => part.type === 'image');
+  try {
+    const value = images?.length ? images.map(part => ({ mediaType: part.mediaType, data: part.data }))
+      : { output: execution.record.output, data: execution.record.data };
+    return createHash('sha256').update(JSON.stringify(value)).digest('hex');
+  } catch {
+    return undefined;
   }
-  return false;
 }
 
-function sameCreatePath(left: unknown, right: unknown) {
-  const a = isRecord(left) && typeof left.path === 'string' ? left.path.replace(/\\/g, '/').toLowerCase() : '';
-  const b = isRecord(right) && typeof right.path === 'string' ? right.path.replace(/\\/g, '/').toLowerCase() : '';
-  return Boolean(a && b && a === b);
+function duplicateSuccessfulCreate(runtime: AgentRuntime, tool: string, input: unknown, fromIndex: number) {
+  if (!isCreationTool(tool)) return undefined;
+  const needle = toolFingerprint(tool, input);
+  for (let index = runtime.session.toolCalls.length - 1; index >= fromIndex; index -= 1) {
+    const call = runtime.session.toolCalls[index];
+    if (!call || call.tool !== tool || !call.ok) continue;
+    if (toolFingerprint(call.tool, call.input) === needle) return call;
+  }
+  return undefined;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
-}
-
-function formatTerminalCreateDone(done: { tool: string; output: string }, locale: Locale) {
-  const detail = done.output.trim();
-  if (locale === 'zh') {
-    if (done.tool === 'create_docx') {
-      return detail
-        ? `已完成：Word 文档创建成功。\n${detail}`
-        : '已完成：Word 文档创建成功。';
-    }
-    return detail ? `已完成：${done.tool} 成功。\n${detail}` : `已完成：${done.tool} 成功。`;
-  }
-  if (done.tool === 'create_docx') {
-    return detail ? `Done: Word document created.\n${detail}` : 'Done: Word document created.';
-  }
-  return detail ? `Done: ${done.tool} succeeded.\n${detail}` : `Done: ${done.tool} succeeded.`;
 }
 
 /**
@@ -2320,11 +2341,6 @@ function formatTerminalCreateDone(done: { tool: string; output: string }, locale
  */
 function isTerminalToolFailure(output: string) {
   return isBlockedOutput(output);
-}
-
-function classifyTerminalFailure(output: string): GitUnitOutcome {
-  if (isBlockedOutput(output)) return 'blocked';
-  return 'failed';
 }
 
 function errorMessage(error: unknown) {
@@ -2370,6 +2386,7 @@ function buildContextStats(
     workspaceRoot: runtime.config.workspaceRoot,
     desktopBridge: runtime.config.desktopBridge,
     delegation: runtime.config.delegation,
+    beginner: runtime.config.profile === 'beginner',
   }).length;
   // Skill instructions injected at step 0 live inside user messages wrapped in
   // <relevant-skills>…</relevant-skills>; measure their real char footprint and

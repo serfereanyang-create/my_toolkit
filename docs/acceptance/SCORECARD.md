@@ -16,8 +16,8 @@
 | B2 | 入门 | 内存占用自然语言 | prompt `现在内存谁占用高` | **PASS** | `02-beginner/results/B2-memory-nl.jsonl` |
 | B3 | 入门 | 环境信息 | tool `environment_info` + NL | **PASS** | `02-beginner/results/B3-env-json.txt` / `B3-env-nl.jsonl` |
 | B4 | 入门 | doctor 健康检查 | `--json --doctor` | **PASS** | `02-beginner/results/B4-doctor.json` |
-| B5 | 入门 | 白话结论卡片（结论+数据+下一步） | 输出形态 | **PARTIAL** | mock 仅回 “Done…tool call”，缺产品化文案 |
-| B6 | 入门 | 入门模式/更保守 profile | — | **UNTESTED** | 未实现专用 beginner 模式 |
+| B5 | 入门 | 白话结论卡片（结论+数据+下一步） | 输出形态 | **PASS** | 诊断工具和 beginner 普通工具均输出结论/数据/下一步 |
+| B6 | 入门 | 入门模式/更保守 profile | `--profile beginner` / `/beginner` | **PASS** | 内置 profile、当前会话开启、状态查询、关闭恢复与显式参数优先级已验证 |
 | B7 | 入门 | 文档创建（docx） | create_docx | **UNTESTED** | 本包未跑写操作专项 |
 | B8 | 入门 | 最近活动解释 | recent_activity | **UNTESTED** | 本包未跑 |
 | C1 | Coding | 多工具闭环 inspect/write/read/run | smoke multi-tool | **PASS** | `03-coding-baseline/results/C1-smoke-multi-tool.txt` |

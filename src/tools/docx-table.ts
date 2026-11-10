@@ -1,7 +1,8 @@
 import { mkdir, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import type { ToolDefinition } from './types.js';
-import { escapeXml, resolveDesktopPath, zip } from './docx.js';
+import { escapeXml, resolveOfficeOutputPath, zip } from './docx.js';
+import { pathScopeFor } from '../safety/policy.js';
 
 /*
  * create_docx_table — generate a Word document containing a formatted table.
@@ -114,7 +115,7 @@ export const createDocxTableTool: ToolDefinition<{
     };
   },
   async execute(input, context) {
-    const target = resolveDesktopPath(input.path ?? 'desktop/表格文档.docx');
+    const target = resolveOfficeOutputPath(context.workspaceRoot, input.path ?? 'desktop/表格文档.docx', pathScopeFor(context.approval));
     const finalTarget = target.toLowerCase().endsWith('.docx') ? target : `${target}.docx`;
     const checkpoint = await context.checkpoints?.beforeWrite(finalTarget);
     await mkdir(dirname(finalTarget), { recursive: true });

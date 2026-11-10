@@ -118,8 +118,13 @@ export class TaskBoardStore {
     } catch {
       throw new Error(`Task board is corrupt (unparseable JSON): ${boardId}`);
     }
-    if (!isBoardRecord(parsed)) throw new Error(`Task board is corrupt (invalid structure): ${boardId}`);
-    return parsed;
+    if (isBoardRecord(parsed)) return parsed;
+    // Keep the board reachable when its outer record is intact but the task
+    // list is malformed. The runtime graph gate can mark it blocked and the UI
+    // can show the original bad payload; discarding it as "unreadable" leaves
+    // the session pointing at an active board that cannot be resumed or explained.
+    if (isBoardContainer(parsed)) return parsed as TaskBoard;
+    throw new Error(`Task board is corrupt (invalid structure): ${boardId}`);
   }
 
   async list(): Promise<TaskBoardIndexEntry[]> {
@@ -246,6 +251,18 @@ function isBoardRecord(value: unknown): value is TaskBoard {
       && Array.isArray(item['dependsOn'])
       && item['dependsOn'].every((dep) => typeof dep === 'string');
   });
+}
+
+function isBoardContainer(value: unknown): value is Record<string, unknown> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const board = value as Record<string, unknown>;
+  return typeof board.id === 'string' && board.id.trim().length > 0
+    && typeof board.title === 'string'
+    && typeof board.goal === 'string'
+    && typeof board.status === 'string' && BOARD_STATUSES.has(board.status)
+    && typeof board.createdAt === 'string'
+    && typeof board.updatedAt === 'string'
+    && Object.hasOwn(board, 'tasks');
 }
 
 function isIndexEntry(value: unknown): value is TaskBoardIndexEntry {

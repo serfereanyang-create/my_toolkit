@@ -91,6 +91,39 @@ test('an ordinary tool failure does not end the turn; the model gets another ste
   }
 });
 
+test('a structured ordinary failure is not mistaken for a policy block by its text', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'aicode-recover-structured-'));
+  let calls = 0;
+  const provider: Provider = {
+    name: 'openai',
+    model: 'test-model',
+    async complete() {
+      calls += 1;
+      if (calls === 1) return { actions: [{ type: 'tool', tool: 'fails_structured', input: {}, callId: 'c1' }] };
+      return { actions: [{ type: 'message', content: 'Recovered from a literal backend status.' }] };
+    },
+  };
+
+  const tool: ToolDefinition<Record<string, never>> = {
+    name: 'fails_structured',
+    description: 'returns a structured ordinary failure',
+    inputHint: '{}',
+    risk: 'read',
+    validate(input) { return (input ?? {}) as Record<string, never>; },
+    async execute() { return { ok: false, output: 'blocked: upstream returned a literal status', outcome: 'failed' }; },
+  };
+
+  try {
+    const runtime = await makeRuntime(root, provider, tool);
+    const result = await runAgentTurn(runtime, 'recover from the backend status');
+    assert.equal(calls, 2);
+    assert.equal(result.ok, true);
+    assert.match(String(result.finalAnswer ?? ''), /Recovered/);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test('a user-denied approval is reported but does not silently kill the turn', async () => {
   // Denying one approval means "not that way", not "abandon the task": the
   // model should be able to propose an alternative.

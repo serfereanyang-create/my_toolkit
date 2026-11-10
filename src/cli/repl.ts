@@ -88,6 +88,13 @@ export async function runPromptMode(runtime: AgentRuntime, prompt: string): Prom
   }
   if (prompt.startsWith('/')) {
     const result = await handleSlashCommand({ line: prompt, ...runtime });
+    if (prompt === '/beginner' || prompt === '/beginner on' || prompt === '/beginner 开启' || prompt === '/beginner off' || prompt === '/beginner 关闭') {
+      runtime.locale = runtime.config.locale;
+      runtime.toolScope = runtime.config.toolScope ?? 'auto';
+      runtime.reasoningEffort = runtime.config.reasoningEffort;
+      runtime.sessionToolScopeFloor = undefined;
+      runtime.resolvedToolScope = undefined;
+    }
     if (result !== '__EXIT__') runtime.ui.info(result);
     if ((prompt === '/plan' || prompt.startsWith('/plan ')) && runtime.session.taskRuntime?.boardId) {
       runtime.taskBoardEmit?.(await new TaskBoardStore(runtime.config.workspaceRoot).load(runtime.session.taskRuntime.boardId));

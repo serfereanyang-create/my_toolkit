@@ -10,8 +10,8 @@
 | B2 | 内存占用自然语言 | prompt `现在内存谁占用高` | 调用 `process_memory` 并返回进程列表 | **PASS** → `results/B2-memory-nl.jsonl` |
 | B3 | 环境信息 | `environment_info` + NL | 返回 OS/Node/内存等 | **PASS** → `results/B3-env-json.txt` / `B3-env-nl.jsonl` |
 | B4 | doctor 健康检查 | `--json --doctor` | node/workspace/tools/sandbox 等检查 | **PASS** → `results/B4-doctor.json` |
-| B5 | 白话结论卡片 | 输出形态 | 结论 + 数据 + 下一步 | **PARTIAL**（mock 仅 “Done…tool call”） |
-| B6 | 入门模式 | profile / `/beginner` | 更保守、更白话 | **UNTESTED**（未实现） |
+| B5 | 白话结论卡片 | 输出形态 | 结论 + 数据 + 下一步 | **PASS**（诊断卡与 beginner 通用卡均有定向回归） |
+| B6 | 入门模式 | `--profile beginner` / `/beginner` | 更保守、更白话 | **PASS**（启动 profile、当前会话开启/状态/关闭恢复均已验证） |
 | B7 | 文档创建 | `create_docx` | 能生成 Word | **UNTESTED** |
 | B8 | 最近活动解释 | `recent_activity` | 能解释最近改动/会话 | **UNTESTED** |
 

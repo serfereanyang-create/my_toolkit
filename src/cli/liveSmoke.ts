@@ -69,7 +69,7 @@ export async function runLiveSmoke(env: NodeJS.ProcessEnv = process.env): Promis
     const config: AppConfig = {
       provider: plan.provider,
       model: plan.provider === 'openai'
-        ? (env.OPENAI_MODEL ?? 'gpt-5.5')
+        ? (env.OPENAI_MODEL ?? 'gpt-5.6-sol')
         : (env.ANTHROPIC_MODEL ?? 'claude-3-5-sonnet-latest'),
       baseUrl: plan.provider === 'openai'
         ? (env.AICODE_OPENAI_BASE_URL ?? 'https://ai.furry.edu.gr/v1')

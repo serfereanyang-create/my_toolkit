@@ -32,9 +32,9 @@ import { createSpawnSubagentTool, MAX_SUBAGENT_DEPTH } from '../src/subagent/too
  * 四件事在这里被钉死（都是实测，不是从注释推断）：
  *   1. 嵌套深度上限 = 3，判定是 `>=`；第 4 层的 spawn 调用被**拒绝**，
  *      不是静默剪枝（子代理仍然拿得到 spawn_subagent，拒绝发生在执行时）。
- *   2. 子代理的 confirm / toolConfirm 恒为 `() => Promise.resolve(true)`：
- *      ask / plan 模式下父的写操作会被拒绝，子代理的同一次写直接落盘；
- *      `alwaysPrompt` 的破坏性工具也被同一个恒真回调放行。
+ *   2. 子代理继承父级 confirm / toolConfirm：
+ *      ask / plan 模式没有确认通道时拒绝写入，有确认通道时尊重用户决定；
+ *      auto 模式保留普通写入的无头快速路径，破坏性工具仍不能静默执行。
  *   3. 工具上限是父作用域（resolvedToolScope），expert profile 只会再收窄；
  *      子代理拿不到比父更多的东西，但 general 子代理仍拿得到 spawn_subagent
  *      —— 那条路由深度上限约束，不归工具作用域管。provider 侧的 340 上限是
@@ -161,7 +161,7 @@ test('a real chain nests three levels and the fourth call is refused, not silent
 
 // ── 2. 确认门 ────────────────────────────────────────────────────────────────
 
-test('sub-agent writes bypass the parent ask-mode gate; the parent write is refused', async () => {
+test('sub-agent writes respect ask and plan approval modes', async () => {
   // noInput keeps resolveConfirm from installing a stdin prompt when the test
   // happens to run on a TTY; the point is the parent has no handler and must
   // refuse, which is what the registry does with `needsPrompt` + no confirm.
@@ -187,7 +187,8 @@ test('sub-agent writes bypass the parent ask-mode gate; the parent write is refu
       /interactive approval required/,
     );
 
-    // Same approval mode, same runtime, same write — only the executor differs.
+    // Same approval mode, same runtime, same write — the child also has no
+    // confirmation channel and must fail closed.
     let subCalls = 0;
     created.runtime.provider = {
       name: 'mock',
@@ -202,9 +203,31 @@ test('sub-agent writes bypass the parent ask-mode gate; the parent write is refu
     };
     const sub = await runSubAgent({ id: 'confirm-probe', expert: 'code_edit', goal: 'write sub.txt', maxSteps: 2 }, created.runtime, new Map());
 
-    assert.equal(sub.ok, true);
-    assert.equal(await readFile(join(workspace, 'sub.txt'), 'utf8'), 'sub', 'the sub-agent write lands with no confirmation');
+    assert.equal(sub.ok, true, 'the child may finish after receiving the refusal');
+    assert.equal(existsSync(join(workspace, 'sub.txt')), false, 'the child write must not bypass ask mode');
   });
+});
+
+test('sub-agent delegates ask/plan approval to the parent channel when present', async () => {
+  for (const approval of ['ask', 'plan'] as const) {
+    await withRuntime({ approval, noInput: true, maxSteps: 3 }, async (created, workspace) => {
+      created.runtime.toolConfirm = async () => true;
+      let calls = 0;
+      created.runtime.provider = {
+        name: 'mock',
+        model: 'mock-code-agent-v1',
+        async complete() {
+          calls += 1;
+          if (calls === 1) return { actions: [{ type: 'tool', tool: 'write_file', input: { path: `${approval}.txt`, content: approval } }] };
+          return { actions: [{ type: 'message', content: 'approved' }] };
+        },
+      };
+
+      const sub = await runSubAgent({ id: `approval-${approval}`, expert: 'code_edit', goal: `write ${approval}.txt`, maxSteps: 2 }, created.runtime, new Map());
+      assert.equal(sub.ok, true, `${approval} child should honor the parent approval channel`);
+      assert.equal(await readFile(join(workspace, `${approval}.txt`), 'utf8'), approval);
+    });
+  }
 });
 
 test('a raw true-confirm defeats alwaysPrompt — which is why the sub-runtime no longer supplies one', async () => {

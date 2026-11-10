@@ -1,5 +1,6 @@
 import type { ApprovalMode, ProviderName, ReasoningEffort } from '../providers/types.js';
 import type { ToolScope } from '../tools/scope.js';
+import type { Locale } from '../i18n/locale.js';
 
 /**
  * How readily the main agent hands work to a sub-agent.
@@ -96,6 +97,7 @@ export type FileProfileConfig = {
   dispatch?: boolean;
   reasoningEffort?: ReasoningEffort;
   toolScope?: ToolScope;
+  locale?: Locale;
   /** Network egress policy for the fetch_url tool. */
   network?: { enabled?: boolean; allowlist?: string[]; proxy?: string };
 };
@@ -104,6 +106,8 @@ export type FileConfig = FileProfileConfig & {
   defaultProfile?: string;
   profiles?: Record<string, FileProfileConfig>;
 };
+
+export type BeginnerRestoreConfig = Pick<AppConfig, 'approval' | 'toolScope' | 'delegation' | 'reasoningEffort' | 'maxTokens' | 'locale' | 'profile'>;
 
 export type AppConfig = {
   provider: ProviderName;
@@ -203,4 +207,7 @@ export type AppConfig = {
   usageLog?: string;
   reasoningEffort?: ReasoningEffort;
   toolScope?: ToolScope;
+  locale?: Locale;
+  /** In-memory snapshot used only when `/beginner` temporarily changes a live session. */
+  beginnerPrevious?: BeginnerRestoreConfig;
 };

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -32,10 +33,9 @@ import {
  * `computer_close` 在子 agent 里被静默执行。
  *
  * 修复后的约定（本文件逐条钉死）：
- *   1. 子 agent 的普通确认（write 等）仍然自动放行 —— 不能修过头；
- *   2. 子 agent 的破坏性确认（reason 为 alwaysPrompt 固定文案）一律拒绝，
- *      得到的是拒绝结果，不是静默成功；
- *   3. 父 agent 有真实 confirm 时行为不变：确认被询问，且决定被尊重。
+ *   1. auto 模式且没有父级确认通道时，普通写仍走无头快速路径；
+ *   2. ask/plan 模式没有父级通道时，普通写也失败关闭；
+ *   3. 父 agent 有真实 confirm 时，普通和破坏性确认都由父通道决定。
  *
  * 每个断言都走真实 registry / 真实 runSubAgent + mock provider，不联网。
  */
@@ -213,7 +213,7 @@ test('a sub-agent cannot discard uncommitted work through git_restore', async ()
   });
 });
 
-test('a sub-agent still writes ordinary files without a prompt (no over-fixing)', async () => {
+test('a sub-agent refuses ordinary files when the parent ask mode has no channel', async () => {
   await withWorkspace(async (workspace, runtime) => {
     let calls = 0;
     runtime.provider = {
@@ -233,7 +233,7 @@ test('a sub-agent still writes ordinary files without a prompt (no over-fixing)'
       new Map(),
     );
     assert.equal(sub.ok, true);
-    assert.equal(await readFile(join(workspace, 'sub.txt'), 'utf8'), 'sub');
+    assert.equal(existsSync(join(workspace, 'sub.txt')), false);
   });
 });
 
