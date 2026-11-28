@@ -7,11 +7,13 @@ const baseUrl = process.env.APILING_BASE_URL ?? 'https://api.apiling.xyz/v1';
 const apiKey = process.env.APILING_API_KEY ?? process.env.OPENAI_API_KEY;
 const model = process.env.APILING_MODEL ?? 'deepseek-v4.1-flash';
 const targetTokens = positiveInt('AICODE_STRESS_TARGET_TOKENS', 100_000_000);
-const concurrency = positiveInt('AICODE_STRESS_CONCURRENCY', 4);
+const concurrency = positiveInt('AICODE_STRESS_CONCURRENCY', 2);
 const promptWords = positiveInt('AICODE_STRESS_PROMPT_WORDS', 75_000);
 const maxRequests = positiveInt('AICODE_STRESS_MAX_REQUESTS', 20_000);
 const initialProcessedTokens = positiveInt('AICODE_STRESS_INITIAL_TOKENS', 0);
 const maxConsecutiveFailures = positiveInt('AICODE_STRESS_MAX_CONSECUTIVE_FAILURES', 20);
+const cachePilotRequests = positiveInt('AICODE_STRESS_CACHE_PILOT_REQUESTS', 5);
+const minCacheRate = Number(process.env.AICODE_STRESS_MIN_CACHE_RATE ?? '0.5');
 
 if (!apiKey) throw new Error('APILING_API_KEY or OPENAI_API_KEY is required');
 
@@ -43,6 +45,7 @@ let lastReportAt = 0;
 let stop = false;
 let stopReason = 'target pending';
 let consecutiveFailures = 0;
+let cacheGuardChecked = false;
 
 process.once('SIGINT', () => { stop = true; stopReason = 'interrupted by user'; });
 process.once('SIGTERM', () => { stop = true; stopReason = 'terminated by runner'; });
@@ -115,6 +118,15 @@ async function worker(workerId) {
       totals.estimatedRequests += 1;
       failures.push({ request: id, worker: workerId, error: 'provider returned no usage', durationMs: Date.now() - started });
     }
+    if (!cacheGuardChecked && totals.successfulRequests >= cachePilotRequests) {
+      cacheGuardChecked = true;
+      const measuredPrompt = totals.inputTokens + totals.cacheReadTokens;
+      const measuredRate = measuredPrompt > 0 ? totals.cacheReadTokens / measuredPrompt : 0;
+      if (totals.cacheReadTokens <= 0 || !Number.isFinite(measuredRate) || measuredRate < minCacheRate) {
+        stop = true;
+        stopReason = `cache guard stopped run after ${totals.successfulRequests} pilot requests: measured cache rate ${(measuredRate * 100).toFixed(1)}% < ${(minCacheRate * 100).toFixed(1)}%`;
+      }
+    }
     progressLog();
     if (totals.processedTokens >= targetTokens) {
       stop = true;
@@ -135,6 +147,8 @@ const finalReport = {
   initialProcessedTokens,
   concurrency,
   promptWords,
+  cachePilotRequests,
+  minCacheRate,
   totals,
   failureSamples: failures.slice(0, 100),
   targetReached: totals.processedTokens >= targetTokens,
