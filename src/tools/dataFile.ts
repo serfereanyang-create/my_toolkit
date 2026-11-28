@@ -65,13 +65,14 @@ export function getByPath(root: unknown, path: string): { ok: true; value: unkno
     }
     if (typeof token === 'number') {
       if (!Array.isArray(current)) return { ok: false, reason: `"${token}" indexes a non-array` };
+      if (!Object.prototype.hasOwnProperty.call(current, token)) return { ok: false, reason: `array index "${token}" missing` };
       current = current[token];
       continue;
     }
     if (typeof current !== 'object' || Array.isArray(current)) {
       return { ok: false, reason: `"${token}" accesses a non-object` };
     }
-    if (!(token in (current as Record<string, unknown>))) {
+    if (!Object.prototype.hasOwnProperty.call(current, token)) {
       return { ok: false, reason: `key "${token}" missing` };
     }
     current = (current as Record<string, unknown>)[token];

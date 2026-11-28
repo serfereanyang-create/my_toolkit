@@ -1,7 +1,7 @@
 import type { DelegationLevel } from '../config/types.js';
 import type { SessionRecord, ToolCallRecord } from '../session/store.js';
 
-export type ToolIntent = 'code_edit' | 'code_search' | 'disk_growth' | 'disk_capacity' | 'project_overview' | 'runtime_info' | 'unknown';
+export type ToolIntent = 'code_edit' | 'code_search' | 'web_research' | 'software_control' | 'disk_growth' | 'disk_capacity' | 'project_overview' | 'runtime_info' | 'unknown';
 
 export type RecentToolResult = {
   tool: string;
@@ -60,6 +60,12 @@ export function planToolStrategy(input: { prompt: string; recentTools: RecentToo
     ['修复', '修改', '实现', '新增', '删除', '重构', '优化', '改成'],
     ['fix', 'modify', 'implement', 'add', 'delete', 'refactor', 'optimize', 'update', 'create', 'write'],
   );
+  const hasCreateOrWriteIntent = hasChineseOrEnglishWord(
+    normalized,
+    ['创建', '新建', '写入', '生成'],
+    ['create', 'write', 'generate'],
+  );
+  const hasReadbackIntent = hasAny(normalized, ['回读', '回读确认', '读取确认', '写入后读取', '写入后回读', 'read back', 'readback']);
   const hasCodeContext = hasAny(normalized, ['代码', '源码', '源文件', 'bug', '按钮', '函数', '组件', '解析器', 'code', 'source', 'button', 'function', 'component', 'class', 'parser', 'handler']);
   const hasCodePath = CODE_PATH_PATTERN.test(input.prompt);
   const hasSearchVerb = hasChineseOrEnglishWord(
@@ -70,6 +76,55 @@ export function planToolStrategy(input: { prompt: string; recentTools: RecentToo
   const hasDiskGrowth = hasAny(systemIntentText, ['增长', '涨了', '大文件', '清理', '最近文件', 'disk growth', 'large files']);
   const hasDiskCapacity = hasAny(systemIntentText, ['磁盘', '硬盘', 'c盘', 'd盘', '容量', '剩余空间', '多大', 'disk', 'drive', 'free space']);
   const hasRuntimeInfo = hasAny(systemIntentText, ['环境', '容器', '系统信息', '运行环境', '内存', '进程', 'environment', 'container', 'runtime', 'memory', 'process']);
+  const hasWebResearch = hasChineseOrEnglishWord(
+    systemIntentText,
+    ['联网', '网页', '网站', '网上', '官方文档', '外部资料', '外部检索', '资料调研', '互联网', '最新信息', '网络搜索'],
+    ['web search', 'search the web', 'online', 'internet', 'website', 'webpage', 'official docs', 'documentation', 'research', 'look up', 'fetch', 'browse the web'],
+  );
+  const hasSoftwareControl = /(?:打开|启动|关闭|操控|控制|点击|双击|拖动|输入到|截图|截屏|桌面|窗口|软件|应用|程序|电脑|浏览器|记事本|终端|命令提示符|word|excel|powerpoint|ppt|播放器|notepad|chrome|edge|visual studio|code\.exe|\.exe\b|\.lnk\b|computer|desktop|window|mouse|keyboard|click|launch|open\s+(?:the\s+)?(?:app|browser|notepad|word|excel|terminal)|type\s+into|screenshot|screen)/i.test(systemIntentText);
+  const hasInteractiveSoftwareVerb = /(?:操控|控制|点击|双击|拖动|输入到|截图|截屏|桌面|窗口|软件|应用|程序|电脑|鼠标|键盘|click|type\s+into|screenshot|desktop|window|mouse|keyboard)/i.test(systemIntentText);
+
+  if (hasSoftwareControl && (!hasWebResearch || hasInteractiveSoftwareVerb) && !hasCodeContext && !hasCodePath) {
+    return strategy(
+      'software_control',
+      ['discover_application', 'computer_list_windows', 'computer_elements', 'background_native_elements', 'background_browser_open', 'background_app_open', 'run_command', 'web_search', 'fetch_url'],
+      ['computer_click/type/key/drag before discovery', 'computer_activate/open before local evidence', 'run_command for actions that have a dedicated background/native tool'],
+      'Desktop software request; discover the local process/window/CLI first, research official usage only when local evidence is insufficient, then choose the narrowest route and verify it.',
+      [...baseCacheHints, 'Persist the discovered target and route in the session; reuse it on resumed turns.', 'Do not repeat a failed route unchanged; switch between CLI, API, hidden browser/Electron, native UIA, and foreground GUI based on evidence.'],
+      input.recentTools,
+    );
+  }
+
+  // External research gets its own route before the generic search branch.
+  // Without this, prompts such as "查一下 DeepSeek 官方文档" were classified
+  // as code_search and the model started guessing local paths like
+  // `.aicode/config.json` instead of calling web_search/fetch_url.
+  if (hasWebResearch && !hasCodePath && !hasCodeContext) {
+    return strategy(
+      'web_research',
+      ['web_search', 'fetch_url', 'extract_page_links', 'html_to_text'],
+      ['read_json', 'read_file', 'list_files', 'run_command'],
+      'External web research request; search first, then fetch a selected source.',
+      [...baseCacheHints, 'Do not guess local config paths for network policy. The network gate is already enforced by the tool runtime.'],
+      input.recentTools,
+    );
+  }
+
+  // An explicit create/write-then-read request has a known dependency order.
+  // Telling the model to inspect the target first is actively harmful when the
+  // target is expected to be new: it turns a successful two-tool chain into an
+  // avoidable ENOENT round trip. Keep this narrow so ordinary edits still use
+  // the inspect-before-edit route.
+  if (hasCreateOrWriteIntent && hasReadbackIntent && !hasCodeContext && !hasCodePath) {
+    return strategy(
+      'code_edit',
+      ['write_file', 'read_file'],
+      ['read_file target before write', 'project_index before the explicit target operation', 'list_files for broad discovery'],
+      'Explicit create/write-then-read request; write the named target first, then read it back for verification.',
+      [...baseCacheHints, 'For a new target, write_file comes before read_file; do not probe an absent file first.'],
+      input.recentTools,
+    );
+  }
 
   if (hasEditVerb && (hasCodePath || hasCodeContext || (!hasDiskGrowth && !hasDiskCapacity && !hasRuntimeInfo))) {
     return strategy(
@@ -266,6 +321,27 @@ function missingCommandToken(output: string): string | undefined {
 
 export function recoveryHintForToolFailure(tool: string, output: string): string | undefined {
   const normalized = output.toLowerCase();
+  const httpStatus = /\bHTTP\s+(401|403|404|408|409|429|5\d\d)\b/i.exec(output)?.[1];
+  if (httpStatus) {
+    if (httpStatus === '401' || httpStatus === '403') {
+      if (tool === 'fetch_url') {
+        return 'The site rejected direct fetching (HTTP ' + httpStatus + '). Do not retry the same URL. Use web_search to find another source or a public mirror; if background_browser_open/navigate is available, use the browser route instead.';
+      }
+      if (tool === 'web_search') {
+        return 'The search provider rejected this request (HTTP ' + httpStatus + '). Do not repeat the same query immediately. Use a known URL with fetch_url, broaden the query, or use the background browser route if available.';
+      }
+      return 'The remote service rejected this request (HTTP ' + httpStatus + '). Do not repeat the identical call; change the source, authentication, or route.';
+    }
+    if (httpStatus === '404') {
+      return tool === 'fetch_url'
+        ? 'The page was not found (HTTP 404). Do not retry the same URL; use web_search to locate the current page or inspect links from a parent page.'
+        : 'The requested resource was not found (HTTP 404). Search again or choose a different endpoint.';
+    }
+    if (httpStatus === '429' || httpStatus.startsWith('5')) {
+      return 'The remote service is temporarily unavailable (HTTP ' + httpStatus + '). Retry at most once with a short delay or use a different source; do not repeat a failing call indefinitely.';
+    }
+    return 'The remote request failed with HTTP ' + httpStatus + '. Check the URL or choose another source instead of repeating the identical call.';
+  }
   // A path escape is recoverable: the model picked a target outside the
   // workspace and can retry with an in-workspace path. (It used to be treated
   // as terminal, which ended the turn instead of letting the model correct.)
@@ -274,6 +350,9 @@ export function recoveryHintForToolFailure(tool: string, output: string): string
   }
   if (normalized.includes('cancelled by user')) return undefined;
   if (normalized.includes('blocked:')) return 'The command was blocked; choose a dedicated read-only tool or ask for approval only if shell access is required.';
+  if (tool === 'read_json' && normalized.includes('.aicode/config.json')) {
+    return 'Do not guess or create .aicode/config.json just to research the web. For external information call web_search first, then fetch_url on a selected result; the runtime network policy is already applied.';
+  }
   // Before the path branch: "grep: command not found" contains "not found", and
   // answering it with "use project_index to locate the path" sends the model
   // looking for a file when the command itself is the problem.
@@ -299,6 +378,13 @@ export function recoveryHintForToolFailure(tool: string, output: string): string
  */
 export function nextStepHint(tool: string, output: string, outputLength: number): string | undefined {
   const normalized = output.toLowerCase();
+
+  if (tool === 'discover_application') {
+    if (normalized.includes('researchrequired=yes') || normalized.includes('no local evidence')) {
+      return 'No local application evidence was found. Use web_search for official documentation, fetch_url one selected source, then choose a route; do not guess a GUI action.';
+    }
+    return 'Local evidence found. Choose the narrowest route: CLI/API first, then hidden browser/Electron or native UIA, and use foreground GUI only when needed. Verify after each action.';
+  }
   
   // Large file reads → suggest targeted tools
   if (tool === 'read_file' && outputLength > 10000) {

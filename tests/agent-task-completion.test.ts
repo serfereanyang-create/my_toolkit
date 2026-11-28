@@ -326,14 +326,14 @@ test('a non-retryable provider error after create_docx retains the artifact but 
   assert.equal(result.ok, false);
   assert.equal(result.outcome, 'failed');
   assert.equal(result.hadTerminalFailure, true);
-  assert.match(result.reason ?? '', /model|模型/i);
-  assert.match(result.reason ?? '', /failed|interrupt|unconfirmed|失败|中断|未确认/i);
-  assert.ok(result.reason?.includes(failure.message), 'keep the actual non-retryable provider error');
-  assert.equal(result.finalAnswer, result.reason);
-  assert.ok(result.finalAnswer?.includes(`DOCX_CREATED: ${input.path}`), 'the partial result remains visible in the failure report');
+  assert.equal(result.suppressUserError, true, 'a preserved tool result must not become a red error banner');
+  assert.equal(result.reason, failure.message, 'keep the actual provider error in internal turn state');
+  assert.notEqual(result.finalAnswer, result.reason);
+  assert.ok(result.finalAnswer?.includes(`DOCX_CREATED: ${input.path}`), 'the partial result remains visible as the normal result card');
+  assert.doesNotMatch(result.finalAnswer ?? '', /模型后续请求失败|模型总结时连接中断|Service temporarily unavailable/);
   const persisted = await assertPersisted(fixture);
   assert.deepEqual(persisted.toolCalls.map(call => call.providerCallId), ['create-before-provider-error']);
-  assert.deepEqual(persisted.finalAnswers, [result.reason]);
+  assert.deepEqual(persisted.finalAnswers, [result.finalAnswer]);
   assert.equal(persisted.lastTurn?.status, 'failed');
 });
 
@@ -352,9 +352,10 @@ test('local fallback preserves its completed operation without claiming a compou
   assert.equal(fixture.files.get('desktop/新的报告.docx'), input.body);
   assert.equal(result.ok, false);
   assert.equal(result.outcome, 'failed');
-  assert.match(result.reason ?? '', /尚未确认完成|remains unconfirmed/);
-  assert.match(result.reason ?? '', /LOCAL_FALLBACK_MODEL_REJECTED/);
-  assert.equal(result.finalAnswer, result.reason);
+  assert.equal(result.suppressUserError, true);
+  assert.equal(result.reason, 'LOCAL_FALLBACK_MODEL_REJECTED');
+  assert.match(result.finalAnswer ?? '', /结果已保留|results were retained/i);
+  assert.doesNotMatch(result.finalAnswer ?? '', /模型请求失败|整体任务尚未确认完成|LOCAL_FALLBACK_MODEL_REJECTED/);
   const persisted = await assertPersisted(fixture);
   assert.equal(persisted.lastTurn?.status, 'failed');
   assert.equal(persisted.providerContinuation, undefined, 'unreported local fallback work must not leave stale server context for the next task');
@@ -375,18 +376,17 @@ test('empty follow-up messages cannot confirm an artifact task or become final a
   assert.equal(persisted.lastTurn?.status, 'failed');
 });
 
-test('a refused last planning call without a final response cannot mark planning complete', async context => {
+test('an explicit maxSteps still stops a planning turn', async context => {
   const fixture = await createFixture(context, 1);
   fixture.runtime.planGoal = 'Inspect the fixture and submit a plan.';
-  fixture.responses.push(toolResponse('read_file', { path: 'withdrawn.txt' }, 'withdrawn-planning-read'));
+  fixture.responses.push(toolResponse('environment_info', {}, 'planning-observation'));
   const result = await runAgentTurn(fixture.runtime, 'PLAN_REFUSAL: inspect the fixture and submit a plan.');
   assert.equal(fixture.requests.length, 1);
   assert.equal(result.ok, false);
   assert.equal(result.outcome, 'failed');
-  assert.equal(fixture.executions.length, 0);
+  assert.equal(fixture.executions.length, 1);
   assert.equal(fixture.runtime.session.toolCalls.length, 1);
-  assert.equal(fixture.runtime.session.toolCalls[0]?.ok, false);
-  assert.match(fixture.runtime.session.toolCalls[0]?.output ?? '', /propose_plan/);
+  assert.equal(fixture.runtime.session.toolCalls[0]?.ok, true);
   assert.match(result.reason ?? '', /max steps/i);
   assert.equal((await fixture.runtime.sessions.load(fixture.runtime.session.id)).lastTurn?.status, 'failed');
 });

@@ -97,6 +97,16 @@ function paddedRegistry(padding: number): ToolRegistry {
   return registry;
 }
 
+function assertOversizedRegistry(registry: ToolRegistry, padding: number): void {
+  const expectedNames = [
+    ...createDefaultToolRegistry().list().map(tool => tool.name),
+    ...Array.from({ length: padding }, (_, index) => fakeTool(index).name),
+  ];
+  assert.deepEqual(new Set(registry.list().map(tool => tool.name)), new Set(expectedNames),
+    'fixture must contain every current built-in and every synthetic tool');
+  assert.ok(registry.list().length > MAX_PROVIDER_TOOLS, 'fixture must exercise the provider cap');
+}
+
 const toolNames = (registry: ToolRegistry) => registry.list().map((tool) => tool.name);
 
 /**
@@ -270,9 +280,9 @@ test('root-only tools are stripped from the child; spawn_subagent is not', () =>
   );
 });
 
-test('a direct caller (no parent turn) is bounded too: task-board filter and a 523-tool registry', () => {
+test('a direct caller (no parent turn) is bounded too: task-board filter and an oversized registry', () => {
   const registry = paddedRegistry(160);
-  assert.equal(registry.list().length, 523);
+  assertOversizedRegistry(registry, 160);
   // The task-board runtime's filter, made visible as it would be after a turn.
   const boardFilter = (tool: Pick<ToolDefinition, 'name' | 'risk' | 'description'>) => !tool.name.startsWith('fake_');
   const materialized = ToolRegistry.fromTools(registry.list().filter((tool) => boardFilter(tool)));
@@ -528,7 +538,7 @@ test('e2e: a compact parent and its child both send ≤ 205, and the child has n
 
 test('e2e: an oversized registry still sends ≤ 340 from the child', async () => {
   await withRuntime({ toolScope: 'full' }, async (created) => {
-    const registry = paddedRegistry(160); // 523 tools, well over the cap
+    const registry = paddedRegistry(160);
     created.runtime.allTools = registry;
     created.runtime.tools = registry;
     const requests: ProviderRequest[] = [];
@@ -538,7 +548,7 @@ test('e2e: an oversized registry still sends ≤ 340 from the child', async () =
     await runSubAgent({ id: 'big', expert: 'general', goal: 'child work', maxSteps: 1 }, created.runtime, new Map());
     const child = requests.at(-1)!;
 
-    assert.equal(registry.list().length, 523, 'fixture: the registry really is over the cap');
+    assertOversizedRegistry(registry, 160);
     assert.ok(parent.tools.length <= MAX_PROVIDER_TOOLS, `parent sent ${parent.tools.length}`);
     assert.ok(child.tools.length <= MAX_PROVIDER_TOOLS, `child sent ${child.tools.length}`);
     assert.ok(child.tools.length <= parent.tools.length, `child ${child.tools.length} > parent ${parent.tools.length}`);
@@ -558,9 +568,9 @@ test('e2e: the parent toolFilter bounds the child as well', async () => {
   });
 });
 
-test('e2e: a permissive filter plus a 500-tool registry is still sent at ≤ 340', async () => {
+test('e2e: a permissive filter plus an oversized registry is still sent at ≤ 340', async () => {
   await withRuntime({ toolScope: 'full' }, async (created) => {
-    const registry = paddedRegistry(137); // 363 real + 137 synthetic = 500
+    const registry = paddedRegistry(137);
     created.runtime.allTools = registry;
     created.runtime.tools = registry;
     // A filter that keeps everything is the adversarial case: it must not be a
@@ -572,7 +582,7 @@ test('e2e: a permissive filter plus a 500-tool registry is still sent at ≤ 340
     const parent = requests.at(-1)!;
     await runSubAgent({ id: 'cap', expert: 'general', goal: 'child work', maxSteps: 1 }, created.runtime, new Map());
     const child = requests.at(-1)!;
-    assert.equal(registry.list().length, 500);
+    assertOversizedRegistry(registry, 137);
     assert.equal(parent.tools.length, MAX_PROVIDER_TOOLS, 'the root turn caps at 340');
     assert.ok(child.tools.length <= MAX_PROVIDER_TOOLS, `child sent ${child.tools.length}`);
     assert.ok(child.tools.length <= parent.tools.length, `child ${child.tools.length} > parent ${parent.tools.length}`);
@@ -668,7 +678,7 @@ async function reviewRequest(
 
 test('review sub-session: no write/shell/delegating tool, and under the cap', async () => {
   await withRuntime({ toolScope: 'full' }, async (created) => {
-    // 523 工具注册表：审查者的 cap 走的是它自己的 runner 链，与父会话无关。
+    // 超限工具注册表：审查者的 cap 走的是它自己的 runner 链，与父会话无关。
     const registry = paddedRegistry(160);
     const tools = await reviewRequest(created, (runtime) => {
       runtime.allTools = registry;
@@ -676,7 +686,7 @@ test('review sub-session: no write/shell/delegating tool, and under the cap', as
       runtime.resolvedToolScope = undefined;
       runtime.sessionToolScopeFloor = undefined;
     });
-    assert.equal(registry.list().length, 523, 'fixture: the registry really is over the cap');
+    assertOversizedRegistry(registry, 160);
     assert.ok(tools.length <= MAX_PROVIDER_TOOLS, `review sent ${tools.length}`);
 
     // isReadOnlyTool, not risk === 'read': spawn_subagent carries risk 'read'

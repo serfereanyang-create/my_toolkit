@@ -64,6 +64,28 @@ test('OpenAI sends reasoning_effort in the request body when effort is set', asy
   }
 });
 
+test('custom OpenAI-compatible vendor still sends the selected effort when its profile has no native knob', async () => {
+  const originalFetch = globalThis.fetch;
+  let sentBody: Record<string, unknown> = {};
+  globalThis.fetch = async (_url, init) => {
+    sentBody = typeof init?.body === 'string' ? JSON.parse(init.body) : {};
+    return sseResponse([JSON.stringify({ choices: [{ delta: { content: 'hi' } }] })]);
+  };
+  try {
+    const provider = createOpenAIProvider({ apiKey: 'k', baseUrl: 'https://relay.example/v1', model: 'deepseek-v4.1-flash' });
+    await provider.complete({
+      messages: [{ role: 'user', content: 'hi', createdAt: new Date().toISOString() }],
+      tools,
+      workspaceRoot: process.cwd(),
+      reasoningEffort: 'high',
+      customProvider: true,
+    });
+    assert.equal(sentBody.reasoning_effort, 'high');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
 test('OpenAI omits reasoning_effort when effort is off', async () => {
   const originalFetch = globalThis.fetch;
   let sentBody: Record<string, unknown> = {};

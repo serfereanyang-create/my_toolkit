@@ -9,6 +9,7 @@ import { handleSlashCommand } from '../src/cli/commands.js';
 import { runAutomationGoal, runPromptMode } from '../src/cli/repl.js';
 import { loadConfig } from '../src/config/config.js';
 import { createMockProvider } from '../src/providers/mock.js';
+import type { Provider, ProviderRequest } from '../src/providers/types.js';
 import { SessionStore } from '../src/session/store.js';
 import { detectTaskCompletion } from '../src/tasks/completion.js';
 import { planBoardFromGoal, shouldUseTaskBoard } from '../src/tasks/planner.js';
@@ -110,9 +111,65 @@ test('TaskBoardStore load missing board throws', async () => {
 test('shouldUseTaskBoard accepts large multi-step goals and rejects tiny asks', () => {
   assert.equal(shouldUseTaskBoard('实现完整的登录注册流程并补测试'), true);
   assert.equal(shouldUseTaskBoard('分步实现项目任务板：规划、确认、自动执行、失败恢复'), true);
+  assert.equal(shouldUseTaskBoard('创建一个文件'), true);
+  assert.equal(shouldUseTaskBoard('写入 fixture 并回读'), false);
+  assert.equal(shouldUseTaskBoard('读取配置后改正端口号'), true);
   assert.equal(shouldUseTaskBoard('读取 package.json'), false);
   assert.equal(shouldUseTaskBoard('C盘还剩多少空间'), false);
   assert.equal(shouldUseTaskBoard('search disk.ts for quota'), false);
+});
+
+test('short write-read chains execute once without creating a task board', async () => {
+  const workspace = await mkdtemp(join(tmpdir(), 'aicode-short-chain-'));
+  try {
+    const sessionDir = join(workspace, 'sessions');
+    const sessions = new SessionStore(sessionDir);
+    const session = await sessions.create({ provider: 'mock', model: 'fixture', workspaceRoot: workspace });
+    let providerCalls = 0;
+    const provider: Provider = {
+      name: 'mock',
+      model: 'fixture',
+      async complete(request: ProviderRequest) {
+        providerCalls += 1;
+        const toolResults = request.messages.filter((message) => message.role === 'tool');
+        if (toolResults.length === 0) {
+          return { actions: [{ type: 'tool', tool: 'write_file', input: { path: 'short-chain.txt', content: 'SHORT_CHAIN_OK' } }] };
+        }
+        if (toolResults.length === 1) {
+          return { actions: [{ type: 'tool', tool: 'read_file', input: { path: 'short-chain.txt' } }] };
+        }
+        return { actions: [{ type: 'message', content: 'TASK_DONE: short write-read chain completed' }] };
+      },
+    };
+    const runtime: AgentRuntime = {
+      config: {
+        provider: 'mock',
+        model: 'fixture',
+        approval: 'auto',
+        workspaceRoot: workspace,
+        sessionDir,
+        maxSteps: 8,
+        noBanner: true,
+        quiet: true,
+        confirmPlan: false,
+      },
+      provider,
+      tools: createDefaultToolRegistry(),
+      sessions,
+      session,
+      ui: new TerminalUI({ quiet: true, noColor: true }),
+    };
+
+    const result = await runPromptMode(runtime, '写入 fixture 并回读');
+    assert.equal(result.ok, true);
+    assert.equal(providerCalls, 3, 'write, read, then final answer should be one ordinary turn');
+    assert.equal(session.taskRuntime, undefined, 'short work must not create a board pointer');
+    assert.equal((await new TaskBoardStore(workspace).list()).length, 0, 'short work must not persist a task board');
+    const content = await (await import('node:fs/promises')).readFile(join(workspace, 'short-chain.txt'), 'utf8');
+    assert.equal(content, 'SHORT_CHAIN_OK');
+  } finally {
+    await rm(workspace, { recursive: true, force: true });
+  }
 });
 
 test('planBoardFromGoal creates ordered pending draft tasks', () => {

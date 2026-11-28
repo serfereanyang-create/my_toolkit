@@ -73,7 +73,7 @@ async function runOneTurn(config: Partial<AppConfig>, tools = createDefaultToolR
   try {
     // `computerUseActive` is what gates native computer control; a session that
     // was armed via `/computer use` persists that flag on the record.
-    await runAgentTurn(runtime, 'open example.com and read the title');
+    await runAgentTurn(runtime, typeof config.prompt === 'string' ? config.prompt : 'open example.com and read the title');
     return { offers, runtime: runtime as unknown as { computerUseActive?: boolean } };
   } finally {
     await rm(workspace, { recursive: true, force: true });
@@ -112,4 +112,10 @@ test('the native tools are still available when background-only is off', async (
   // asked for.
   const { runtime } = await runOneTurn({ computerAnyApp: true }, createDefaultToolRegistry({ excelAutomation: true }));
   assert.equal(runtime.computerUseActive, true, 'full access + 任意应用 should still wake computer control');
+});
+
+test('background-only still wakes native tools for an explicit local app task', async () => {
+  const { offers, runtime } = await runOneTurn({ backgroundBrowserOnly: true, computerAnyApp: true, prompt: '打开记事本并输入一行文字' }, createDefaultToolRegistry({ excelAutomation: true }));
+  assert.equal(runtime.computerUseActive, true);
+  assert.ok(offers.flat().some((name) => COMPUTER_TOOL_NAMES.has(name)), 'native computer tools should be available for a native app request');
 });

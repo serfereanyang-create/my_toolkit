@@ -52,10 +52,10 @@ export const auditQualityTool = defineTool({
     const { pattern = 'src/**/*.{ts,tsx,js,jsx}', includeTests = false, minSeverity = 'minor' } = args;
     // No process.cwd() fallback: a missing workspace root must surface as an
     // error, not silently audit the CLI install dir instead of the project.
-    if (!context.workspaceRoot) {
+    const workspaceRoot = context.workspaceRoot ?? context.cwd ?? context.raw?.workspaceRoot;
+    if (!workspaceRoot) {
       return { ok: false, output: 'audit_code_quality requires a workspace root in the tool context.' };
     }
-    const workspaceRoot = context.workspaceRoot;
     
     // 查找文件
     const files = globSync(pattern, {
@@ -127,10 +127,10 @@ export const scanSecurityTool = defineTool({
     const { file, pattern, minSeverity = 'low' } = args;
     // No process.cwd() fallback: a missing workspace root must surface as an
     // error, not silently scan the CLI install dir instead of the project.
-    if (!context.workspaceRoot) {
+    const workspaceRoot = context.workspaceRoot ?? context.cwd ?? context.raw?.workspaceRoot;
+    if (!workspaceRoot) {
       return { ok: false, output: 'scan_security requires a workspace root in the tool context.' };
     }
-    const workspaceRoot = context.workspaceRoot;
     
     let files: string[];
     

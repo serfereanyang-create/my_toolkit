@@ -22,6 +22,9 @@ import type { ToolContext } from '../tools/types.js';
 
 /** Every action this path accepts. Anything else is refused, not ignored. */
 export const GUI_TOOL_NAMES = new Set([
+  'computer_background_elements',
+  'computer_background_press',
+  'computer_background_fill',
   'computer_list_windows',
   'computer_elements',
   'computer_press',

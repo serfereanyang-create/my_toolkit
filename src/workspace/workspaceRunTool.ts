@@ -9,6 +9,7 @@ import { discoverWorkspace } from './discover.js';
 import { applyFilter } from './applyFilter.js';
 import { collectScriptsByDir } from './collectScripts.js';
 import { planRun, runAcross, detectPackageManager } from './runner.js';
+import { recordWorkspaceRun } from './runHistory.js';
 
 export const workspaceRunTool: ToolDefinition<{
   script: string;
@@ -102,6 +103,16 @@ export const workspaceRunTool: ToolDefinition<{
       timeoutMs: input.timeoutSec * 1000,
     });
 
+    // Persist every real run so workspace_run_history and workspace_run_diff
+    // can inspect the same execution result the caller just received. Dry-run
+    // intentionally returns above and must not create a fake history entry.
+    const history = await recordWorkspaceRun(context.workspaceRoot, plan, summary, {
+      script: input.script,
+      filter: input.filter,
+      concurrency: input.concurrency,
+      continueOnError: input.continueOnError,
+    });
+
     lines.push(
       `- 成功：${summary.ok}`,
       `- 失败：${summary.failed}`,
@@ -124,7 +135,7 @@ export const workspaceRunTool: ToolDefinition<{
     return {
       ok: failures.length === 0,
       output: lines.join('\n'),
-      data: { plan, summary },
+      data: { plan, summary, history },
     };
   },
 };

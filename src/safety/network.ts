@@ -2,13 +2,21 @@
  * Outbound-network verdicts, shared by the tool gateway and the shell analyser.
  *
  * These lived in policy.ts. They moved here because `commandAnalysis.ts` needs
- * them too (a `curl` inside `run_command` must answer to the same allowlist as
- * `fetch_url`), and policy.ts already imports the analyser — importing back
+ * them too (shell egress must respect configured host restrictions), and
+ * policy.ts already imports the analyser — importing back
  * would be a cycle. policy.ts re-exports them, so existing call sites are
  * unchanged.
  */
 
 export type NetworkVerdict = { ok: boolean; host?: string; reason: string };
+// A capability, not a host pattern. Only trusted read tools consume this by
+// default. Explicit full-access operations can also use the default public
+// network; replacing the list (including with []) removes that authority.
+export const PUBLIC_READ_NETWORK = 'public-read:*';
+export type NetworkEvaluationOptions = {
+  allowPrivateNetwork?: boolean;
+  purpose?: 'read' | 'full-access';
+};
 
 /**
  * Decide whether an outbound request may leave the machine.
@@ -20,7 +28,7 @@ export type NetworkVerdict = { ok: boolean; host?: string; reason: string };
  *      so this blocks the blatant cases without a network round-trip.
  *   3. Host must match the allowlist (exact host or a parent domain suffix).
  */
-export function evaluateNetworkTarget(rawUrl: string, allowlist: string[]): NetworkVerdict {
+export function evaluateNetworkTarget(rawUrl: string, allowlist: string[], options: NetworkEvaluationOptions = {}): NetworkVerdict {
   let url: URL;
   try {
     url = new URL(rawUrl);
@@ -31,8 +39,22 @@ export function evaluateNetworkTarget(rawUrl: string, allowlist: string[]): Netw
     return { ok: false, reason: `unsupported protocol ${url.protocol}` };
   }
   const host = url.hostname.toLowerCase();
-  if (isBlockedNetworkHost(host)) {
+  const privateTarget = isBlockedNetworkHost(host);
+  if (privateTarget && isAlwaysBlockedPrivateHost(host)) {
     return { ok: false, host, reason: 'target resolves to a private or loopback address (SSRF blocked)' };
+  }
+  if (privateTarget && !options.allowPrivateNetwork) {
+    return { ok: false, host, reason: 'target resolves to a private or loopback address (SSRF blocked)' };
+  }
+  // Fully approved shell commands may intentionally talk to a local dev
+  // server, emulator, proxy, or LAN service. Keep direct network tools behind
+  // the normal SSRF gate; this escape is only passed by the approval policy for
+  // an explicitly selected full-access shell command.
+  if (privateTarget && options.allowPrivateNetwork) {
+    return { ok: true, host, reason: 'private or loopback target allowed by full-access shell mode' };
+  }
+  if (options.purpose && allowlist.some((entry) => entry.trim().toLowerCase() === PUBLIC_READ_NETWORK)) {
+    return { ok: true, host, reason: `public target allowed for ${options.purpose}` };
   }
   if (!hostMatchesAllowlist(host, allowlist)) {
     // Say how to fix it, not just what failed: the bare "host is not in the
@@ -44,6 +66,18 @@ export function evaluateNetworkTarget(rawUrl: string, allowlist: string[]): Netw
     };
   }
   return { ok: true, host, reason: 'host is in the network allowlist' };
+}
+
+/** Cloud metadata/link-local and reserved targets stay blocked in full access. */
+function isAlwaysBlockedPrivateHost(host: string): boolean {
+  const bare = host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host;
+  if (bare === '169.254.169.254' || /^169\.254\./.test(bare)) return true;
+  if (bare === '0.0.0.0' || bare === '::') return true;
+  if (/^ff[0-9a-f]{0,2}:/i.test(bare)) return true;
+  const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(bare);
+  if (!v4) return false;
+  const [a, b] = v4.slice(1).map(Number);
+  return a >= 224 || (a === 198 && (b === 18 || b === 19));
 }
 
 /**
@@ -92,6 +126,7 @@ export function hostMatchesAllowlist(host: string, allowlist: string[]): boolean
   for (const raw of allowlist) {
     const entry = raw.trim().toLowerCase().replace(/^\./, '');
     if (!entry) continue;
+    if (entry === '*') return true;
     if (host === entry || host.endsWith(`.${entry}`)) return true;
   }
   return false;

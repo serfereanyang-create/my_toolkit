@@ -146,7 +146,7 @@ test('chat parses tool_calls from a JSON body for a stream request', async () =>
   const result = await withFetch(async () => json({
     choices: [{ message: { content: null, tool_calls: [{ id: 'c1', function: { name: 'read_file', arguments: '{"path":"a.txt"}' } }] } }],
   }, 'text/plain'), () => createOpenAIProvider({ apiKey: 'k', baseUrl: 'https://relay.test/v1', model: 'm' }).complete(base));
-  assert.deepEqual(result.actions, [{ type: 'tool', tool: 'read_file', input: { path: 'a.txt' } }]);
+  assert.deepEqual(result.actions, [{ type: 'tool', tool: 'read_file', input: { path: 'a.txt' }, callId: 'c1' }]);
 });
 
 test('chat reports a non-JSON gateway page instead of a fabricated empty answer', async () => {
@@ -306,7 +306,7 @@ test('chat accumulates a tool call whose JSON is split across byte-sized chunks'
   ].join('\n');
   const result = await withFetch(async () => byteStream(stream, 1), () =>
     createOpenAIProvider({ apiKey: 'k', baseUrl: 'https://wire.test/v1', model: 'm' }).complete(base));
-  assert.deepEqual(result.actions, [{ type: 'tool', tool: 'read_file', input: { path: 'a.txt' } }]);
+  assert.deepEqual(result.actions, [{ type: 'tool', tool: 'read_file', input: { path: 'a.txt' }, callId: 'c1' }]);
 });
 
 // ---------------------------------------------------------------------------

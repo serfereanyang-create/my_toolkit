@@ -2,6 +2,7 @@ import { writeFile } from 'node:fs/promises';
 import { pathScopeFor, resolveWorkspacePath } from '../safety/policy.js';
 import { explainNetworkFailure, netFetch } from '../utils/net.js';
 import type { ToolDefinition } from './types.js';
+import { throwIfAborted } from '../utils/cancellation.js';
 
 /**
  * Network tools (fetch_url, download_file, http_post, parse_url, extract_page_links).
@@ -37,14 +38,16 @@ export const fetchUrlTool: ToolDefinition<{ url: string }> = {
     if (typeof record.url !== 'string' || record.url.trim() === '') throw new Error('url is required');
     return { url: record.url.trim() };
   },
-  async execute(input) {
+  async execute(input, context) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
+    const signal = context.signal ? AbortSignal.any([context.signal, controller.signal]) : controller.signal;
     try {
+      throwIfAborted(signal);
       const response = await netFetch(input.url, {
         method: 'GET',
         redirect: 'manual',
-        signal: controller.signal,
+        signal,
         headers: { accept: 'text/html,application/xhtml+xml,application/json;q=0.9,text/plain;q=0.8,*/*;q=0.5' },
       });
 
@@ -94,6 +97,9 @@ export const fetchUrlTool: ToolDefinition<{ url: string }> = {
         },
       };
     } catch (error) {
+      if (context.signal?.aborted) {
+        return { ok: false, output: `Request cancelled: ${input.url}`, outcome: 'cancelled', data: { url: input.url, cancelled: true } };
+      }
       const aborted = error instanceof Error && error.name === 'AbortError';
       return {
         ok: false,
@@ -228,12 +234,14 @@ export const downloadFileTool: ToolDefinition<{
   async execute(input, context) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
+    const signal = context.signal ? AbortSignal.any([context.signal, controller.signal]) : controller.signal;
     
     try {
+      throwIfAborted(signal);
       const response = await netFetch(input.url, {
         method: 'GET',
         redirect: 'manual',
-        signal: controller.signal,
+        signal,
       });
 
       if (response.status >= 300 && response.status < 400) {
@@ -255,8 +263,10 @@ export const downloadFileTool: ToolDefinition<{
       }
 
       const buffer = await readCappedBinary(response, input.maxBytes);
+      throwIfAborted(signal);
       const targetPath = resolveWorkspacePath(context.workspaceRoot, input.to, pathScopeFor(context.approval));
       const checkpoint = await context.checkpoints?.beforeWrite(targetPath);
+      throwIfAborted(signal);
       
       await writeFile(targetPath, buffer);
       await context.checkpoints?.confirm(checkpoint);
@@ -272,6 +282,9 @@ export const downloadFileTool: ToolDefinition<{
         },
       };
     } catch (error) {
+      if (context.signal?.aborted) {
+        return { ok: false, output: `Download cancelled: ${input.url}`, outcome: 'cancelled', data: { url: input.url, cancelled: true } };
+      }
       const aborted = error instanceof Error && error.name === 'AbortError';
       return {
         ok: false,
@@ -312,15 +325,17 @@ export const httpPostTool: ToolDefinition<{
       contentType,
     };
   },
-  async execute(input) {
+  async execute(input, context) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
+    const signal = context.signal ? AbortSignal.any([context.signal, controller.signal]) : controller.signal;
     
     try {
+      throwIfAborted(signal);
       const response = await netFetch(input.url, {
         method: 'POST',
         redirect: 'manual',
-        signal: controller.signal,
+        signal,
         headers: {
           'content-type': input.contentType,
         },
@@ -362,6 +377,9 @@ export const httpPostTool: ToolDefinition<{
         },
       };
     } catch (error) {
+      if (context.signal?.aborted) {
+        return { ok: false, output: `POST cancelled: ${input.url}`, outcome: 'cancelled', data: { url: input.url, cancelled: true } };
+      }
       const aborted = error instanceof Error && error.name === 'AbortError';
       return {
         ok: false,

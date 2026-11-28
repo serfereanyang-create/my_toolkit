@@ -232,13 +232,47 @@ while ($true) {
 
   $script = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($request.script))
   if ($request.cwd) { Set-Location -LiteralPath $request.cwd }
+  $previousEnvironment = @{}
+  $requestedEnvironment = $request.env
+  if ($request.envFile) {
+    try {
+      $encodedEnvironment = Get-Content -Raw -LiteralPath $request.envFile
+      $requestedEnvironment = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($encodedEnvironment)) | ConvertFrom-Json
+    } catch {
+      [Console]::Out.WriteLine('{"type":"error","message":"bad environment"}')
+      [Console]::Out.Flush()
+      continue
+    }
+  }
+  elseif ($request.env -is [string]) {
+    try {
+      $requestedEnvironment = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String([string]$request.env)) | ConvertFrom-Json
+    } catch {
+      [Console]::Out.WriteLine('{"type":"error","message":"bad environment"}')
+      [Console]::Out.Flush()
+      continue
+    }
+  }
+  if ($requestedEnvironment) {
+    foreach ($property in $requestedEnvironment.psobject.Properties) {
+      $name = [string]$property.Name
+      $previousEnvironment[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
+      [Environment]::SetEnvironmentVariable($name, [string]$property.Value, 'Process')
+    }
+  }
   try {
     $process = Start-Process -FilePath $env:ComSpec -ArgumentList @('/d', '/s', '/c', $script) -NoNewWindow -PassThru -RedirectStandardOutput $request.out -RedirectStandardError $request.err
   } catch {
+    foreach ($name in $previousEnvironment.Keys) {
+      [Environment]::SetEnvironmentVariable($name, $previousEnvironment[$name], 'Process')
+    }
     $message = $_.Exception.Message.Replace('"', '')
     [Console]::Out.WriteLine('{"type":"done","id":"' + $request.id + '","code":-1,"error":"' + $message + '"}')
     [Console]::Out.Flush()
     continue
+  }
+  foreach ($name in $previousEnvironment.Keys) {
+    [Environment]::SetEnvironmentVariable($name, $previousEnvironment[$name], 'Process')
   }
   [Console]::Out.WriteLine('{"type":"started","id":"' + $request.id + '","pid":' + $process.Id + '}')
   [Console]::Out.Flush()
@@ -269,7 +303,7 @@ function sweepStaleOutputs(dir: string) {
   sweptTempFiles = true;
   try {
     for (const entry of readdirSync(dir)) {
-      if (!/^cmd-.*\.(out|err)$/.test(entry)) continue;
+      if (!/^cmd-.*\.(out|err|env\.json)$/.test(entry)) continue;
       const file = join(dir, entry);
       const age = Date.now() - statSync(file).mtimeMs;
       if (age > 6 * 60 * 60 * 1000) rmSync(file, { force: true });
@@ -473,10 +507,25 @@ export async function runWithResourceLimits(options: LimitedRunOptions): Promise
   mkdirSync(workDir, { recursive: true });
   const outFile = join(workDir, `${id}.out`);
   const errFile = join(workDir, `${id}.err`);
+  const envFile = join(workDir, `${id}.env.json`);
   const cleanup = () => {
     try { rmSync(outFile, { force: true }); } catch { /* ignore */ }
     try { rmSync(errFile, { force: true }); } catch { /* ignore */ }
+    try { rmSync(envFile, { force: true }); } catch { /* ignore */ }
   };
+
+  const environment: Record<string, string> = {};
+  const environmentKeys = new Map<string, string>();
+  for (const [key, value] of Object.entries(options.env)) {
+    if (typeof value !== 'string') continue;
+    const folded = key.toLowerCase();
+    const previous = environmentKeys.get(folded);
+    if (previous) delete environment[previous];
+    environmentKeys.set(folded, key);
+    environment[key] = value;
+  }
+  const encodedEnvironment = Buffer.from(JSON.stringify(environment), 'utf8').toString('base64');
+  writeFileSync(envFile, encodedEnvironment, 'utf8');
 
   const request = JSON.stringify({
     id,
@@ -484,6 +533,7 @@ export async function runWithResourceLimits(options: LimitedRunOptions): Promise
     cwd: options.cwd,
     out: outFile,
     err: errFile,
+    envFile,
   });
 
   let childPid: number | undefined;

@@ -24,7 +24,7 @@ export const BACKGROUND_BROWSER_STRATEGY =
   + 'or save it with background_browser_download, which writes into the workspace downloads/ directory; the returned path can then be read with '
   + 'pdf_to_text, read_file, html_to_text or extract_zip. Downloading first and analysing the local copy is more reliable than re-fetching the page. '
   + 'There is no arbitrary JavaScript/eval tool. Never pass scripts, shell commands, native GUI coordinates, or secrets as selectors. '
-  + 'When background-only mode is enabled, never fall back to computer_* tools or native GUI automation; explain unsupported native-app tasks instead. '
+  + 'When background-only mode is enabled, never fall back to foreground computer_* input. Supported native accessibility controls use background_native_* tools; explain unsupported native-app tasks instead. '
   + 'Close the hidden page when finished. Network and workspace policies still apply.';
 
 export type BackgroundBrowserOpenInput = { url?: string; path?: string; width?: number; height?: number };
@@ -91,7 +91,7 @@ export function createBackgroundBrowserTools(invoke: HostToolInvoker): ToolDefin
       return result;
     },
     async execute(input, context) {
-      const blocked = openPolicyFailure(input, context);
+      const blocked = openPolicyFailure(input, context, open.name);
       if (blocked) return { ok: false, output: blocked };
       // Ask/plan already confirmed once through the registry's write gate. Do
       // not prompt a second time; the exact gate above is still hard enforced.
@@ -111,7 +111,7 @@ export function createBackgroundBrowserTools(invoke: HostToolInvoker): ToolDefin
       return { browserId: browserId(obj), url: httpUrl(obj.url) };
     },
     async execute(input, context) {
-      const blocked = openPolicyFailure({ url: input.url }, context);
+      const blocked = openPolicyFailure({ url: input.url }, context, navigate.name);
       if (blocked) return { ok: false, output: blocked };
       return run(navigate.name, input);
     },
@@ -210,11 +210,14 @@ export function createBackgroundBrowserTools(invoke: HostToolInvoker): ToolDefin
         // The download passes the same network gate as any other outbound
         // request; `download_file`'s workspace policy does not apply because the
         // host writes into its own downloads/ directory.
-        const verdict = evaluateNetworkTarget(input.url, context.networkAllowlist ?? []);
+        const verdict = evaluateNetworkTarget(input.url, context.networkAllowlist ?? [], {
+          purpose: context.approval === 'auto' ? 'full-access' : undefined,
+        });
         if (!verdict.ok) return { ok: false, output: `后台浏览器下载被策略拒绝：${verdict.reason}` };
         const decision = decideApproval({
           mode: context.approval,
           risk: 'network',
+          toolName: download.name,
           workspaceRoot: context.workspaceRoot,
           url: input.url,
           networkAllowlist: context.networkAllowlist,
@@ -271,11 +274,11 @@ export function backgroundBrowserDownloadApprovalMessage(input: Record<string, u
   return `后台浏览器将下载文件到工作区 downloads/ 目录：${source}\n文件内容来自外部网站，可能携带任意字节；下载后仅作为数据处理，不会自动执行。是否允许？`;
 }
 
-function openPolicyFailure(input: BackgroundBrowserOpenInput, context: ToolContext): string | undefined {
+function openPolicyFailure(input: BackgroundBrowserOpenInput, context: ToolContext, toolName: string): string | undefined {
   if (input.url) {
     // decideApproval's plan branch prompts before its network check. Enforce
     // the hard network boundary independently even after a plan-mode approval.
-    const verdict = evaluateNetworkTarget(input.url, context.networkAllowlist ?? []);
+    const verdict = evaluateNetworkTarget(input.url, context.networkAllowlist ?? [], { purpose: 'read' });
     if (!verdict.ok) return `后台浏览器网络请求被策略拒绝：${verdict.reason}`;
   } else if (input.path) {
     // Hidden local pages are always workspace-confined, including full access.
@@ -286,6 +289,7 @@ function openPolicyFailure(input: BackgroundBrowserOpenInput, context: ToolConte
   const decision = decideApproval({
     mode: context.approval,
     risk: input.url ? 'network' : 'write',
+    toolName,
     workspaceRoot: context.workspaceRoot,
     targetPath: input.path,
     url: input.url,

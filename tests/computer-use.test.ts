@@ -8,7 +8,7 @@ import type { AppConfig } from '../src/config/types.js';
 import { createMockProvider } from '../src/providers/mock.js';
 import { SessionStore } from '../src/session/store.js';
 import { createDefaultToolRegistry } from '../src/tools/index.js';
-import { computerUseShouldWake, COMPUTER_TOOL_NAMES } from '../src/tools/computer.js';
+import { computerUseShouldWake, COMPUTER_TOOL_NAMES, promptNeedsComputerUse } from '../src/tools/computer.js';
 import { decideApproval } from '../src/safety/policy.js';
 import { toToolAwareMessages, toAnthropicAwareMessages } from '../src/providers/protocol.js';
 import { stripHistoricalImages } from '../src/agent/contextBudget.js';
@@ -52,6 +52,16 @@ test('computerUseShouldWake: full access + any-app auto-wakes', () => {
   assert.equal(computerUseShouldWake({ platform: 'win32', approval: 'auto', computerAnyApp: true }), true);
   assert.equal(computerUseShouldWake({ platform: 'win32', approval: 'auto', computerAnyApp: false }), false);
   assert.equal(computerUseShouldWake({ platform: 'win32', approval: 'ask', computerAnyApp: true }), false);
+});
+
+test('computerUseShouldWake: explicit GUI task wakes tools without any-app mode', () => {
+  assert.equal(computerUseShouldWake({ platform: 'win32', approval: 'ask', computerAnyApp: false, taskNeedsComputer: true }), true);
+});
+
+test('promptNeedsComputerUse recognizes local software and desktop actions', () => {
+  assert.equal(promptNeedsComputerUse('打开记事本，输入这段文字并截图'), true);
+  assert.equal(promptNeedsComputerUse('在 Excel 里打开这个表格'), true);
+  assert.equal(promptNeedsComputerUse('修复 src/app.ts 的按钮逻辑'), false);
 });
 
 test('computerUseShouldWake: never on non-Windows', () => {
@@ -190,7 +200,8 @@ test('computer tools validate inputs strictly', async () => {
     assert.deepEqual(fixture.tools.get('computer_press')!.validate({ window: '记事本', index: 0 }), { window: '记事本', index: 0, expected: undefined, double: false });
     // Wake injection registers the full set: the background single-window
     // capture plus drag, which is the only way to operate a canvas.
-    assert.equal(COMPUTER_TOOL_NAMES.size, 14);
+    assert.equal(COMPUTER_TOOL_NAMES.size, 17);
+    for (const name of ['computer_background_elements', 'computer_background_press', 'computer_background_fill']) assert.ok(COMPUTER_TOOL_NAMES.has(name));
   } finally {
     await fixture.cleanup();
   }

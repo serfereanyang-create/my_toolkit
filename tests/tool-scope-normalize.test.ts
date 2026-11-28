@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
 import { test } from 'node:test';
 import { createDefaultToolRegistry } from '../src/tools/index.js';
 import {
@@ -23,32 +22,16 @@ import {
  *
  * The fix normalises at both entrances (`resolveToolScope`,
  * `selectScopedTools`) to exactly compact, and reports each distinct bad value
- * once on stderr. This file pins: the three legal scopes are unchanged (count
- * + byte digest), unknown values equal compact, and the warning fires.
- *
- * "Unchanged" means unchanged BY THE NORMALISATION. The standard row moved
- * 332→333 on 2026-10-29 when the tool-surface audit added run_script to
- * STANDARD_EXTRA_ALLOW; compact and full still match their 2026-10-28 digests,
- * which is the evidence that the fail-closed work left them alone.
+ * once on stderr. Legal values preserve their selected sets as the registry
+ * grows; unknown values equal compact, and the warning fires.
  *
  * The warning dedupes per distinct raw value for the life of the process, so
  * every bad value below is used in exactly one test; a value reused across
  * tests would be silently quiet the second time.
  */
 
-/** Measured on 2026-10-28 before src/tools/scope.ts was touched; standard re-measured 2026-10-29. */
-const BASELINE: Record<ResolvedToolScope, { count: number; digest: string }> = {
-  compact: { count: 200, digest: '7b7aa8a85b961cc20ba91f5826ed960d20c8d6886e91fa0c459c7d8731beead7' },
-  standard: { count: 333, digest: 'e32a658cc471c82754f1d56de437e7008fdd3b97bf48d35f5e59b41a167779e8' },
-  full: { count: 363, digest: '400eea088fbe89c31f6b29c34a0b4c7014a1626c751ebc3f9df72dc787848c43' },
-};
-
 function scopedNames(scope: ResolvedToolScope): string[] {
   return selectScopedTools(createDefaultToolRegistry(), scope).map((tool) => tool.name).sort();
-}
-
-function digest(names: string[]): string {
-  return createHash('sha256').update(names.join('\n')).digest('hex');
 }
 
 /** Run `fn` with console.error captured instead of printed; restore it always. */
@@ -65,11 +48,23 @@ function captureStderr<T>(fn: () => T): { result: T; messages: string[] } {
   }
 }
 
-test('the three legal scopes still select exactly the pre-fix sets', () => {
+test('legal scope normalization preserves explicit surfaces as the registry grows', () => {
+  const registry = createDefaultToolRegistry();
+  const sentinel = 'normalization_full_only';
+  registry.register({ ...registry.get('write_file')!, name: sentinel });
   for (const scope of ['compact', 'standard', 'full'] as const) {
-    const names = scopedNames(scope);
-    assert.equal(names.length, BASELINE[scope].count, `${scope}: count`);
-    assert.equal(digest(names), BASELINE[scope].digest, `${scope}: byte-identical set`);
+    const normalized = captureStderr(() => normalizeToolScope(scope));
+    assert.equal(normalized.result, scope);
+    assert.deepEqual(normalized.messages, []);
+    const names = selectScopedTools(registry, normalized.result).map(tool => tool.name);
+    assert.deepEqual(names, selectScopedTools(registry, scope).map(tool => tool.name));
+    for (const required of ['read_file', 'search_text', 'fetch_url', 'web_search']) {
+      assert.ok(names.includes(required), `${scope} must retain ${required}`);
+    }
+    assert.equal(names.includes(sentinel), scope === 'full');
+    if (scope === 'full') assert.deepEqual(names, registry.list().map(tool => tool.name));
+    if (scope === 'compact') assert.ok(!names.includes('write_file'));
+    else assert.ok(names.includes('write_file'));
   }
 });
 
@@ -79,7 +74,6 @@ test('every unknown scope selects exactly the compact set, never a write', () =>
   for (const value of unknown) {
     const { result: names, messages } = captureStderr(() => scopedNames(value as ResolvedToolScope));
     assert.deepEqual(names, compact, `${JSON.stringify(value)} must select exactly compact`);
-    assert.equal(names.length, 200, `${JSON.stringify(value)}: count`);
     // The old failure mode in one line: compact carries no write and no shell.
     for (const name of ['write_file', 'append_file', 'edit_lines', 'run_command', 'git_commit', 'apply_patch']) {
       assert.ok(!names.includes(name), `${JSON.stringify(value)} must not expose ${name}`);

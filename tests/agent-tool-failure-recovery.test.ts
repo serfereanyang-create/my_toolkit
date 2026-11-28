@@ -45,7 +45,7 @@ function failingTool(name: string, message: string, ok = false): ToolDefinition<
   };
 }
 
-async function makeRuntime(root: string, provider: Provider, tool: ToolDefinition<Record<string, never>>) {
+async function makeRuntime<T>(root: string, provider: Provider, tool: ToolDefinition<T>) {
   const sessions = new SessionStore(join(root, 'sessions'));
   const session = await sessions.create({ provider: 'openai', model: 'test-model', workspaceRoot: root });
   const runtime: AgentRuntime = {
@@ -275,6 +275,42 @@ test('a block is recoverable when the model switches to a dedicated tool', async
     assert.equal(result.ok, true, JSON.stringify(result.reason ?? ''));
     const toolsCalled = session.toolCalls.map((call) => `${call.tool}:${call.ok}`);
     assert.deepEqual(toolsCalled, ['run_command:false', 'read_file:true']);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('the same failed tool input is blocked instead of executing repeatedly', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'aicode-recover-repeat-'));
+  let providerCalls = 0;
+  let executions = 0;
+  const provider: Provider = {
+    name: 'openai',
+    model: 'test-model',
+    async complete() {
+      providerCalls += 1;
+      if (providerCalls <= 2) return { actions: [{ type: 'tool', tool: 'fails_repeat', input: { path: 'missing.md' }, callId: `repeat-${providerCalls}` }] };
+      return { actions: [{ type: 'message', content: 'Changed route after the repeated failure was blocked.' }] };
+    },
+  };
+  const tool: ToolDefinition<Record<string, unknown>> = {
+    name: 'fails_repeat',
+    description: 'repeat fixture',
+    inputHint: '{"path":"string"}',
+    risk: 'read',
+    validate: (input) => (input ?? {}) as Record<string, unknown>,
+    async execute() {
+      executions += 1;
+      return { ok: false, output: 'HTTP 403 Forbidden for https://example.test/missing' };
+    },
+  };
+  try {
+    const runtime = await makeRuntime(root, provider, tool);
+    const result = await runAgentTurn(runtime, 'find the missing source');
+    assert.equal(result.ok, true);
+    assert.equal(providerCalls, 3);
+    assert.equal(executions, 1, 'the identical failed tool input must not execute twice');
+    assert.match(runtime.session.toolCalls[1]?.output ?? '', /重复失败调用|Repeated failed call blocked/);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

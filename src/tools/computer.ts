@@ -18,6 +18,7 @@ import { extname, isAbsolute, join, relative, resolve } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { promisify } from 'node:util';
 import type { ToolDefinition, ToolContext, ToolResult } from './types.js';
+import { createNativeBackgroundTools } from './nativeBackground.js';
 import {
   describeDrift,
   loadCapture,
@@ -30,6 +31,9 @@ import {
 const execFileAsync = promisify(execFile);
 
 export const COMPUTER_TOOL_NAMES = new Set([
+  'computer_background_elements',
+  'computer_background_press',
+  'computer_background_fill',
   'computer_elements',
   'computer_press',
   'computer_screenshot',
@@ -57,16 +61,36 @@ export function computerUseShouldWake(options: {
   approval?: string;
   computerAnyApp?: boolean;
   sessionArmed?: boolean;
+  taskNeedsComputer?: boolean;
 }): boolean {
   if ((options.platform ?? process.platform) !== 'win32') return false;
   if (options.sessionArmed === true) return true;
+  if (options.taskNeedsComputer === true) return true;
   return options.approval === 'auto' && options.computerAnyApp === true;
+}
+
+/**
+ * Detect requests that require a real Windows surface. This is deliberately
+ * conservative about ordinary coding prompts and broad about explicit GUI
+ * verbs/software names: the injected tools still pass the normal approval
+ * policy, so waking the capability does not grant a write or input action.
+ */
+export function promptNeedsComputerUse(prompt: string): boolean {
+  const text = prompt.toLowerCase();
+  return /(?:电脑|桌面|窗口|软件|应用|程序|终端|命令提示符|鼠标|键盘|点击|双击|拖动|输入到|打开(?:一下)?|启动|关闭窗口|截图|屏幕|操控|控制|记事本|浏览器|word|excel|powerpoint|ppt|播放器|notepad|powershell|cmd\.exe|chrome|edge|visual studio|code\.exe|\.exe\b|\.lnk\b|computer|desktop|terminal|shell|window|mouse|keyboard|click|launch|open\s+(?:the\s+)?(?:app|browser|notepad|word|excel|terminal)|type\s+into|screenshot|screen)/i.test(text);
+}
+
+/** Background app/browser requests should stay on the hidden surface. */
+export function promptNeedsForegroundComputerUse(prompt: string): boolean {
+  const text = prompt.toLowerCase();
+  if (/(?:hidden|background|offscreen|electron|内嵌|后台|隐藏|侧边栏|内置应用)/i.test(text)) return false;
+  return promptNeedsComputerUse(prompt);
 }
 
 export type ComputerImagePayload = { mediaType: string; data: string; path: string };
 
 export const COMPUTER_USE_STRATEGY =
-  'Computer control is active. Work in an observe-act-verify loop: look at the app, plan exactly one action, execute it (computer_click / computer_type / computer_key / computer_scroll / computer_press / computer_drag), then look again to verify the effect before continuing. '
+  'Computer control is active. For an unfamiliar application, call discover_application first to inspect local processes, window titles, executable paths and PATH commands; if it finds nothing, research official usage with web_search/fetch_url before choosing a route. Work in an observe-act-verify loop: look at the app, plan exactly one action, execute it (computer_click / computer_type / computer_key / computer_scroll / computer_press / computer_drag), then look again to verify the effect before continuing. '
   // The default observation is the window, not the monitor. A desktop grab
   // always returns whatever the person is currently looking at, so "check the
   // status bar" turned into "send me their screen"; a window capture is the
@@ -2030,6 +2054,7 @@ export const computerActivateTool: ToolDefinition<ActivateInput> = {
 
 export function createComputerTools(): ToolDefinition[] {
   return [
+    ...createNativeBackgroundTools(),
     computerElementsTool,
     computerPressTool,
     computerScreenshotTool,

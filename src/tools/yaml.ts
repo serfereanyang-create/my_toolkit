@@ -365,14 +365,15 @@ export const yamlQueryTool: ToolDefinition<{
     
     try {
       const parsed = parseYaml(yamlText);
-      const value = getByPath(parsed, input.query);
+      const found = getByPath(parsed, input.query);
       
-      if (value === undefined) {
+      if (!found.ok) {
         return {
           ok: false,
-          output: `Query path "${input.query}" not found in ${source}`,
+          output: `Query path "${input.query}" not found in ${source}: ${found.reason}`,
         };
       }
+      const value = found.value;
       
       const valueStr = typeof value === 'object' ? JSON.stringify(value, null, 2) : String(value);
       

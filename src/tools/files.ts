@@ -1,6 +1,7 @@
 import { inflateRawSync } from 'node:zlib';
-import { mkdir, readFile, readdir, realpath, stat, writeFile } from 'node:fs/promises';
+import { mkdir, open, readFile, readdir, realpath, stat, writeFile } from 'node:fs/promises';
 import { dirname, extname, join, relative } from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
 import { pathScopeFor, resolveReadablePath, resolveWorkspacePath } from '../safety/policy.js';
 import { isCredentialPath } from '../safety/commandAnalysis.js';
 import { lineDiff } from './lineDiff.js';
@@ -76,14 +77,16 @@ export const readFileTool: ToolDefinition<{ path: string; maxBytes: number }> = 
     };
   },
   async execute(input, context) {
-    const target = resolveReadablePath(context.workspaceRoot, input.path, pathScopeFor(context.approval));
+    // Agent reads are globally readable; write scope remains governed by the
+    // approval mode. Credential stores are still rejected by the resolver.
+    const target = resolveReadablePath(context.workspaceRoot, input.path, 'unrestricted');
     // Resolve links after the lexical fence and re-run the same allowlist on
     // the real path: a junction inside the workspace must not read outside it.
     let openTarget = target;
     try {
       const real = await realpath(target);
       if (real !== target) {
-        resolveReadablePath(context.workspaceRoot, real, pathScopeFor(context.approval));
+        resolveReadablePath(context.workspaceRoot, real, 'unrestricted');
         openTarget = real;
       }
     } catch (error) {
@@ -91,27 +94,60 @@ export const readFileTool: ToolDefinition<{ path: string; maxBytes: number }> = 
     }
     if (extname(openTarget).toLowerCase() === '.docx') {
       const extracted = await extractDocxText(openTarget);
-      const sliced = extracted.slice(0, input.maxBytes);
+      const sliced = truncateUtf8(extracted, input.maxBytes);
       return {
         ok: true,
-        output: sliced || '(empty document)',
+        output: extracted ? sliced : '(empty document)',
         data: { path: target, kind: 'docx', bytesRead: Buffer.byteLength(sliced) },
       };
     }
 
-    const buffer = await readFile(openTarget);
-    if (looksBinary(buffer) && !isProbablyUtf8Text(buffer)) {
+    const { buffer, size } = await readFilePrefix(openTarget, input.maxBytes);
+    // A bounded read may stop inside a UTF-8 sequence. Only flush incomplete
+    // sequences as replacement characters when we actually reached EOF.
+    const content = buffer.length < size ? new StringDecoder('utf8').write(buffer) : buffer.toString('utf8');
+    if (looksBinary(buffer) && content.includes('\uFFFD') && buffer.length >= 4) {
       return {
         ok: false,
-        output: `File looks binary (${target}). Supported binary extract: .docx. Size=${buffer.byteLength} bytes.`,
-        data: { path: target, kind: 'binary', bytes: buffer.byteLength },
+        output: `File looks binary (${target}). Supported binary extract: .docx. Size=${size} bytes.`,
+        data: { path: target, kind: 'binary', bytes: size },
       };
     }
-    const content = buffer.toString('utf8');
-    const sliced = content.slice(0, input.maxBytes);
+    const sliced = truncateUtf8(content, input.maxBytes);
     return { ok: true, output: sliced, data: { path: target, bytesRead: Buffer.byteLength(sliced) } };
   },
 };
+
+async function readFilePrefix(filePath: string, maxBytes: number): Promise<{ buffer: Buffer; size: number }> {
+  const file = await open(filePath, 'r');
+  try {
+    const { size } = await file.stat();
+    // Keep the existing 8 KB binary sample and at most three lookahead bytes
+    // to complete a UTF-8 code point at the requested output boundary.
+    const buffer = Buffer.alloc(Math.max(maxBytes, 8000) + 3);
+    let offset = 0;
+    while (offset < buffer.length) {
+      const { bytesRead } = await file.read(buffer, offset, buffer.length - offset, offset);
+      if (bytesRead === 0) break;
+      offset += bytesRead;
+    }
+    return { buffer: buffer.subarray(0, offset), size };
+  } finally {
+    await file.close();
+  }
+}
+
+function truncateUtf8(text: string, maxBytes: number): string {
+  let bytes = 0;
+  let end = 0;
+  for (const character of text) {
+    const length = Buffer.byteLength(character, 'utf8');
+    if (bytes + length > maxBytes) break;
+    bytes += length;
+    end += character.length;
+  }
+  return text.slice(0, end);
+}
 
 export const writeFileTool: ToolDefinition<{ path: string; content: string }> = {
   name: 'write_file',
@@ -186,15 +222,6 @@ function looksBinary(buffer: Buffer) {
     if (byte < 7 || (byte > 13 && byte < 32)) weird += 1;
   }
   return sample.length > 0 && weird / sample.length > 0.3;
-}
-
-function isProbablyUtf8Text(buffer: Buffer) {
-  try {
-    const text = buffer.toString('utf8');
-    return !text.includes('\uFFFD') || buffer.length < 4;
-  } catch {
-    return false;
-  }
 }
 
 /** Minimal ZIP local-file scan + inflate to pull word/document.xml text from .docx */

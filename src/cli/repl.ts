@@ -107,13 +107,25 @@ export async function runPromptMode(runtime: AgentRuntime, prompt: string): Prom
     return runGuardedAgentTurn(runtime, goal);
   }
   if (prompt.startsWith('/')) {
-    const result = await handleSlashCommand({ line: prompt, ...runtime });
+    // A command handler that throws is a failed command, not a failed session:
+    // `/read missing.txt` used to escape runPromptMode and end the process.
+    let result: string;
+    try {
+      result = await handleSlashCommand({ line: prompt, ...runtime });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      // Reported by the caller from `reason` (ui.final in one-shot mode, the
+      // turn_done event on the desktop), so it is not printed twice here.
+      return { ok: false, session: runtime.session, reason: message };
+    }
     if (prompt === '/beginner' || prompt === '/beginner on' || prompt === '/beginner 开启' || prompt === '/beginner off' || prompt === '/beginner 关闭') {
       runtime.locale = runtime.config.locale;
       runtime.toolScope = runtime.config.toolScope ?? 'auto';
       runtime.reasoningEffort = runtime.config.reasoningEffort;
       runtime.sessionToolScopeFloor = undefined;
       runtime.resolvedToolScope = undefined;
+      delete runtime.session.toolScopeFloor;
+      await runtime.sessions.save(runtime.session);
     }
     if (result !== '__EXIT__') runtime.ui.info(result);
     if ((prompt === '/plan' || prompt.startsWith('/plan ')) && runtime.session.taskRuntime?.boardId) {
@@ -284,8 +296,8 @@ async function handleDevelopmentPrompt(runtime: AgentRuntime, prompt: string, ex
     });
   }
 
-  // A large task gets a planning turn first, so the model writes the plan
-  // itself instead of the hardcoded template. When it does not call
+  // Every write-intent task gets a planning turn first, so the model writes
+  // the plan itself instead of the hardcoded template. When it does not call
   // propose_plan — a mock provider, a model that ignores the instruction, or a
   // refusal — fall back to the template so the board still exists and the
   // confirm/execute path is unchanged.
@@ -774,7 +786,15 @@ export async function runRepl(runtime: AgentRuntime) {
           }
           continue;
         }
-        const result = await handleSlashCommand({ line, ...interactiveRuntime });
+        let result: string;
+        try {
+          result = await handleSlashCommand({ line, ...interactiveRuntime });
+        } catch (error) {
+          // The REPL loop must survive a bad command. It used to let the throw
+          // ride the while loop out to the outer finally, ending the session.
+          runtime.ui.error(error instanceof Error ? error.message : String(error));
+          continue;
+        }
         if (result === '__EXIT__') break;
         runtime.ui.info(result);
         if (interactiveRuntime.session.taskRuntime?.mode === 'executing') {

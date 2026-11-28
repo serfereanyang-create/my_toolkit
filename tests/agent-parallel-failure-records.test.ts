@@ -10,7 +10,8 @@ import type { ToolDefinition } from '../src/tools/types.js';
 import { TerminalUI } from '../src/ui/terminal.js';
 
 for (const providerName of ['mock', 'openai-responses'] as const) {
-test(`${providerName} stopping on parallel tool failures records every operation that already executed`, async () => {
+for (const blocked of [false, true]) {
+test(`${providerName} preserves all parallel results when ${blocked ? 'policy blocks stop the turn' : 'ordinary failures permit recovery'}`, async () => {
   const root = await mkdtemp(join(tmpdir(), 'aicode-parallel-failure-'));
   const sessionDir = join(root, 'sessions');
   const sessions = new SessionStore(sessionDir);
@@ -26,7 +27,8 @@ test(`${providerName} stopping on parallel tool failures records every operation
     validate: () => ({}),
     async execute() {
       executed.push(name);
-      return { ok: index === 3, output: index === 3 ? 'FINAL_SUCCESS_BYTES' : `ORDINARY_BATCH_FAILURE_${index}` };
+      return { ok: index === 3, output: index === 3 ? 'FINAL_SUCCESS_BYTES' : `ORDINARY_BATCH_FAILURE_${index}`,
+        ...(blocked && index < 2 ? { outcome: 'blocked' as const } : {}) };
     },
   }));
   let providerCalls = 0;
@@ -34,16 +36,24 @@ test(`${providerName} stopping on parallel tool failures records every operation
     const result = await runAgentTurn({
       config: { provider: providerName, model: 'failure-fixture', workspaceRoot: root, sessionDir, approval: 'auto', maxSteps: 2, quiet: true, noBanner: true },
       sessions, session, tools: ToolRegistry.fromTools(tools), toolScope: 'full', ui: new TerminalUI({ quiet: true }),
-      provider: { name: providerName, model: 'failure-fixture', async complete() {
+      provider: { name: providerName, model: 'failure-fixture', async complete(request) {
         providerCalls += 1;
+        if (providerCalls === 2) {
+          if (providerName === 'openai-responses') {
+            assert.equal(request.continuation?.responseId, 'parallel-response');
+            assert.deepEqual(request.continuation?.toolOutputs?.map(output => output.callId), names.map((_name, index) => `parallel-${index}`));
+            assert.equal(request.continuation?.toolOutputs?.at(-1)?.output, 'FINAL_SUCCESS_BYTES');
+          }
+          return { actions: [{ type: 'message' as const, content: 'Parallel results inspected; alternative available.' }] };
+        }
         return {
           actions: names.map((name, index) => ({ type: 'tool' as const, tool: name, input: {}, callId: `parallel-${index}` })),
           ...(providerName === 'openai-responses' ? { continuation: { responseId: 'parallel-response', pendingCalls: names.map((name, index) => ({ name, callId: `parallel-${index}` })) } } : {}),
         };
       } },
     }, 'Inspect the controlled independent read operations');
-    assert.equal(result.ok, false);
-    assert.equal(providerCalls, 1);
+    assert.equal(result.ok, !blocked);
+    assert.equal(providerCalls, blocked ? 1 : 2);
     assert.deepEqual(executed, names);
     assert.deepEqual(session.toolCalls.map(record => record.tool), names);
     assert.deepEqual(session.toolCalls.map(record => record.ok), [false, false, false, true]);
@@ -51,7 +61,7 @@ test(`${providerName} stopping on parallel tool failures records every operation
     assert.equal(session.toolCalls.at(-1)?.output, 'FINAL_SUCCESS_BYTES');
     const persisted = await sessions.load(session.id);
     assert.deepEqual(persisted.toolCalls.map(record => record.tool), names);
-    if (providerName === 'openai-responses') {
+    if (providerName === 'openai-responses' && blocked) {
       assert.equal(persisted.providerContinuation?.responseId, 'parallel-response');
       assert.deepEqual(persisted.providerContinuation?.toolOutputs?.map(output => output.callId), names.map((_name, index) => `parallel-${index}`));
       assert.equal(persisted.providerContinuation?.toolOutputs?.at(-1)?.output, 'FINAL_SUCCESS_BYTES');
@@ -60,4 +70,5 @@ test(`${providerName} stopping on parallel tool failures records every operation
     await rm(root, { recursive: true, force: true });
   }
 });
+}
 }

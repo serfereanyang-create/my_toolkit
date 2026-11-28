@@ -4,6 +4,13 @@ import { formatApprovalOutcome, formatApprovalPrompt } from '../i18n/messages.js
 import { toolToProviderSpec, type ApprovalRequest, type ToolContext, type ToolDefinition, type ToolResult } from './types.js';
 import { throwIfAborted } from '../utils/cancellation.js';
 import { compareToolNames } from '../session/modelTrajectory.js';
+import { parseToolInput } from './schema.js';
+
+export interface PreparedToolCall {
+  readonly canonicalName: string;
+  readonly input: unknown;
+  execute(context: ToolContext): Promise<ToolResult>;
+}
 
 export class ToolRegistry {
   private readonly tools = new Map<string, ToolDefinition>();
@@ -12,11 +19,27 @@ export class ToolRegistry {
     if (this.tools.has(tool.name) && !options?.replace) {
       throw new Error(`Tool already registered: ${tool.name}`);
     }
+    if (!options?.replace) {
+      if (this.list().some((candidate) => candidate.aliases?.includes(tool.name))) {
+        throw new Error(`Tool name or alias already registered: ${tool.name}`);
+      }
+      for (const alias of tool.aliases ?? []) {
+        if (alias === tool.name || this.tools.has(alias) || this.list().some((candidate) => candidate.aliases?.includes(alias))) {
+          throw new Error(`Tool name or alias already registered: ${alias}`);
+        }
+      }
+    }
     this.tools.set(tool.name, tool);
   }
 
   get(name: string) {
-    return this.tools.get(name);
+    const direct = this.tools.get(name);
+    if (direct) return direct;
+    return this.list().find((tool) => tool.aliases?.includes(name));
+  }
+
+  resolve(name: string) {
+    return this.get(name);
   }
 
   unregister(name: string) {
@@ -59,20 +82,41 @@ export class ToolRegistry {
   }
 
   async execute(name: string, input: unknown, context: ToolContext): Promise<ToolResult> {
-    const locale = context.locale ?? 'en';
     if (context.signal?.aborted) {
-      return cancelledResult(locale, name);
+      return cancelledResult(context.locale ?? 'en', name);
     }
-    const tool = this.tools.get(name);
+    return this.prepare(name, input).execute(context);
+  }
+
+  /** Prepare once so retry identity and execution use exactly the same input. */
+  prepare(name: string, input: unknown): PreparedToolCall {
+    const tool = this.resolve(name);
+    const rejected = (result: (locale: import('../i18n/locale.js').Locale) => ToolResult): PreparedToolCall => ({
+      canonicalName: tool?.name ?? name,
+      input,
+      async execute(context) {
+        const locale = context.locale ?? 'en';
+        return context.signal?.aborted ? cancelledResult(locale, name) : result(locale);
+      },
+    });
     if (!tool) {
-      return { ok: false, output: formatApprovalOutcome({ locale, kind: 'unknown_tool', tool: name }) };
+      return rejected(locale => ({ ok: false, output: formatApprovalOutcome({ locale, kind: 'unknown_tool', tool: name }) }));
     }
 
     let parsed: unknown;
     try {
-      parsed = tool.validate(input);
+      const shaped = parseToolInput(tool.inputSchema, input, tool.coerceInput);
+      if (!shaped.ok) {
+        return rejected(locale => ({
+          ok: false,
+          output: formatApprovalOutcome({ locale, kind: 'invalid_input', tool: name, detail: `schema validation failed: ${shaped.message}` }),
+          data: { invalidInput: true, schemaIssues: shaped.issues },
+          outcome: 'invalid_input',
+        }));
+      }
+      parsed = tool.validate(shaped.input);
     } catch (error) {
-      return {
+      return rejected(locale => ({
         ok: false,
         output: formatApprovalOutcome({
           locale,
@@ -82,15 +126,27 @@ export class ToolRegistry {
         }),
         data: { invalidInput: true },
         outcome: 'invalid_input',
-      };
+      }));
     }
 
+    return {
+      canonicalName: tool.name,
+      input: parsed,
+      execute: context => this.executePrepared(name, tool, parsed, context),
+    };
+  }
+
+  private async executePrepared(name: string, tool: ToolDefinition, parsed: unknown, context: ToolContext): Promise<ToolResult> {
+    const locale = context.locale ?? 'en';
     const inputRecord = isRecord(parsed) ? parsed : {};
     try {
       throwIfAborted(context.signal);
       const decision = decideApproval({
         mode: context.approval,
         risk: tool.risk,
+        // Policy authority follows the resolved definition. Keep `name` below
+        // for approval displays, hooks and errors so alias calls stay traceable.
+        toolName: tool.name,
         workspaceRoot: context.workspaceRoot,
         command: typeof inputRecord.command === 'string' ? inputRecord.command : undefined,
         targetPath: approvalTargetPath(inputRecord),

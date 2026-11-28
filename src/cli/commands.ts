@@ -41,7 +41,7 @@ import { formatHelpText } from './commandPalette.js';
 import { formatCacheProbe } from '../probe/cacheProbe.js';
 import { detectLocale } from '../i18n/locale.js';
 import { formatApprovalOutcome, formatApprovalPrompt, formatGitConfirm } from '../i18n/messages.js';
-import { decideApproval } from '../safety/policy.js';
+import { decideApproval, pathScopeFor, resolveReadablePath } from '../safety/policy.js';
 import { formatSandboxResult, runSandboxedCommand } from '../safety/sandbox.js';
 import type { ApprovalDecision, ApprovalRequest } from '../tools/types.js';
 import { readFile, writeFile, readdir, stat } from 'node:fs/promises';
@@ -53,6 +53,9 @@ const execFileAsync = promisify(execFile);
 import { checkEnvContract } from '../config/envContract.js';
 import { ReflectionStore } from '../reflection/store.js';
 import { planVersionBump, renderBumpReport } from '../prreview/versionBump.js';
+import { SUMMARY_PREFIX } from '../agent/autoCompact.js';
+import { sessionTokens } from '../agent/autoCompact.js';
+import { autoCompactTokenLimit, resolveModelContextWindow } from '../agent/modelWindows.js';
 
 /** /version — 基于最近提交的版本升级建议（conventional 分析）。 */
 async function handleVersionCommand(workspaceRoot: string): Promise<string> {
@@ -240,6 +243,29 @@ export async function handleSlashCommand(options: {
     const chars = options.session.messages.reduce((s, m) => s + m.content.length, 0);
     const estTokens = Math.round(chars / 4);
     return `Context: ${chars.toLocaleString()} chars ≈ ${estTokens.toLocaleString()} tokens | Messages: ${options.session.messages.length}`;
+  }
+  if (command === '/context') {
+    const window = resolveModelContextWindow(options.config.model);
+    const compactWindow = autoCompactTokenLimit(window);
+    const tokens = sessionTokens(options.session.messages);
+    const percent = window > 0 ? Math.round((tokens / window) * 100) : 0;
+    const toolBytes = options.session.messages
+      .filter((message) => message.role === 'tool')
+      .reduce((sum, message) => sum + Buffer.byteLength(message.content, 'utf8'), 0);
+    const status = tokens >= compactWindow
+      ? '已达到自动压缩窗口，下一轮会先压缩。'
+      : tokens >= Math.floor(compactWindow * 0.8)
+        ? '接近自动压缩窗口，可先执行 /compact 控制保留内容。'
+        : '当前上下文在自动压缩窗口以内。';
+    return [
+      'Context Usage',
+      `Estimated usage: ${tokens.toLocaleString()} tokens (${percent}% of ${window.toLocaleString()}-token model window)`,
+      `Auto-compact window: ${compactWindow.toLocaleString()} tokens`,
+      `Autocompact buffer: ${(window - compactWindow).toLocaleString()} tokens`,
+      `Messages: ${options.session.messages.length}`,
+      `Tool results: ${Math.ceil(toolBytes / 4).toLocaleString()} estimated tokens`,
+      status,
+    ].join('\n');
   }
   if (command === '/retry') {
     // Real replay lives in repl.ts (retryLastUserTurn) — the interactive loop
@@ -1257,14 +1283,17 @@ async function handleCompactCommand(
   options.compactEmit?.({ phase: 'started', auto: false, before: total });
   const dropped = total - keepLast;
   const summaryHint = session.finalAnswers.at(-1)?.slice(0, 200) ?? 'Earlier context has been compacted.';
+  const tail = session.messages.slice(-keepLast).filter((message) => !message.content.startsWith(`${SUMMARY_PREFIX}\n`));
   session.messages = [
     {
-      role: 'assistant',
-      content: `[Compacted — ${dropped} message(s) removed. Summary: ${summaryHint}]`,
+      role: 'user',
+      content: `${SUMMARY_PREFIX}\nManual compaction removed ${dropped} older message(s). The last known conclusion was: ${summaryHint}`,
       createdAt: new Date().toISOString(),
     },
-    ...session.messages.slice(-keepLast),
+    ...tail,
   ];
+  // The provider-side continuation refers to the pre-compaction history.
+  session.providerContinuation = undefined;
   await sessions.save(session);
   options.compactEmit?.({ phase: 'completed', auto: false, before: total, after: session.messages.length });
   return `Compacted: kept last ${keepLast} of ${total} message(s) (${dropped} removed). Summary stub injected.`;
@@ -1603,12 +1632,15 @@ async function handleRunCommand(
   }
 }
 
-async function handleLsCommand(
+export async function handleLsCommand(
   command: string,
   options: { config: AppConfig },
 ): Promise<string> {
   const target = command.slice('/ls'.length).trim() || '.';
-  const abs = resolve(options.config.workspaceRoot, target);
+  // Same read policy as the read_file tool: the workspace plus the user's
+  // document roots, credential stores excluded. This used to be a bare
+  // `resolve()`, so `/ls C:\` listed any drive from any workspace.
+  const abs = resolveReadablePath(options.config.workspaceRoot, target, pathScopeFor(options.config.approval));
   const entries = await readdir(abs, { withFileTypes: true }).catch((e) => { throw new Error(String(e.message)); });
   return entries
     .filter((e) => !e.name.startsWith('.') || e.name === '.aicode')
@@ -1617,15 +1649,18 @@ async function handleLsCommand(
     .join('\n') || '(empty directory)';
 }
 
-async function handleReadCommand(
+export async function handleReadCommand(
   command: string,
   options: { config: AppConfig },
 ): Promise<string> {
   const target = command.slice('/read'.length).trim();
   if (!target) return 'Usage: /read <file>';
-  const abs = resolve(options.config.workspaceRoot, target);
+  // `relative().startsWith('..')` let every cross-drive path through: on
+  // Windows `relative('C:/work', 'D:/x')` is `D:\x`, which does not start with
+  // "..". The shared resolver also blocks credential stores and symlink
+  // escapes, which the old check never saw.
+  const abs = resolveReadablePath(options.config.workspaceRoot, target, pathScopeFor(options.config.approval));
   const rel = relative(options.config.workspaceRoot, abs);
-  if (rel.startsWith('..')) return 'Path escapes workspace.';
   const content = await readFile(abs, 'utf8').catch((e) => { throw new Error(String(e.message)); });
   const lines = content.split('\n');
   const preview = lines.slice(0, 100).join('\n');

@@ -66,7 +66,7 @@ test('parseAnthropicContentBlocks prefers tool_use blocks', () => {
     { type: 'text', text: 'thinking' },
     { type: 'tool_use', id: '1', name: 'search_text', input: { query: 'TODO', path: '.' } },
   ]);
-  assert.deepEqual(actions, [{ type: 'tool', tool: 'search_text', input: { query: 'TODO', path: '.' } }]);
+  assert.deepEqual(actions, [{ type: 'tool', tool: 'search_text', input: { query: 'TODO', path: '.' }, callId: '1' }]);
 });
 
 test('OpenAI complete sends tools and parses tool_calls', async () => {
@@ -93,7 +93,7 @@ test('OpenAI complete sends tools and parses tool_calls', async () => {
     assert.ok(Array.isArray(outboundBody?.tools));
     assert.equal(outboundBody?.tool_choice, 'auto');
     assert.equal(outboundBody?.stream, true);
-    assert.deepEqual(result.actions, [{ type: 'tool', tool: 'read_file', input: { path: 'package.json' } }]);
+    assert.deepEqual(result.actions, [{ type: 'tool', tool: 'read_file', input: { path: 'package.json' }, callId: 'call_1' }]);
   } finally {
     globalThis.fetch = originalFetch;
   }
@@ -123,7 +123,7 @@ test('Anthropic complete sends tools and parses tool_use', async () => {
     });
     assert.ok(Array.isArray(outboundBody?.tools));
     assert.equal(outboundBody?.stream, true);
-    assert.deepEqual(result.actions, [{ type: 'tool', tool: 'run_command', input: { command: 'node --version' } }]);
+    assert.deepEqual(result.actions, [{ type: 'tool', tool: 'run_command', input: { command: 'node --version' }, callId: 'tu1' }]);
   } finally {
     globalThis.fetch = originalFetch;
   }

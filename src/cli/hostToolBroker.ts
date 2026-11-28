@@ -60,7 +60,7 @@ export class DesktopHostToolBroker {
   }
 
   request: HostToolInvoker = async (tool, input) => {
-    if (this.cancelledReason) throw new Error(this.cancelledReason);
+    if (this.cancelledReason !== undefined) throw new Error(this.cancelledReason);
     if (!/^[a-z][a-z0-9_]{0,127}$/.test(tool)) throw new Error('Invalid host tool name');
     if (this.options.allowedTools && !this.options.allowedTools.has(tool)) {
       throw new Error(`Desktop host capability is not enabled: ${tool}`);

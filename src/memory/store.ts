@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { readFile, stat } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { renameWithRetry, serializeWrites as serialize, writeFileAtomic } from '../utils/atomic.js';
@@ -162,6 +162,86 @@ export class ProjectMemoryStore {
     return entry;
   }
 
+  /**
+   * Optimistic memory write used by the agent-facing memory tool. The existing
+   * store lock still serializes the read-modify-write; the version token adds a
+   * second guard so a model cannot overwrite a memory it read before another
+   * session changed it.
+   */
+  async writeMemory(input: {
+    id?: string;
+    kind: NewMemoryInput['kind'];
+    summary: string;
+    keywords?: string[];
+    source?: NewMemoryInput['source'];
+    ifVersion: string;
+    nowIso?: string;
+  }): Promise<{
+    outcome: 'ok' | 'conflict' | 'missing' | 'refused';
+    entry?: ProjectMemoryEntry;
+    current?: ProjectMemoryEntry;
+    version?: string;
+    message: string;
+  }> {
+    const summary = truncateSummary(input.summary);
+    if (!summary) return { outcome: 'refused', message: 'Memory summary is required.' };
+    const token = input.ifVersion.trim().toLowerCase();
+    const nowIso = input.nowIso ?? new Date().toISOString();
+    type MemoryWriteOutcome = {
+      outcome: 'ok' | 'conflict' | 'missing' | 'refused';
+      entry?: ProjectMemoryEntry;
+      current?: ProjectMemoryEntry;
+      version?: string;
+      message: string;
+    };
+    return this.update<MemoryWriteOutcome>(async (file) => {
+      const current = input.id ? file.entries.find((entry) => entry.id === input.id) : undefined;
+      if (input.id && !current) {
+        return { changed: false, value: { outcome: 'missing' as const, message: `Memory ${input.id} does not exist. Use ifVersion=new to create a new entry.` } };
+      }
+      if (!input.id) {
+        if (token !== 'new') {
+          return { changed: false, value: { outcome: 'conflict' as const, message: 'Creating a memory requires ifVersion=new.' } };
+        }
+        const entry: ProjectMemoryEntry = {
+          id: `mem_${nowIso.replace(/[-:.TZ]/g, '').slice(0, 14)}_${randomUUID().slice(0, 8)}`,
+          kind: input.kind,
+          summary,
+          keywords: uniqueKeywords(input.keywords ?? deriveKeywords(summary)),
+          source: input.source ?? { type: 'user' },
+          createdAt: nowIso,
+          updatedAt: nowIso,
+          active: true,
+        };
+        file.entries = [entry, ...file.entries];
+        return { changed: true, value: { outcome: 'ok' as const, entry, version: memoryVersion(entry), message: `Memory ${entry.id} created.` } };
+      }
+      const currentVersion = memoryVersion(current!);
+      if (token !== currentVersion) {
+        return {
+          changed: false,
+          value: {
+            outcome: 'conflict' as const,
+            current: current!,
+            version: currentVersion,
+            message: `Memory ${input.id} changed since it was read. Merge the current content and retry with ifVersion=${currentVersion}.`,
+          },
+        };
+      }
+      const next: ProjectMemoryEntry = {
+        ...current!,
+        kind: input.kind,
+        summary,
+        keywords: uniqueKeywords(input.keywords ?? deriveKeywords(summary)),
+        updatedAt: nowIso,
+        active: true,
+      };
+      const index = file.entries.findIndex((entry) => entry.id === input.id);
+      file.entries[index] = next;
+      return { changed: true, value: { outcome: 'ok' as const, entry: next, version: memoryVersion(next), message: `Memory ${next.id} updated.` } };
+    }, nowIso);
+  }
+
   async forget(idOrQuery: string): Promise<ProjectMemoryEntry | undefined> {
     const needle = idOrQuery.trim().toLowerCase();
     const nowIso = new Date().toISOString();
@@ -214,6 +294,19 @@ export class ProjectMemoryStore {
     if (this.blockedReason) throw new Error(this.blockedReason);
     await writeFileAtomic(this.filePath, `${JSON.stringify(file, null, 2)}\n`);
   }
+}
+
+export function memoryVersion(entry: ProjectMemoryEntry): string {
+  const body = JSON.stringify({
+    id: entry.id,
+    kind: entry.kind,
+    summary: entry.summary,
+    keywords: entry.keywords,
+    createdAt: entry.createdAt,
+    updatedAt: entry.updatedAt,
+    active: entry.active,
+  });
+  return createHash('sha256').update(body).digest('hex').slice(0, 12);
 }
 
 export function truncateSummary(value: string) {

@@ -340,6 +340,10 @@ export async function runDesktopBridge(runtime: AgentRuntime, options: BridgeRun
     approval: runtime.config.approval,
     workspaceRoot: runtime.config.workspaceRoot,
   });
+  const restoredContextStats = runtime.session.lastCacheStats ?? runtime.session.contextStats;
+  if (restoredContextStats && typeof restoredContextStats === 'object') {
+    emitEvent({ type: 'context_stats', sessionId: runtime.session.id, ...restoredContextStats });
+  }
 
   const rl = createInterface({ input: options.input ?? process.stdin, crlfDelay: Infinity });
   let busy = false;
@@ -601,7 +605,7 @@ export async function runDesktopBridge(runtime: AgentRuntime, options: BridgeRun
             const changed = runtime.session.toolCalls.length > callsBefore
               || runtime.session.taskRuntime?.mode !== boardBefore;
             const status = completionStatus(runtime, result);
-            emitEvent({ type: 'turn_done', sessionId: runtime.session.id, status, ...(status === 'cancelled' ? { cancelledReply: result.finalAnswer ?? '任务板已暂停，继续执行时会从当前任务重新开始。' } : {}), reason: result.reason, producedActivity: changed });
+            emitEvent({ type: 'turn_done', sessionId: runtime.session.id, status, ...(status === 'cancelled' ? { cancelledReply: result.finalAnswer ?? '任务板已暂停，继续执行时会从当前任务重新开始。' } : {}), reason: result.reason, ...(result.suppressUserError ? { suppressUserError: true } : {}), producedActivity: changed });
           } catch (error) {
             if (runtime.cancelRequested?.() || runtime.requestSignal?.aborted) {
               emitEvent({ type: 'turn_done', sessionId: runtime.session.id, status: 'cancelled', cancelledReply: '任务板已暂停，继续执行时会从当前任务重新开始。' });
@@ -704,6 +708,7 @@ export async function runDesktopBridge(runtime: AgentRuntime, options: BridgeRun
               status: completionStatus(runtime, result),
               ...(completionStatus(runtime, result) === 'cancelled' ? { cancelledReply: result.finalAnswer } : {}),
               reason: result.ok ? result.reason : (result.reason ?? '自动化任务失败，但没有返回具体原因。'),
+              ...(result.suppressUserError ? { suppressUserError: true } : {}),
               producedActivity: result.producedActivity === true,
             });
           } catch (error) {
@@ -805,6 +810,7 @@ async function handleUserMessage(
       status: completionStatus(runtime, result),
       ...(completionStatus(runtime, result) === 'cancelled' ? { cancelledReply: result.finalAnswer } : {}),
       reason: result.ok ? result.reason : (result.reason ?? result.finalAnswer ?? '本轮执行失败，但没有返回具体原因。'),
+      ...(result.suppressUserError ? { suppressUserError: true } : {}),
       // `ok` is an execution-liveness status, not a success one: a model that
       // answers a question or declines a request ends the turn with ok and no
       // work done. The renderer needs this to avoid announcing 任务完成 for a

@@ -98,9 +98,13 @@ export type ToolResult = {
 
 export type ToolDefinition<TInput = unknown> = {
   name: string;
+  /** Compatibility names accepted by the registry but never advertised as separate tools. */
+  aliases?: readonly string[];
   description: string;
   inputHint: string;
   inputSchema?: Record<string, unknown>;
+  /** Optional shape repair performed before schema and business validation. */
+  coerceInput?: (raw: unknown) => { input: unknown } | null;
   risk: ToolRisk;
   /** Only tools explicitly marked safe may run in a read-only batch. */
   parallelSafe?: boolean;

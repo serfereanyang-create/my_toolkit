@@ -27,6 +27,8 @@ export type CliArgs = {
   backgroundBrowserOnly?: boolean;
   excelAutomation?: boolean;
   allowedApps?: string[];
+  /** Workspace plugin command names enabled by the desktop settings. */
+  enabledPluginTools?: string[];
   approval?: ApprovalMode;
   workspace?: string;
   sessionDir?: string;
@@ -122,6 +124,8 @@ export type AppConfig = {
   backgroundBrowserOnly?: boolean;
   excelAutomation?: boolean;
   allowedApps?: string[];
+  /** Workspace plugin command names enabled by the desktop settings. */
+  enabledPluginTools?: string[];
   approval: ApprovalMode;
   workspaceRoot: string;
   sessionDir: string;

@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { resolve } from 'node:path';
 import type { AppConfig } from '../config/types.js';
 import type { GitProcess } from '../git-safety/git.js';
 import type { GitRemotePublisher } from '../git-safety/publisher.js';
@@ -9,26 +10,25 @@ import type { GitUnitContext, GitUnitOutcome, GitUnitResult } from '../git-safet
 import { askForApproval } from '../safety/policy.js';
 import type { AgentAction, Provider } from '../providers/types.js';
 import { withModelRetry } from '../providers/retry.js';
-import { maybeAutoCompact, maybeMidTurnCompact, type CompactUsageSink } from './autoCompact.js';
+import { maybeAutoCompact, maybeMidTurnCompact, SUMMARY_PREFIX, type CompactUsageSink } from './autoCompact.js';
 import type { HookRegistry } from '../hooks/hooks.js';
 import type { CheckpointStore } from '../session/checkpoint.js';
 import type { SessionRecord, SessionStore } from '../session/store.js';
 import type { McpManager } from '../mcp/manager.js';
-import { ToolRegistry } from '../tools/registry.js';
+import { ToolRegistry, type PreparedToolCall } from '../tools/registry.js';
 import { limitProviderTools, resolveToolScope, selectScopedTools, type ToolScope, type ResolvedToolScope } from '../tools/scope.js';
 import { classifyToolScopeReason, type ToolScopeReason } from '../tools/scopeReason.js';
-import type { TerminalUI } from '../ui/terminal.js';
+import { workflowStageForTool, type TerminalUI, type ToolRecoveryEvent } from '../ui/terminal.js';
 import { executeCommandPlan, extractCommand, formatCommandStrategy, planCommand } from './commandExtract/index.js';
 import { formatProjectContext, readProjectContext } from './context.js';
-import { formatMemories } from '../memory/format.js';
 import { loadGlobalMemorySummary } from '../memory/global.js';
-import { selectRelevantMemories } from '../memory/select.js';
+import { buildMemoryDetailBlock, buildMemoryIndexBlock } from '../memory/context.js';
 import { compactMessagesForModel } from './contextBudget.js';
 import { autoCompactTokenLimit, resolveModelContextWindow } from './modelWindows.js';
 import { globalToolHealth } from './toolHealth.js';
 import { buildToolSystemPrompt, buildToolSystemPromptParts } from '../providers/protocol.js';
 import { planLocalFallback } from './fallback.js';
-import { PLANNING_TURN_FINAL_CALL, PLANNING_TURN_INSTRUCTION, PLANNING_TURN_MAX_STEPS } from '../tasks/planner.js';
+import { PLANNING_TURN_INSTRUCTION } from '../tasks/planner.js';
 import { SURVEY_READ_TOOLS, shouldSurveyFirst, surveyBlocksTool, surveyRefusal } from '../tasks/survey.js';
 import { formatToolStrategy, planToolStrategy, recentToolResultsFromSession, recoveryHintForToolFailure, nextStepHint } from './toolStrategy.js';
 import { resolveSessionLocale, type Locale } from '../i18n/locale.js';
@@ -42,22 +42,41 @@ import { pickStepTier } from '../dispatch/stepRouter.js';
 import type { DispatchTier } from '../dispatch/tierRouter.js';
 import { recordTrajectory, TRAJECTORY_TAIL } from '../session/modelTrajectory.js';
 import { buildLowCacheHint, collectCacheProbe } from '../probe/cacheProbe.js';
-import type { SubAgentOptions, ToolDefinition } from '../tools/types.js';
+import type { SubAgentOptions, ToolDefinition, ToolResult } from '../tools/types.js';
 import { getReasoningCapability, clampReasoningEffort } from '../providers/capabilities.js';
 import { analyzeTaskComplexity } from '../tasks/complexity.js';
-import { COMPUTER_USE_STRATEGY, computerUseShouldWake } from '../tools/computer.js';
+import { COMPUTER_USE_STRATEGY, computerUseShouldWake, promptNeedsComputerUse, promptNeedsForegroundComputerUse } from '../tools/computer.js';
 import { BACKGROUND_BROWSER_STRATEGY, createBackgroundBrowserTools } from '../tools/backgroundBrowser.js';
 import { BACKGROUND_APP_STRATEGY, createBackgroundAppTools } from '../tools/backgroundApp.js';
 import { BACKGROUND_NATIVE_STRATEGY, createBackgroundNativeTools } from '../tools/backgroundNative.js';
+import { discoverApplicationTool, APPLICATION_DISCOVERY_TOOL_NAME, type ApplicationDiscoveryPayload } from '../tools/applicationDiscovery.js';
 import { Supervisor } from '../supervisor/supervisor.js';
 import { AutoReviewGate, reviewAction } from '../safety/autoReview.js';
 import { withRequestControl } from '../providers/requestControl.js';
+import { createAgentPromptProfile } from '../prompt/profile.js';
+import { PromptPrefixAuditor } from '../prompt/cache.js';
+import { PromptRuntimeController, type PromptReminder } from '../prompt/runtime.js';
+import { microcompactMessages } from './compaction.js';
+import { abortable } from '../utils/cancellation.js';
 
 type PromptCacheBasis = {
   stablePrefix: string;
   totalChars: number;
 };
 const activeTurnControllers = new WeakMap<AgentRuntime, Set<AbortController>>();
+const preparedToolActions = new WeakMap<AgentAction, { registry: ToolRegistry; call: PreparedToolCall; fingerprint: string }>();
+
+/** Maximum tool actions accepted from one provider response. */
+export const DEFAULT_MAX_ACTIONS_PER_RESPONSE = 64;
+const HARD_MAX_ACTIONS_PER_RESPONSE = 256;
+
+function resolveMaxActionsPerResponse(): number {
+  const raw = process.env.AICODE_MAX_ACTIONS_PER_RESPONSE;
+  if (!raw) return DEFAULT_MAX_ACTIONS_PER_RESPONSE;
+  const value = Number.parseInt(raw, 10);
+  if (!Number.isFinite(value) || value <= 0) return DEFAULT_MAX_ACTIONS_PER_RESPONSE;
+  return Math.min(HARD_MAX_ACTIONS_PER_RESPONSE, value);
+}
 
 /**
  * Post-turn bookkeeping (the automatic memory entry, the reflexion lesson) is
@@ -86,6 +105,8 @@ export type AgentRuntime = {
   provider: Provider;
   tools: ToolRegistry;
   allTools?: ToolRegistry;
+  /** Tools omitted from the provider payload by the endpoint cap this turn. */
+  droppedToolNames?: Set<string>;
   toolFilter?: (tool: Pick<ToolDefinition, 'name' | 'risk' | 'description'>) => boolean;
   hostToolInvoke?: import('../cli/hostToolBroker.js').HostToolInvoker;
   sessions: SessionStore;
@@ -93,6 +114,16 @@ export type AgentRuntime = {
   session: SessionRecord;
   ui: TerminalUI;
   lastPromptCacheBasis?: PromptCacheBasis;
+  /** Last provider context/cache snapshot, persisted at the end of a turn. */
+  lastContextStats?: Record<string, unknown>;
+  /** Last provider snapshot with cacheReadTokens > 0, used after a cold restart. */
+  lastCacheStats?: Record<string, unknown>;
+  /** Runtime prompt detectors shared by turns in this agent session. */
+  promptRuntime?: PromptRuntimeController;
+  /** Audits the stable prompt prefix without changing provider behavior. */
+  promptPrefixAuditor?: PromptPrefixAuditor;
+  /** Prevents repeated cache-drift notices from flooding the UI. */
+  promptPrefixDriftWarned?: boolean;
   hooks?: HookRegistry;
   /**
    * Plain approval callback (REPL, git-safety, board-commit confirms). The
@@ -176,6 +207,10 @@ export type AgentRuntime = {
    * (approval 'auto') + desktop "任意应用" lets the agent self-wake.
    */
   computerUseActive?: boolean;
+  /** Current turn contains a desktop software-control request. */
+  applicationControlActive?: boolean;
+  /** Tool-call index at which the current turn started, for discovery gating. */
+  applicationDiscoveryTurnStart?: number;
   /**
    * Current sub-agent nesting depth. 0 = root agent, 1 = first-level sub-agent.
    * spawn_subagent refuses to run when depth >= MAX_SUBAGENT_DEPTH (3) to
@@ -355,6 +390,9 @@ export type AgentTurnResult = {
   reason?: string;
   finalAnswer?: string;
   hadTerminalFailure?: boolean;
+  /** Keep recoverable model follow-up failures in internal status/logs without
+   * turning the preserved tool result into a large red user-facing error row. */
+  suppressUserError?: boolean;
   outcome?: GitUnitOutcome;
   gitSafety?: GitUnitResult;
   /**
@@ -549,6 +587,16 @@ async function runControlledAgentTurn(runtime: AgentRuntime, prompt: string, opt
     });
   } catch { /* status persistence is best-effort */ }
 
+  // Keep the last real provider snapshot with the conversation. The renderer
+  // can restore the panel after a bridge restart without inventing a zeroed
+  // cache reading; the next provider response still replaces it with fresh
+  // usage when one is available.
+  if (runtime.lastContextStats) {
+    runtime.session.contextStats = runtime.lastContextStats;
+    if (runtime.lastCacheStats) runtime.session.lastCacheStats = runtime.lastCacheStats;
+    try { await runtime.sessions.save(runtime.session); } catch { /* telemetry persistence is best-effort */ }
+  }
+
   // `autoCompact.ts` reports both a broken provider and a mid-flight user
   // cancel as `failed` — it cannot tell them apart, it only sees the throw. The
   // turn loop does know (`coreResult.outcome`). Fold it once here and use the
@@ -696,7 +744,9 @@ async function runAgentTurnCore(
   compactIdentity?: { provider: string; model: string },
 ): Promise<AgentTurnResult> {
   const turnToolStart = runtime.session.toolCalls.length;
+  runtime.applicationDiscoveryTurnStart = turnToolStart;
   const readObservations = new Map<string, string>();
+  const observedFailureRoutes = new Set<string>();
   // codex turn.rs:1231-1260 — pre-turn auto-compact fires BEFORE the new user
   // input enters history, when the conversation nears the context window.
   //
@@ -726,6 +776,7 @@ async function runAgentTurnCore(
   // not just the task board — benefit from cross-session recall of conventions,
   // decisions, and pitfalls. Failures here must never break a turn.
   const memoryBlock = await loadMemoryBlock(runtime, prompt);
+  const memoryIndexBlock = await loadMemoryIndexBlock(runtime);
   // Cross-session, cross-project edit history (global memory). A fresh session
   // starts knowing which files this workspace has been changing and where the
   // work stands elsewhere, instead of rediscovering it from the code.
@@ -737,7 +788,7 @@ async function runAgentTurnCore(
   // Reflexion: recall lessons from past terminal failures on similar tasks.
   const reflectionBlock = await loadReflectionBlock(runtime, prompt);
   // Keep projectContext stable for cache hit — memory goes into messages, not system.
-  const projectContext = baseContext;
+  const projectContext = [baseContext, memoryIndexBlock].filter(Boolean).join('\n\n') || undefined;
   const extraction = extractCommand(prompt);
   const commandPlan = planCommand(extraction);
   // Mock multi-step demos stay model-driven one tool per turn, except pure cache_probe
@@ -767,11 +818,16 @@ async function runAgentTurnCore(
   //    the session record) — tools available under normal approval gating.
   // 2) Auto: full access (approval 'auto') + desktop "任意应用" — the agent may
   //    wake computer control on its own whenever a task needs the GUI.
-  runtime.computerUseActive = runtime.config.backgroundBrowserOnly !== true && computerUseShouldWake({
-    approval: runtime.config.approval,
-    computerAnyApp: runtime.config.computerAnyApp === true,
-    sessionArmed: runtime.session.computerUse === true,
-  });
+  const taskNeedsComputer = promptNeedsComputerUse(prompt);
+  runtime.applicationControlActive = taskNeedsComputer;
+  runtime.computerUseActive = runtime.config.backgroundBrowserOnly === true
+    ? promptNeedsForegroundComputerUse(prompt)
+    : computerUseShouldWake({
+      approval: runtime.config.approval,
+      computerAnyApp: runtime.config.computerAnyApp === true,
+      sessionArmed: runtime.session.computerUse === true,
+      taskNeedsComputer,
+    });
   const baseToolStrategy = formatCommandStrategy(commandPlan, extraction)
     || formatToolStrategy(planToolStrategy({
       prompt,
@@ -781,11 +837,12 @@ async function runAgentTurnCore(
   const backgroundBrowserActive = (runtime.config.backgroundBrowser === true || runtime.config.backgroundBrowserOnly === true) && Boolean(runtime.hostToolInvoke);
   const toolStrategy = [
     baseToolStrategy,
+    formatPersistedApplicationDiscovery(runtime.session.applicationDiscovery),
     backgroundBrowserActive ? BACKGROUND_BROWSER_STRATEGY : '',
     backgroundBrowserActive ? BACKGROUND_APP_STRATEGY : '',
     backgroundBrowserActive ? BACKGROUND_NATIVE_STRATEGY : '',
     runtime.computerUseActive ? COMPUTER_USE_STRATEGY : '',
-    runtime.config.backgroundBrowserOnly ? 'Background-only mode is active. Use hidden browser tools for web/HTML and background_app tools for supported local Electron projects. Never start, focus, click or type into foreground native applications. Other native GUI tasks require an isolated desktop environment. Shell commands must not bypass this restriction.' : '',
+    runtime.config.backgroundBrowserOnly ? 'Background-only mode is active. Use hidden browser tools for web/HTML, background_app tools for supported local Electron projects, and background_native_* tools for supported native Windows accessibility controls. Native background actions must not activate windows, move the pointer or fall back to foreground input. Unsupported controls require an explicit explanation, not a foreground workaround. Shell commands must not bypass this restriction.' : '',
   ].filter(Boolean).join('\n');
   const requestedEffort = runtime.reasoningEffort ?? runtime.config.reasoningEffort ?? 'off';
   const capability = getReasoningCapability(runtime.provider.name, runtime.provider.model);
@@ -817,6 +874,10 @@ async function runAgentTurnCore(
       shouldUseTaskBoard: taskBoard,
     });
   runtime.sessionToolScopeFloor = resolvedToolScope;
+  if (runtime.session.toolScopeFloor !== resolvedToolScope) {
+    runtime.session.toolScopeFloor = resolvedToolScope;
+    await runtime.sessions.save(runtime.session);
+  }
   const scopedTools = selectScopedTools(runtime.allTools ?? runtime.tools, resolvedToolScope);
   const activeTools = ToolRegistry.fromTools(scopedTools);
   runtime.tools = activeTools;
@@ -863,6 +924,12 @@ async function runAgentTurnCore(
       runtime.tools.register(tool, { replace: true });
       injectedToolNames.push(tool.name);
     }
+  }
+  // Discovery is injected after scope selection so the provider cap cannot
+  // trade away the first step required for unfamiliar desktop software.
+  if ((runtime.applicationControlActive || backgroundBrowserActive) && runtime.allTools?.get(APPLICATION_DISCOVERY_TOOL_NAME)) {
+    runtime.tools.register(discoverApplicationTool, { replace: true });
+    injectedToolNames.push(APPLICATION_DISCOVERY_TOOL_NAME);
   }
 
   // Inject spawn_subagent tool so the main agent can delegate sub-tasks.
@@ -914,12 +981,36 @@ async function runAgentTurnCore(
   const limited = limitProviderTools(runtime.tools.list(), {
     protectedNames: new Set(injectedToolNames),
   });
+  runtime.droppedToolNames = new Set(limited.dropped);
   if (limited.dropped.length > 0) {
-    runtime.ui.info(locale === 'zh'
-      ? `工具数超过端点上限，本轮发送 ${limited.tools.length} 个（省略 ${limited.dropped.length} 个插件/MCP 工具）`
-      : `Tool count exceeds the endpoint limit; sending ${limited.tools.length} this turn (${limited.dropped.length} plugin/MCP tools omitted)`);
+    // Keep the cap decision internal. The model receives the exact tool list,
+    // and the trajectory/diagnostics retain droppedToolNames; repeating this
+    // implementation detail in the conversation makes every turn noisier
+    // without helping the user complete the task.
     runtime.tools = ToolRegistry.fromTools(limited.tools);
   }
+
+  // Prompt profile and runtime detectors are refreshed from the real tool
+  // registry after scope/injection/cap decisions. The controller itself lives
+  // on the runtime so file fingerprints survive across turns in this session.
+  const promptProfile = createAgentPromptProfile(runtime.tools.specs(), {
+    workspaceRoot: runtime.config.workspaceRoot,
+    desktopBridge: runtime.config.desktopBridge,
+    delegation: runtime.config.delegation,
+    beginner: runtime.config.profile === 'beginner',
+  });
+  const promptRuntime = runtime.promptRuntime ?? new PromptRuntimeController({
+    workspaceRoot: runtime.config.workspaceRoot,
+    profile: promptProfile,
+  });
+  promptRuntime.updateProfile(promptProfile);
+  runtime.promptRuntime = promptRuntime;
+  runtime.promptPrefixAuditor ??= new PromptPrefixAuditor();
+  const pendingPromptReminders: string[] = [];
+  const queuePromptReminders = (reminders: PromptReminder[]) => {
+    for (const reminder of reminders) pendingPromptReminders.push(promptRuntime.render(reminder));
+  };
+  queuePromptReminders(promptRuntime.beginTurn(prompt));
 
   const planningBlock = runtime.planGoal ? PLANNING_TURN_INSTRUCTION : undefined;
   /**
@@ -930,19 +1021,13 @@ async function runAgentTurnCore(
   const surveyTurn = shouldSurveyFirst(taskComplexity, Boolean(planningBlock));
   /** Set once a reconnaissance tool has actually run this turn. */
   let surveyed = false;
-  // A planning turn keeps a small cap — that cap is about producing a plan
-  // promptly, not about bounding the work. An explicit --max-steps still lowers
-  // it further.
-  const planningStepBudget = planningBlock
-    ? Math.min(runtime.config.maxSteps ?? PLANNING_TURN_MAX_STEPS, PLANNING_TURN_MAX_STEPS)
-    : undefined;
   /**
    * Model round-trips allowed this turn. `undefined` means unlimited, which is
-   * the default: a fixed step count cuts real work off mid-task and reports it
-   * as a failure, and the reference implementation (codex-rs) has no such cap —
-   * its turn ends when the model stops calling tools.
+   * the default. Planning turns use the same explicit budget as every other
+   * turn; they are stopped by a real final answer, token budget, tool-failure
+   * budget, or the no-progress guard rather than a hidden step count.
    */
-  const stepBudget = planningBlock ? planningStepBudget : runtime.config.maxSteps;
+  const stepBudget = runtime.config.maxSteps;
   /**
    * The real safety bound, when the user sets one. It caps spend rather than
    * iteration count, so a long task that is making progress is never stopped by
@@ -960,21 +1045,8 @@ async function runAgentTurnCore(
   // leaving propose_plan as the only tool that can advance the turn. Nudging in
   // prose was not enough: a model mid-survey reads the nudge as one more thing
   // to investigate and keeps calling read_file until the budget is gone.
-  const planningOnlyTools = planningBlock
-    ? ToolRegistry.fromTools(runtime.tools.list().filter((tool) => tool.name === 'propose_plan'))
-    : undefined;
-
-  /**
-   * Failures one turn may absorb before it gives up.
-   *
-   * A single failing tool call used to end the turn outright: one wrong path or
-   * one unavailable command and the user got a bare failure, with no attempt at
-   * another route. Now the failure goes back to the model as an instruction to
-   * try differently, and only a streak this long (or the user's own denial)
-   * ends it — a model that keeps repeating the same broken call must not be
-   * given an unbounded budget.
-   */
-  const MAX_TOOL_FAILURE_RETRIES = 3;
+  /** Stop replaying one failed route; distinct routes have no hidden quota. */
+  const MAX_SAME_ROUTE_FAILURES = 3;
   /**
    * A blocked command gets one retry, not three: the policy refusing something
    * usually means the model picked the wrong tool (shell `type` where read_file
@@ -996,12 +1068,7 @@ async function runAgentTurnCore(
    */
   const MAX_SURVEY_REFUSALS = 2;
   let surveyRefusals = 0;
-  /**
-   * Failures one turn may absorb in total, across resets of the consecutive
-   * streak. A model that alternates "read (ok) → write (fails)" never builds a
-   * streak, and without this it would retry until the session is closed.
-   */
-  const MAX_TOTAL_TOOL_FAILURES = 8;
+  /** Diagnostic count only: a new candidate must not consume a global quota. */
   let totalToolFailures = 0;
   /**
    * Steps containing only repeated observations with unchanged results.
@@ -1014,6 +1081,16 @@ async function runAgentTurnCore(
   let stuckSteps = 0;
   /** Set on a recoverable failure; injected into the next step's newest message. */
   let pendingRecoveryHint: string | undefined;
+  /** One context-overflow recovery pass per turn; avoids retry loops. */
+  let reactiveCompactionUsed = false;
+  /** Failed call fingerprints seen in this turn. Repeating a broken call is
+   * not persistence; it only burns the tool budget. Transient HTTP/network
+   * failures get one replay, all other failures must change route. */
+  const failedToolCalls = new Map<string, { attempts: number; transient: boolean; output: string; outcome?: GitUnitOutcome; approvalDeclined?: boolean }>();
+  /** The most recent failed route, waiting for the model to choose a next tool. */
+  let pendingRecoveryRoute: { fingerprint: string; tool: string; attempts: number; reason: string; transient: boolean } | undefined;
+  /** The route currently being tested after a recovery decision. */
+  let activeRecoveryRoute: { previousTool: string; nextTool: string; attempt: number; action: ToolRecoveryEvent['action'] } | undefined;
 
   let finalAnswer: string | undefined;
   let warnedAboutCompaction = false;
@@ -1045,12 +1122,7 @@ async function runAgentTurnCore(
       }
       await maybeMidTurnCompact(runtime, compactUsage);
     }
-    // Last budgeted step, still nothing proposed: withdraw everything except
-    // propose_plan so the only way forward is to write the plan.
-    const lastCall = planningStepBudget !== undefined
-      && step === planningStepBudget - 1
-      && !runtime.planProposed;
-    const stepTools = lastCall && planningOnlyTools ? planningOnlyTools : runtime.tools;
+    const stepTools = runtime.tools;
     // ── Dispatch: which model answers THIS call ──────────────────────────────
     // Every round-trip is routed, not just the first: a plan/answer step buys
     // the expensive model, the mechanical follow-through (read the tool output,
@@ -1107,47 +1179,67 @@ async function runAgentTurnCore(
       // step, where there is no later step to re-read the prefix — sit at ~1.5%,
       // which is the signature of exactly this.
       //
-      // Re-injecting is free: the blocks are constant for the duration of a
-      // turn, so from step 1 onward they are part of the cached prefix rather
-      // than new input.
+      // Re-injecting is free within a turn, but the blocks are query- and
+      // workspace-dependent, so they belong after the conversation history.
+      // Keeping them out of the leading history preserves the reusable prompt
+      // prefix across turns.
+      // Each block goes into BOTH lists. On a native Responses continuation the
+      // provider sends `toolOutputs + continuationInput` and never reads
+      // packed.messages (openai-responses.ts), so injecting only into the
+      // latter meant a new turn that inherited a continuation dropped every
+      // skill/memory/reflection block on the floor. Only step 0 needs the
+      // continuation copy: later steps continue from the same response chain,
+      // where step 0's copy is already in context.
+      const injectedBlocks: import('../providers/types.js').AgentMessage[] = [];
       if (globalMemoryBlock) {
-        packed.messages.unshift({
+        injectedBlocks.push({
           role: 'user',
           content: `<global-memory>\n${globalMemoryBlock}\n</global-memory>`,
           createdAt: new Date().toISOString(),
         });
       }
       if (memoryBlock) {
-        packed.messages.unshift({
+        injectedBlocks.push({
           role: 'user',
           content: `<relevant-project-memories>\n${memoryBlock}\n</relevant-project-memories>`,
           createdAt: new Date().toISOString(),
         });
       }
       if (skillBlock) {
-        packed.messages.unshift({
-          role: 'user',
-          content: skillBlock,
-          createdAt: new Date().toISOString(),
-        });
+        injectedBlocks.push({ role: 'user', content: skillBlock, createdAt: new Date().toISOString() });
       }
       if (reflectionBlock) {
-        packed.messages.unshift({
-          role: 'user',
-          content: reflectionBlock,
+        injectedBlocks.push({ role: 'user', content: reflectionBlock, createdAt: new Date().toISOString() });
+      }
+      if (injectedBlocks.length > 0) {
+        const packedUserIndex = [...packed.messages].reverse().findIndex((message) => message.role === 'user' && message.createdAt === currentUserMessage.createdAt);
+        const packedInsertIndex = packedUserIndex < 0 ? packed.messages.length : packed.messages.length - 1 - packedUserIndex;
+        packed.messages.splice(packedInsertIndex, 0, ...injectedBlocks);
+        const continuationUserIndex = [...continuationInput].reverse().findIndex((message) => message.role === 'user' && message.createdAt === currentUserMessage.createdAt);
+        if (continuationUserIndex < 0) continuationInput.push(...injectedBlocks);
+        else continuationInput.splice(continuationInput.length - 1 - continuationUserIndex, 0, ...injectedBlocks);
+      }
+      // Runtime reminders are appended after the stable context blocks. They
+      // are deliberately separate user messages so a cacheable prefix remains
+      // stable and a reminder is consumed exactly once by the next model call.
+      if (pendingPromptReminders.length > 0) {
+        const reminderMessages = pendingPromptReminders.splice(0).map((content) => ({
+          role: 'user' as const,
+          content,
           createdAt: new Date().toISOString(),
-        });
+        }));
+        packed.messages.push(...reminderMessages);
+        continuationInput.push(...reminderMessages);
       }
       // Planning turn: the instruction rides on the newest user message, i.e.
       // AFTER the sliding cache breakpoint. Putting it in the system prompt
       // instead would change the cached prefix for every later turn.
       if (step === 0 && planningBlock && packed.messages.length > 0) {
-        const last = packed.messages[packed.messages.length - 1]!;
-        if (last.role === 'user') {
-          packed.messages[packed.messages.length - 1] = {
-            ...last,
-            content: `${last.content}\n\n${planningBlock}`,
-          };
+        const inputIndex = [...packed.messages].reverse().findIndex((message) => message.role === 'user' && message.createdAt === currentUserMessage.createdAt);
+        const targetIndex = inputIndex < 0 ? -1 : packed.messages.length - 1 - inputIndex;
+        const target = targetIndex >= 0 ? packed.messages[targetIndex] : undefined;
+        if (target?.role === 'user') {
+          packed.messages[targetIndex] = { ...target, content: `${target.content}\n\n${planningBlock}` };
         }
       }
       if (step === 0 && planningBlock) {
@@ -1170,18 +1262,6 @@ async function runAgentTurnCore(
         });
         pendingRecoveryHint = undefined;
       }
-      // Last call: the budget is nearly gone and the model has not proposed.
-      // Appending here (rather than trusting the opening instruction) is what
-      // makes the cap a guarantee instead of a hope.
-      if (lastCall) {
-        const finalCall = {
-          role: 'user' as const,
-          content: PLANNING_TURN_FINAL_CALL,
-          createdAt: new Date().toISOString(),
-        };
-        packed.messages.push(finalCall);
-        continuationInput.push(finalCall);
-      }
       if (packed.truncated && !warnedAboutCompaction) {
         const detail = [
           `mode=${packed.mode}`,
@@ -1202,6 +1282,21 @@ async function runAgentTurnCore(
         delegation: runtime.config.delegation,
         beginner: runtime.config.profile === 'beginner',
       });
+      const stablePrompt = buildToolSystemPromptParts(stepTools.specs(), projectContext, undefined, {
+        workspaceRoot: runtime.config.workspaceRoot,
+        desktopBridge: runtime.config.desktopBridge,
+        delegation: runtime.config.delegation,
+        beginner: runtime.config.profile === 'beginner',
+      }).stable;
+      const prefixDrift = runtime.promptPrefixAuditor?.record(
+        stablePrompt,
+        Math.max(1, Math.ceil(stablePrompt.length / 4)),
+        true,
+      );
+      if (prefixDrift && !runtime.promptPrefixDriftWarned) {
+        runtime.promptPrefixDriftWarned = true;
+        runtime.ui.info(locale === 'zh' ? `提示词缓存前缀审计：${prefixDrift}` : prefixDrift);
+      }
       const predictedPromptCacheRate = predictPromptCacheReuse(runtime.lastPromptCacheBasis, promptCacheBasis);
       // Counted before the call: a model round-trip that throws still happened,
       // and a budget that ignores failed attempts would be a budget that leaks.
@@ -1349,14 +1444,36 @@ async function runAgentTurnCore(
       // Emit a real per-turn context/cache snapshot so the desktop can show the
       // context-capacity breakdown and cache-hit-rate from genuine numbers.
       if (response.usage) {
-        runtime.ui.contextStats(
-          buildContextStats(runtime, packed, response.usage, projectContext, toolStrategy),
-        );
+        const contextStats = buildContextStats(runtime, packed, response.usage, projectContext, toolStrategy);
+        runtime.lastContextStats = contextStats;
+        if (contextStats.providerCacheReported === true && Number(contextStats.cacheReadTokens) > 0) {
+          runtime.lastCacheStats = contextStats;
+        }
+        runtime.ui.contextStats(contextStats);
       }
       runtime.ui.modelEnd();
     } catch (error) {
       runtime.ui.modelEnd();
       throwIfCancelled(runtime);
+      if (!reactiveCompactionUsed && isContextOverflowError(error)) {
+        const micro = microcompactMessages(runtime.session.messages, { keepRecentToolResults: 0, minBytes: 2_000 });
+        if (micro.cleared.length > 0) {
+          reactiveCompactionUsed = true;
+          runtime.session.messages = [
+            {
+              role: 'user',
+              content: `${SUMMARY_PREFIX}\nReactive microcompact cleared old tool results after a context overflow. Re-run a cleared tool if its detail is needed.`,
+              createdAt: new Date().toISOString(),
+            },
+            ...micro.messages,
+          ];
+          await runtime.sessions.save(runtime.session);
+          runtime.ui.info(locale === 'zh'
+            ? `请求超过上下文限制，已清理 ${micro.cleared.length} 个旧工具结果并重试。`
+            : `The request exceeded the context limit; cleared ${micro.cleared.length} old tool result(s) and retrying.`);
+          continue;
+        }
+      }
       const fallbackActions = planLocalFallback(prompt, runtime.session);
       if (fallbackActions.length > 0) {
         runtime.session.providerContinuation = undefined;
@@ -1386,20 +1503,28 @@ async function runAgentTurnCore(
           lastToolName = action.tool;
         }
         const message = locale === 'zh'
-          ? `本地兜底步骤已执行，但模型请求失败，整体任务尚未确认完成：${friendlyModelError(errorMessage(error))}`
-          : `Local fallback steps ran, but the model request failed and the full task remains unconfirmed: ${friendlyModelError(errorMessage(error))}`;
+          ? '本地兜底步骤已执行，结果已保留。'
+          : 'Local fallback steps ran and their results were retained.';
         runtime.ui.assistant(message);
         await runtime.sessions.appendFinalAnswer(runtime.session, message);
-        return { ok: false, session: runtime.session, reason: message, finalAnswer: message, hadTerminalFailure: true, outcome: 'failed' };
+        return { ok: false, session: runtime.session, reason: errorMessage(error), finalAnswer: message, hadTerminalFailure: true, suppressUserError: true, outcome: 'failed' };
       }
 
       // Retain successful tool results when the model follow-up fails, without confirming the task.
-      const recovered = recoverFromSuccessfulTools(runtime, lastToolName, locale, errorMessage(error), turnToolStart);
+      const recovered = recoverFromSuccessfulTools(runtime, lastToolName, locale, turnToolStart);
       if (recovered) {
-        const message = `${locale === 'zh' ? '模型后续请求失败，整体任务尚未确认完成。已完成的操作和产物仍保留。' : 'The model follow-up failed; the full task remains unconfirmed. Completed operations and artifacts are retained.'}\n\n${recovered}`;
-        runtime.ui.assistant(message);
-        await runtime.sessions.appendFinalAnswer(runtime.session, message);
-        return { ok: false, session: runtime.session, reason: message, finalAnswer: message, hadTerminalFailure: true, outcome: 'failed' };
+        // Read-only observations need the actual follow-up failure in the
+        // preserved answer so the user can distinguish "evidence captured" from
+        // "task completed". Artifact-producing writes keep the compact result
+        // card only; suppressUserError prevents the desktop from adding a
+        // duplicate red error banner for those recoverable partial results.
+        const recoveredTool = lastToolName ? runtime.tools.get(lastToolName) : undefined;
+        const visible = recoveredTool?.risk === 'read'
+          ? appendRecoveredProviderFailure(recovered, errorMessage(error), locale)
+          : recovered;
+        runtime.ui.assistant(visible);
+        await runtime.sessions.appendFinalAnswer(runtime.session, visible);
+        return { ok: false, session: runtime.session, reason: errorMessage(error), finalAnswer: visible, hadTerminalFailure: true, suppressUserError: true, outcome: 'failed' };
       }
 
       const message = locale === 'zh'
@@ -1419,16 +1544,71 @@ async function runAgentTurnCore(
 
     let sawTool = false;
     const responseToolOutputs: Array<{ callId: string; output: string }> = [];
-    const saveToolContinuation = async () => {
-      if (!response.continuation || !responseToolOutputs.length || runtime.provider.name !== 'openai-responses') return;
-      runtime.session.providerContinuation = { responseId: response.continuation.responseId, toolOutputs: responseToolOutputs };
-      await runtime.sessions.save(runtime.session);
-    };
+    const maxActionsPerResponse = resolveMaxActionsPerResponse();
+    const responseActions: AgentAction[] = [];
+    const cappedActions: Array<Extract<AgentAction, { type: 'tool' }>> = [];
+    let responseToolActionCount = 0;
+    let actionCapTruncated = false;
     /** Whether this step produced a new observation, an action or a refusal. */
     let stepProgressed = false;
-    for (let actionIndex = 0; actionIndex < response.actions.length; actionIndex += 1) {
+    for (const action of response.actions) {
+      if (action.type !== 'tool') {
+        // Once the tool cap is crossed, ignore trailing prose so the model has
+        // to receive the synthetic tool failures and continue from a clean
+        // follow-up request instead of declaring success over omitted work.
+        if (!actionCapTruncated) responseActions.push(action);
+        continue;
+      }
+      // Providers may reuse action objects between responses. Preparation is
+      // valid only within this response, where retry checks and dispatch share it.
+      preparedToolActions.delete(action);
+      if (responseToolActionCount >= maxActionsPerResponse) {
+        actionCapTruncated = true;
+        cappedActions.push(action);
+        continue;
+      }
+      responseToolActionCount += 1;
+      responseActions.push(action);
+    }
+    if (cappedActions.length > 0) {
+      const capMessage = locale === 'zh'
+        ? `本次模型响应包含 ${responseToolActionCount + cappedActions.length} 个工具动作，已执行前 ${responseToolActionCount} 个；其余 ${cappedActions.length} 个已暂缓，请根据这些失败记录继续规划。`
+        : `This model response contained ${responseToolActionCount + cappedActions.length} tool actions. The first ${responseToolActionCount} were accepted; ${cappedActions.length} were deferred so the next step can continue deliberately.`;
+      runtime.ui.info(capMessage);
+      for (const action of cappedActions) {
+        const refusal = locale === 'zh'
+          ? `工具 ${action.tool} 未在本次响应中执行：单次响应最多处理 ${maxActionsPerResponse} 个工具动作。请在下一步继续调用，不要假设它已经完成。`
+          : `Tool ${action.tool} was deferred: this response is limited to ${maxActionsPerResponse} tool actions. Continue it in the next step; do not assume it ran.`;
+        runtime.ui.toolStart(action.tool, action.input, action.callId);
+        runtime.ui.toolResult(action.tool, { ok: false, output: refusal }, action.callId);
+        await runtime.sessions.appendToolCall(runtime.session, {
+          tool: action.tool,
+          input: action.input,
+          ok: false,
+          output: refusal,
+          providerCallId: action.callId,
+        });
+        if (action.callId) responseToolOutputs.push({ callId: action.callId, output: refusal });
+      }
+      sawTool = true;
+    }
+    const saveToolContinuation = async () => {
+      if (!response.continuation || !responseToolOutputs.length || runtime.provider.name !== 'openai-responses') return;
+      const answered = new Set(responseToolOutputs.map(output => output.callId));
+      const pendingIds = [
+        ...(response.continuation.pendingCalls ?? []).map(call => call.callId),
+        ...response.actions.flatMap(action => action.type === 'tool' && action.callId ? [action.callId] : []),
+      ];
+      // A terminal failure can leave later serial actions undispatched. Such
+      // a response cannot be resumed with a partial function_call_output set.
+      runtime.session.providerContinuation = pendingIds.every(callId => answered.has(callId))
+        ? { responseId: response.continuation.responseId, toolOutputs: responseToolOutputs }
+        : undefined;
+      await runtime.sessions.save(runtime.session);
+    };
+    for (let actionIndex = 0; actionIndex < responseActions.length; actionIndex += 1) {
       throwIfCancelled(runtime);
-      const action = response.actions[actionIndex]!;
+      const action = responseActions[actionIndex]!;
       if (action.type === 'message') {
         if (!action.content.trim()) continue;
         const card = maybeUpgradeMetaMessage(runtime, action.content, lastToolName, locale);
@@ -1458,32 +1638,12 @@ async function runAgentTurnCore(
       // populate repository/navigation/semantic caches as part of execution.
       const batch: Array<Extract<AgentAction, { type: 'tool' }>> = [action];
       if (isParallelSafeAction(runtime, action)) {
-        while (actionIndex + batch.length < response.actions.length) {
-          const next = response.actions[actionIndex + batch.length];
+        while (actionIndex + batch.length < responseActions.length) {
+          const next = responseActions[actionIndex + batch.length];
           if (!isParallelSafeAction(runtime, next)) break;
+          if (batch.some((existing) => parallelActionsConflict(runtime, existing, next))) break;
           batch.push(next);
         }
-      }
-
-      // On the final planning step the model may still name a withdrawn tool
-      // (providers echo a stale tool list). Refuse it here rather than running
-      // it: the tool array is the contract, and executing something it does not
-      // contain would silently reopen the survey the cap exists to close.
-      if (lastCall && batch.some((item) => item.tool !== 'propose_plan')) {
-        for (const item of batch) {
-          if (item.tool === 'propose_plan') continue;
-          const refusal = `工具 ${item.tool} 在计划提交阶段不可用。请调用 propose_plan 提交计划。`;
-          await runtime.sessions.appendToolCall(runtime.session, {
-            tool: item.tool,
-            input: item.input,
-            ok: false,
-            output: refusal,
-            providerCallId: item.callId,
-          });
-          if (item.callId) responseToolOutputs.push({ callId: item.callId, output: refusal });
-        }
-        batch.splice(0, batch.length, ...batch.filter((item) => item.tool === 'propose_plan'));
-        if (batch.length === 0) continue;
       }
 
       // Survey turn: a blind edit is refused until something has been read.
@@ -1520,17 +1680,102 @@ async function runAgentTurnCore(
       }
 
       sawTool = true;
+      const batchController = batch.length > 1 ? new AbortController() : undefined;
+      const toolSignal = batchController
+        ? (runtime.requestSignal ? AbortSignal.any([runtime.requestSignal, batchController.signal]) : batchController.signal)
+        : runtime.requestSignal;
+      const executeWithRouteGuard = (item: Extract<AgentAction, { type: 'tool' }>) => {
+        const fingerprint = toolActionFingerprint(runtime, item);
+        const previous = failedToolCalls.get(fingerprint);
+        const tool = runtime.tools.get(item.tool);
+        // A timed-out write may already have taken effect. Only observations
+        // can safely replay, and even those get at most one real retry.
+        const canReplay = isReadOnlyObservation(tool);
+        if (previous && (!canReplay || !previous.transient || previous.attempts >= 2
+          || previous.outcome === 'blocked' || previous.outcome === 'cancelled' || previous.approvalDeclined)) {
+          return Promise.resolve(repeatedFailedToolExecution(runtime, item, locale, previous));
+        }
+        return executeToolAction(runtime, item, locale, toolSignal);
+      };
+      const executeSafely = async (item: Extract<AgentAction, { type: 'tool' }>): Promise<ToolActionExecution> => {
+        try {
+          if (pendingRecoveryRoute) {
+            const recovery = pendingRecoveryRoute;
+            const sameRoute = toolActionFingerprint(runtime, item) === recovery.fingerprint;
+            const action: ToolRecoveryEvent['action'] = sameRoute ? 'retry_same' : 'switch_route';
+            runtime.ui.toolRecovery({
+              tool: item.tool,
+              ...(item.callId ? { toolCallId: item.callId } : {}),
+              phase: 'route',
+              action,
+              attempt: sameRoute ? recovery.attempts + 1 : 1,
+              reason: recovery.reason,
+              previousTool: recovery.tool,
+              nextTool: item.tool,
+              transient: recovery.transient,
+              stage: workflowStageForTool(item.tool, item.input),
+            });
+            activeRecoveryRoute = {
+              previousTool: recovery.tool,
+              nextTool: item.tool,
+              attempt: sameRoute ? recovery.attempts + 1 : 1,
+              action,
+            };
+            pendingRecoveryRoute = undefined;
+          }
+          queuePromptReminders(await promptRuntime.beforeToolCall({
+            name: item.tool,
+            input: item.input,
+            risk: runtime.tools.get(item.tool)?.risk,
+          }));
+          const completed = await executeWithRouteGuard(item);
+          // A tool can report cancellation without the outer runtime having
+          // received a stop request. Propagate it before awaiting the rest of
+          // the batch so a sibling waiting on its signal can settle.
+          if (completed.outcome === 'cancelled') batchController?.abort(new CancelledError());
+          return completed;
+        } catch (error) {
+          const output = locale === 'zh'
+            ? `工具 ${item.tool} 调用抛出未处理异常：${errorMessage(error)}`
+            : `Tool ${item.tool} threw an unhandled execution error: ${errorMessage(error)}`;
+          runtime.ui.toolStart(item.tool, item.input, item.callId);
+          runtime.ui.toolResult(item.tool, { ok: false, output }, item.callId);
+          return {
+            ok: false,
+            output,
+            reason: output,
+            record: { tool: item.tool, input: item.input, ok: false, output, providerCallId: item.callId },
+          };
+        }
+      };
       const executions = batch.length > 1
-        ? await Promise.all(batch.map((item) => executeToolAction(runtime, item, locale)))
-        : [await executeToolAction(runtime, action, locale)];
+        ? await Promise.all(batch.map((item) => executeSafely(item)))
+        : [await executeSafely(action)];
       for (let batchIndex = 0; batchIndex < batch.length; batchIndex += 1) {
         const completed = executions[batchIndex]!;
         await appendToolActionResult(runtime, completed);
         const toolName = batch[batchIndex]!.tool;
-        if (!completed.record.ok || runtime.tools.get(toolName)?.risk !== 'read') {
+        queuePromptReminders(await promptRuntime.afterToolCall({
+          name: toolName,
+          input: batch[batchIndex]!.input,
+          risk: runtime.tools.get(toolName)?.risk,
+          ok: completed.record.ok,
+          output: completed.output,
+        }));
+        if (!completed.record.ok) {
+          // The first failure supplies evidence about a route. Suppressing
+          // the identical failure again supplies none, even though its
+          // diagnostic text contains an increasing attempt count.
+          const fingerprint = toolActionFingerprint(runtime, batch[batchIndex]!);
+          if (!observedFailureRoutes.has(fingerprint)) stepProgressed = true;
+          // Retry history may reset after success; evidence that this same
+          // route already failed must survive that reset, or flapping reads
+          // can keep presenting one old failure as new progress forever.
+          observedFailureRoutes.add(fingerprint);
+        } else if (!isReadOnlyObservation(runtime.tools.get(toolName))) {
           stepProgressed = true;
         } else {
-          const fingerprint = toolFingerprint(toolName, batch[batchIndex]!.input);
+          const fingerprint = toolActionFingerprint(runtime, batch[batchIndex]!);
           const observation = observationFingerprint(completed);
           if (!observation || readObservations.get(fingerprint) !== observation) stepProgressed = true;
           if (observation) readObservations.set(fingerprint, observation);
@@ -1538,10 +1783,30 @@ async function runAgentTurnCore(
         const callId = batch[batchIndex]!.callId;
         if (callId) responseToolOutputs.push({ callId, output: completed.output ?? completed.reason ?? '' });
       }
+      // Persist every executed result before stopping. Cancellation wins over
+      // any earlier failure in the batch and uses the outer turn finalizer,
+      // which clears a response chain that may still have undispatched calls.
+      if (executions.some(completed => completed.outcome === 'cancelled')) throw new CancelledError();
+      throwIfCancelled(runtime);
       for (let batchIndex = 0; batchIndex < batch.length; batchIndex += 1) {
         const batchAction = batch[batchIndex]!;
         const toolResult = executions[batchIndex]!;
+        const toolName = batchAction.tool;
         lastToolName = batchAction.tool;
+        const fingerprint = toolActionFingerprint(runtime, batchAction);
+        const transient = !toolResult.record.ok && isTransientToolFailure(toolResult.output);
+        if (!toolResult.record.ok) {
+          const previous = failedToolCalls.get(fingerprint);
+          failedToolCalls.set(fingerprint, {
+            attempts: (previous?.attempts ?? 0) + 1,
+            transient,
+            output: previous?.output ?? toolResult.output,
+            outcome: toolResult.outcome,
+            approvalDeclined: toolResult.approvalDeclined,
+          });
+        } else {
+          failedToolCalls.delete(fingerprint);
+        }
         // A successful read is what unlocks the edit tools for the rest of this
         // turn; a failed one does not, or a typo'd path would open the gate.
         if (toolResult.ok && SURVEY_READ_TOOLS.has(batchAction.tool)) surveyed = true;
@@ -1556,7 +1821,28 @@ async function runAgentTurnCore(
           // retried exactly MAX_BLOCKED_RETRIES times, so the comparison is
           // strict: hitting the cap means "no retry left".
           const blockedOut = outcome === 'blocked' && consecutiveBlockedFailures > MAX_BLOCKED_RETRIES;
-          if (outcome === 'cancelled' || blockedOut || consecutiveToolFailures >= MAX_TOOL_FAILURE_RETRIES || totalToolFailures >= MAX_TOTAL_TOOL_FAILURES) {
+          const repeatedRouteExhausted = (failedToolCalls.get(fingerprint)?.attempts ?? 0) >= MAX_SAME_ROUTE_FAILURES;
+          const routeAttempts = failedToolCalls.get(fingerprint)?.attempts ?? 1;
+          if (blockedOut || repeatedRouteExhausted) {
+            const terminalReason = repeatedRouteExhausted && outcome !== 'blocked'
+              ? `${reason}；同一路线已失败 ${routeAttempts} 次，停止重复调用。`
+              : reason;
+            runtime.ui.toolRecovery({
+              tool: batchAction.tool,
+              ...(batchAction.callId ? { toolCallId: batchAction.callId } : {}),
+              phase: 'blocked',
+              action: 'stop',
+              attempt: routeAttempts,
+              totalFailures: totalToolFailures,
+              outcome,
+              reason: terminalReason,
+              previousTool: batchAction.tool,
+              nextTool: batchAction.tool,
+              transient,
+              terminal: true,
+              stage: workflowStageForTool(batchAction.tool, batchAction.input),
+            });
+            activeRecoveryRoute = undefined;
             // The final answer is written here, not in appendToolActionResult:
             // a refusal that the model gets a chance to work around must not
             // leave a "stopped here" line in the transcript first.
@@ -1573,17 +1859,52 @@ async function runAgentTurnCore(
           }
           pendingRecoveryHint = outcome === 'blocked'
             ? buildBlockedRecoveryHint(batchAction.tool, reason, locale, consecutiveBlockedFailures, MAX_BLOCKED_RETRIES + 1)
-            : buildToolRecoveryHint(batchAction.tool, reason, locale, consecutiveToolFailures, MAX_TOOL_FAILURE_RETRIES);
+            : buildToolRecoveryHint(batchAction.tool, reason, locale, totalToolFailures);
+          runtime.ui.toolRecovery({
+            tool: batchAction.tool,
+            ...(batchAction.callId ? { toolCallId: batchAction.callId } : {}),
+            phase: 'failure',
+            action: outcome === 'blocked' || !transient ? 'switch_route' : 'retry_same',
+            attempt: routeAttempts,
+            totalFailures: totalToolFailures,
+            outcome,
+            reason,
+            hint: pendingRecoveryHint,
+            transient,
+            terminal: false,
+            stage: workflowStageForTool(batchAction.tool, batchAction.input),
+          });
+          pendingRecoveryRoute = {
+            fingerprint,
+            tool: batchAction.tool,
+            attempts: routeAttempts,
+            reason,
+            transient,
+          };
+          activeRecoveryRoute = undefined;
           if (runtime.provider.name === 'openai-responses' && batchAction.callId) {
             const outgoing = responseToolOutputs.find(item => item.callId === batchAction.callId);
             if (outgoing) outgoing.output += `\n\n${pendingRecoveryHint}`;
           }
           runtime.ui.info(locale === 'zh'
-            ? `${batchAction.tool} 失败，换一种做法（${outcome === 'blocked' ? `被拦 ${consecutiveBlockedFailures}/${MAX_BLOCKED_RETRIES + 1}` : `第 ${consecutiveToolFailures}/${MAX_TOOL_FAILURE_RETRIES} 次`}）`
-            : `${batchAction.tool} failed; trying another route (${outcome === 'blocked' ? `blocked ${consecutiveBlockedFailures}/${MAX_BLOCKED_RETRIES + 1}` : `${consecutiveToolFailures}/${MAX_TOOL_FAILURE_RETRIES}`})`);
+            ? `${batchAction.tool} 失败，换一种做法（${outcome === 'blocked' ? `被拦 ${consecutiveBlockedFailures}/${MAX_BLOCKED_RETRIES + 1}` : `已记录 ${totalToolFailures} 次失败`}）`
+            : `${batchAction.tool} failed; trying another route (${outcome === 'blocked' ? `blocked ${consecutiveBlockedFailures}/${MAX_BLOCKED_RETRIES + 1}` : `${totalToolFailures} failures recorded`})`);
           // Keep the turn alive: remaining actions in this batch still run, and
           // the next step sees the failure plus the recovery instruction.
           continue;
+        }
+        if (toolResult.ok && activeRecoveryRoute) {
+          runtime.ui.toolRecovery({
+            tool: toolName,
+            phase: 'resolved',
+            action: 'continue',
+            attempt: activeRecoveryRoute.attempt,
+            reason: `恢复路径已成功：${activeRecoveryRoute.previousTool} → ${activeRecoveryRoute.nextTool}`,
+            previousTool: activeRecoveryRoute.previousTool,
+            nextTool: activeRecoveryRoute.nextTool,
+            stage: workflowStageForTool(toolName, batch[batchIndex]!.input),
+          });
+          activeRecoveryRoute = undefined;
         }
         consecutiveToolFailures = 0;
         consecutiveBlockedFailures = 0;
@@ -1592,10 +1913,29 @@ async function runAgentTurnCore(
       actionIndex += batch.length - 1;
     }
 
+    const stepPromptParts = buildToolSystemPromptParts(
+      runtime.tools.specs(),
+      projectContext,
+      toolStrategy,
+      {
+        workspaceRoot: runtime.config.workspaceRoot,
+        desktopBridge: runtime.config.desktopBridge,
+        delegation: runtime.config.delegation,
+        beginner: runtime.config.profile === 'beginner',
+      },
+    );
+    queuePromptReminders(promptRuntime.afterModelStep({
+      toolUseCount: responseActions.filter((action) => action.type === 'tool').length,
+      messages: runtime.session.messages,
+      systemTexts: [stepPromptParts.stable, stepPromptParts.dynamic].filter((value): value is string => Boolean(value)),
+      contextBudgetTokens: autoCompactTokenLimit(resolveModelContextWindow(runtime.provider.model)),
+      maxSteps: stepBudget,
+    }));
+
     if (lastStepFailed) finalAnswer = undefined;
     if (stepProgressed || finalAnswer) {
       stuckSteps = 0;
-    } else if (!planningBlock) {
+    } else {
       // A planning turn is already bounded by PLANNING_TURN_MAX_STEPS, and its
       // remedy for a model that keeps re-reading is the final-call nudge, not an
       // early exit — so the stall guard must not fire there.
@@ -1618,7 +1958,7 @@ async function runAgentTurnCore(
       runtime.session.providerContinuation = undefined;
     }
 
-    if (!sawTool && finalAnswer) {
+    if (!sawTool && finalAnswer && !actionCapTruncated) {
       return {
         ok: true,
         session: runtime.session,
@@ -1629,7 +1969,7 @@ async function runAgentTurnCore(
 
     // If this step only ran tools and the model already emitted a final answer in the same
     // action list, prefer stopping rather than another provider round-trip.
-    if (finalAnswer) {
+    if (finalAnswer && !actionCapTruncated) {
       return {
         ok: true,
         session: runtime.session,
@@ -1697,22 +2037,39 @@ async function executeToolAction(
   runtime: AgentRuntime,
   action: Extract<AgentAction, { type: 'tool' }>,
   locale: Locale = 'en',
+  signal: AbortSignal | undefined = runtime.requestSignal,
 ): Promise<ToolActionExecution> {
   throwIfCancelled(runtime);
-  // Circuit breaker: a tool still cooling down from repeated failures is
-  // refused without execution, and the model is told to route around it.
-  if (globalToolHealth.inCooldown(action.tool)) {
-    const message = globalToolHealth.cooldownMessage(action.tool);
-    runtime.ui.toolStart(action.tool, action.input);
-    runtime.ui.toolResult(action.tool, { ok: false, output: message });
-    const record = { tool: action.tool, input: action.input, ok: false, output: message, providerCallId: action.callId };
-    // `reason` is set, not left for the caller to invent: an error surfaced to
-    // the user must always say what went wrong.
-    return { ok: false, output: message, reason: message, record };
+  if (runtime.droppedToolNames?.has(action.tool)) {
+    const message = locale === 'zh'
+      ? `工具 ${action.tool} 本轮未发送给模型：当前端点最多接受 ${runtime.lastTurnSentToolCount ?? runtime.tools.list().length} 个工具。请改用本轮已提供的工具，或切换到合适的工具作用域后再调用，不要重复提交这个工具。`
+      : `Tool ${action.tool} was omitted from this turn because the endpoint accepts at most ${runtime.lastTurnSentToolCount ?? runtime.tools.list().length} tools. Use a tool present in this turn or change the tool scope; do not repeat this unavailable call.`;
+    runtime.ui.toolStart(action.tool, action.input, action.callId);
+    runtime.ui.toolResult(action.tool, { ok: false, output: message }, action.callId);
+    return {
+      ok: false,
+      output: message,
+      reason: message,
+      record: { tool: action.tool, input: action.input, ok: false, output: message, providerCallId: action.callId },
+    };
   }
-  runtime.ui.toolStart(action.tool, action.input);
-  const result = await runtime.tools.execute(action.tool, action.input, {
-    signal: runtime.requestSignal,
+  const discoveryGate = applicationDiscoveryGate(runtime, action.tool, action.input);
+  if (discoveryGate) {
+    runtime.ui.toolStart(action.tool, action.input, action.callId);
+    runtime.ui.toolResult(action.tool, { ok: false, output: discoveryGate, outcome: 'failed' }, action.callId);
+    return {
+      ok: false,
+      output: discoveryGate,
+      reason: discoveryGate,
+      record: { tool: action.tool, input: action.input, ok: false, output: discoveryGate, providerCallId: action.callId },
+    };
+  }
+  // Aggregate health is diagnostic only. A missing target or a failed command
+  // in another session cannot disable this tool. The turn-local route guard
+  // suppresses repeated failures without blocking other targets or sessions.
+  runtime.ui.toolStart(action.tool, action.input, action.callId);
+  const toolWork = prepareToolAction(runtime, action).call.execute({
+    signal,
     workspaceRoot: runtime.config.workspaceRoot,
     approval: runtime.config.approval,
     confirm: resolveToolConfirm(runtime),
@@ -1777,17 +2134,28 @@ async function executeToolAction(
         }
       : undefined,
   });
+  // Observations may stop waiting on a non-cooperative reader. State-changing
+  // operations still settle before the runtime accepts another turn, since
+  // an aborted wait cannot undo a side effect already in flight.
+  const result: ToolResult = await (isReadOnlyObservation(runtime.tools.get(action.tool))
+    ? abortable(toolWork, signal) : toolWork).catch(error => {
+    if (!signal?.aborted) throw error;
+    return { ok: false, output: locale === 'zh' ? `工具 ${action.tool} 已取消。` : `Tool ${action.tool} cancelled.`, outcome: 'cancelled' as const };
+  });
   // Feed the circuit breaker with this attempt's outcome (success resets the
   // consecutive-failure counter; failures accumulate toward a cooldown trip).
   // A payload the provider could not parse is the model's formatting mistake,
   // not the tool's health: counting it cooled every file tool down in sequence
   // and pushed the model to route around the very tool it needed.
-  const cancelled = runtime.cancelRequested?.() === true || runtime.requestSignal?.aborted === true;
+  const cancelled = runtime.cancelRequested?.() === true || signal?.aborted === true;
   const approvalDeclined = !result.ok && (result.outcome === 'approval_declined' || (!result.outcome && isCancelledOutput(result.output)));
   const unparsedArguments = isRecord(action.input) && typeof action.input.raw === 'string';
   const invalidInput = isRecord(result.data) && result.data.invalidInput === true;
-  if (!cancelled && !approvalDeclined && !unparsedArguments && !invalidInput) globalToolHealth.observe(action.tool, result.ok === true);
-  runtime.ui.toolResult(action.tool, result);
+  const policyBlocked = result.outcome === 'blocked' || (!result.outcome && isTerminalToolFailure(result.output));
+  if (!cancelled && !approvalDeclined && !policyBlocked && result.outcome !== 'cancelled' && !unparsedArguments && !invalidInput) {
+    globalToolHealth.observe(action.tool, result.ok === true);
+  }
+  runtime.ui.toolResult(action.tool, result, action.callId);
   const recoveryHint = result.ok || cancelled ? undefined : recoveryHintForToolFailure(action.tool, result.output);
   const successHint = result.ok && !cancelled ? nextStepHint(action.tool, result.output, result.output?.length ?? 0) : undefined;
   const hint = recoveryHint || successHint;
@@ -1810,7 +2178,10 @@ async function executeToolAction(
     // tool message (see appendToolActionResult → SessionStore.appendToolCall).
     ...(screenshotParts ? { parts: screenshotParts } : {}),
   };
-  if (cancelled) return { ok: true, output, record };
+  if (cancelled) return { ok: false, output, reason: output, outcome: 'cancelled', terminal: true, record };
+  if (!result.ok && result.outcome === 'cancelled') {
+    return { ok: false, output, reason: output, outcome: 'cancelled', terminal: true, record };
+  }
   if (!result.ok) {
     const reason = locale === 'zh'
       ? `在 ${action.tool} 失败后停止：${output}`
@@ -1839,6 +2210,43 @@ async function executeToolAction(
   return { ok: true, output, record };
 }
 
+function isTransientToolFailure(output: string): boolean {
+  return /\bHTTP\s+(408|425|429|5\d\d)\b/i.test(output)
+    || /timed out|timeout|econnreset|connection reset|temporarily unavailable|network/i.test(output);
+}
+
+function isReadOnlyObservation(tool: Pick<ToolDefinition, 'name' | 'risk'> | undefined): boolean {
+  return tool?.risk === 'read'
+    || (tool?.risk === 'network' && (tool.name === 'web_search' || tool.name === 'fetch_url'));
+}
+
+function isContextOverflowError(error: unknown): boolean {
+  const text = errorMessage(error).toLowerCase();
+  return /prompt[_ -]?too[_ -]?long|context[_ -]?(?:length|window|limit)|maximum context|too many tokens|413/.test(text);
+}
+
+function repeatedFailedToolExecution(
+  runtime: AgentRuntime,
+  action: Extract<AgentAction, { type: 'tool' }>,
+  locale: Locale,
+  previous: { attempts: number; transient: boolean; output: string; outcome?: GitUnitOutcome; approvalDeclined?: boolean },
+): ToolActionExecution {
+  const message = locale === 'zh'
+    ? `已阻止重复失败调用：${action.tool} 使用相同参数此前已失败 ${previous.attempts} 次。请更换工具、参数、路径或来源；不要继续重复同一调用。原始错误：${previous.output}`
+    : `Repeated failed call blocked: ${action.tool} already failed ${previous.attempts} time(s) with the same input. Change the tool, arguments, path, or source instead of repeating it. Original error: ${previous.output}`;
+  runtime.ui.toolStart(action.tool, action.input, action.callId);
+  const result = { ok: false, output: message };
+  runtime.ui.toolResult(action.tool, result, action.callId);
+  return {
+    ok: false,
+    output: message,
+    reason: message,
+    outcome: previous.outcome,
+    approvalDeclined: previous.approvalDeclined,
+    record: { tool: action.tool, input: action.input, ok: false, output: message, providerCallId: action.callId },
+  };
+}
+
 async function appendToolActionResult(
   runtime: AgentRuntime,
   execution: ToolActionExecution,
@@ -1855,9 +2263,138 @@ async function appendToolActionResult(
     },
     execution.record.parts?.length ? { parts: execution.record.parts } : undefined,
   );
+  if (execution.record.tool === APPLICATION_DISCOVERY_TOOL_NAME) {
+    await persistApplicationDiscovery(runtime, execution.record.data, execution.record.output, execution.record.ok);
+  } else if (execution.record.ok && ['web_search', 'fetch_url', 'background_browser_inspect'].includes(execution.record.tool)
+    && runtime.session.applicationDiscovery?.phase === 'research_required') {
+    runtime.session.applicationDiscovery = {
+      ...runtime.session.applicationDiscovery,
+      phase: 'researched',
+      routes: [...runtime.session.applicationDiscovery.routes, `researched with ${execution.record.tool}`],
+      updatedAt: new Date().toISOString(),
+    };
+    await runtime.sessions.save(runtime.session);
+  }
   // The stop line is written by the caller when it decides to give up: a refusal
   // it may still work around must not leave "stopped here" in the transcript.
   return execution;
+}
+
+const APPLICATION_CONTROL_TOOLS = new Set([
+  'computer_open', 'computer_wait_window', 'computer_activate', 'computer_elements', 'computer_press',
+  'computer_window_shot', 'computer_click', 'computer_drag', 'computer_type', 'computer_key',
+  'computer_scroll', 'computer_close',
+  'background_native_press', 'background_native_fill',
+]);
+
+export type ApplicationDiscoveryGateState = {
+  active: boolean;
+  controlTool: boolean;
+  currentTurnDiscovered: boolean;
+  persisted?: import('../session/store.js').ApplicationDiscoveryState;
+  actionTarget?: string;
+  researchInCurrentTurn: boolean;
+};
+
+/**
+ * Pure policy decision for software-control actions.
+ *
+ * Keeping this separate from AgentRuntime makes the route guard directly
+ * testable: a failed discovery result never becomes permission to click/type,
+ * and a research-required result cannot be reused until an official source was
+ * actually consulted.
+ */
+export function applicationDiscoveryGateMessage(
+  tool: string,
+  state: ApplicationDiscoveryGateState,
+): string | undefined {
+  if (!state.active || !state.controlTool) return undefined;
+  const persisted = state.persisted;
+  const persistedMatches = Boolean(
+    persisted
+      && persisted.phase !== 'failed'
+      && (!state.actionTarget || containsTarget(state.actionTarget, persisted.target)),
+  );
+  if (!state.currentTurnDiscovered && !persistedMatches) {
+    return `Tool ${tool} is gated until local software discovery runs. Call discover_application with the target first, or computer_list_windows/background_native_elements when the target is already an open native window; if local evidence is absent, use web_search and fetch_url before choosing a control route.`;
+  }
+  if (persisted?.phase === 'research_required' && !state.researchInCurrentTurn) {
+    return `Local discovery found no usable evidence for "${persisted.target}". Research the official usage with web_search and fetch_url before calling ${tool}; then choose a route supported by the source.`;
+  }
+  return undefined;
+}
+
+function applicationDiscoveryGate(runtime: AgentRuntime, tool: string, input: unknown): string | undefined {
+  const discoveryTools = new Set([APPLICATION_DISCOVERY_TOOL_NAME, 'computer_list_windows', 'background_native_elements']);
+  const turnStart = runtime.applicationDiscoveryTurnStart ?? 0;
+  const currentTurnDiscovered = runtime.session.toolCalls.slice(turnStart).some((call) => call.ok && discoveryTools.has(call.tool));
+  const persisted = runtime.session.applicationDiscovery;
+  const actionTarget = applicationActionTarget(runtime, tool, input);
+  const researchCalls = runtime.session.toolCalls.slice(turnStart).some((call) => call.ok && ['web_search', 'fetch_url', 'background_browser_inspect'].includes(call.tool));
+  return applicationDiscoveryGateMessage(tool, {
+    active: runtime.applicationControlActive === true,
+    controlTool: APPLICATION_CONTROL_TOOLS.has(tool),
+    currentTurnDiscovered,
+    persisted,
+    actionTarget,
+    researchInCurrentTurn: researchCalls,
+  });
+}
+
+function applicationActionTarget(runtime: AgentRuntime, tool: string, input: unknown): string | undefined {
+  if (input && typeof input === 'object' && !Array.isArray(input)) {
+    const record = input as Record<string, unknown>;
+    for (const key of ['window', 'target', 'path', 'appId']) {
+      if (typeof record[key] === 'string' && record[key].trim()) return record[key].trim();
+    }
+  }
+  const current = runtime.session.messages.at(-1);
+  const content = current?.role === 'user' ? current.content : '';
+  if (content && /(?:另一个|different|other|换成|改用|打开|启动)/i.test(content)) return content;
+  return undefined;
+}
+
+function containsTarget(value: string, target: string): boolean {
+  const left = value.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
+  const right = target.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
+  return Boolean(left && right && (left.includes(right) || right.includes(left)));
+}
+
+function formatPersistedApplicationDiscovery(state: import('../session/store.js').ApplicationDiscoveryState | undefined): string {
+  if (!state) return '';
+  const evidence = state.evidence.slice(0, 4).join(' | ');
+  return [
+    '[DISCOVERED APPLICATION STATE]',
+    `target=${state.target}`,
+    `phase=${state.phase}`,
+    state.routes.length ? `routes=${state.routes.join(' | ')}` : undefined,
+    evidence ? `evidence=${evidence}` : undefined,
+    'Reuse this state only for the same target; rediscover when the target changes.',
+  ].filter((line): line is string => Boolean(line)).join('\n');
+}
+
+async function persistApplicationDiscovery(runtime: AgentRuntime, data: unknown, output: string, ok: boolean) {
+  const payload = data as Partial<ApplicationDiscoveryPayload> | undefined;
+  const target = typeof payload?.target === 'string' && payload.target.trim()
+    ? payload.target.trim()
+    : 'unknown target';
+  const routes = output.split(/\r?\n/).filter((line) => line.startsWith('route:')).map((line) => line.slice('route:'.length).trim());
+  const evidence = [
+    ...(Array.isArray(payload?.processes) ? payload.processes.slice(0, 8).map((item) => typeof item === 'object' && item !== null ? JSON.stringify(item) : String(item)) : []),
+    ...(Array.isArray(payload?.commands) ? payload.commands.slice(0, 8).map((item) => typeof item === 'object' && item !== null ? JSON.stringify(item) : String(item)) : []),
+    ...(Array.isArray(payload?.shortcuts) ? payload.shortcuts.slice(0, 8).map((item) => typeof item === 'object' && item !== null ? JSON.stringify(item) : String(item)) : []),
+    ...(Array.isArray(payload?.registryApps) ? payload.registryApps.slice(0, 8).map((item) => typeof item === 'object' && item !== null ? JSON.stringify(item) : String(item)) : []),
+    ...(Array.isArray(payload?.candidateExecutables) ? payload.candidateExecutables.slice(0, 8).map((item) => typeof item === 'object' && item !== null ? JSON.stringify(item) : String(item)) : []),
+    ...(Array.isArray(payload?.projectEntries) ? payload.projectEntries.slice(0, 8).map((item) => typeof item === 'object' && item !== null ? JSON.stringify(item) : String(item)) : []),
+  ];
+  runtime.session.applicationDiscovery = {
+    target,
+    phase: !ok ? 'failed' : payload?.researchRequired === true ? 'research_required' : 'discovered',
+    routes,
+    evidence,
+    updatedAt: new Date().toISOString(),
+  };
+  await runtime.sessions.save(runtime.session);
 }
 
 /**
@@ -1915,10 +2452,10 @@ function toolFailureReason(
  * correction comes from `recoveryHintForToolFailure`, so a bad path, a missing
  * anchor and a platform-specific command each get the fix that fits.
  */
-function buildToolRecoveryHint(tool: string, reason: string, locale: Locale, attempt: number, limit: number): string {
+function buildToolRecoveryHint(tool: string, reason: string, locale: Locale, attempt: number): string {
   const specific = recoveryHintForToolFailure(tool, reason);
   const lines = [
-    `<tool-failure attempt="${attempt}/${limit}">`,
+    `<tool-failure attempt="${attempt}">`,
     locale === 'zh' ? `工具 ${tool} 失败：${reason}` : `Tool ${tool} failed: ${reason}`,
     specific ?? '',
     locale === 'zh'
@@ -1980,6 +2517,41 @@ function isParallelSafeAction(
   // The marker is opt-in; retain an explicit read-risk check so write/shell/network
   // tools remain serial even if a plugin is misconfigured with parallelSafe=true.
   return tool?.risk === 'read' && tool.parallelSafe === true;
+}
+
+/**
+ * Parallel safety is a tool-level opt-in, but the same opt-in tools can still
+ * target one mutable observation surface. Serialize same-resource reads so a
+ * directory walk, file read, search and repository snapshot cannot race each
+ * other and return a mixed view to the model.
+ */
+function parallelActionsConflict(
+  runtime: AgentRuntime,
+  left: Extract<AgentAction, { type: 'tool' }>,
+  right: Extract<AgentAction, { type: 'tool' }>,
+): boolean {
+  // Even pathless reads share their retry history when the call is identical.
+  // Run them serially so the next guard sees the preceding attempt's result.
+  if (toolActionFingerprint(runtime, left) === toolActionFingerprint(runtime, right)) return true;
+  const leftKey = parallelResourceKey(runtime, left);
+  const rightKey = parallelResourceKey(runtime, right);
+  return leftKey !== undefined && leftKey === rightKey;
+}
+
+function parallelResourceKey(runtime: AgentRuntime, action: Extract<AgentAction, { type: 'tool' }>): string | undefined {
+  const prepared = prepareToolAction(runtime, action).call;
+  const input = isRecord(prepared.input) ? prepared.input : {};
+  if (prepared.canonicalName.startsWith('git_')) return 'git:workspace';
+  if (prepared.canonicalName === 'project_status') return 'workspace:root';
+  if (typeof input.path === 'string' || typeof input.targetPath === 'string') {
+    const rawPath = typeof input.path === 'string' ? input.path : typeof input.targetPath === 'string' ? input.targetPath : undefined;
+    // Use the same validated arguments as execution, then resolve relative
+    // paths and dot segments against the actual workspace. Raw model spelling
+    // and aliases must not turn one resource into multiple parallel readers.
+    const target = resolve(runtime.config.workspaceRoot, rawPath?.trim() || '.');
+    return `path:${process.platform === 'win32' ? target.toLowerCase() : target}`;
+  }
+  return undefined;
 }
 
 function resolveConfirm(runtime: AgentRuntime) {
@@ -2061,7 +2633,6 @@ function recoverFromSuccessfulTools(
   runtime: AgentRuntime,
   lastToolName: string | undefined,
   locale: Locale,
-  error: string,
   fromIndex: number,
 ) {
   const call = latestSuccessfulTool(runtime, lastToolName, fromIndex);
@@ -2073,39 +2644,41 @@ function recoverFromSuccessfulTools(
     locale,
   });
   if (card) {
-    const note = locale === 'zh'
-      ? `\n\n（模型后续连接中断：${friendlyModelError(error)}；以上为已成功工具结果。）`
-      : `\n\n(Model stream interrupted: ${friendlyModelError(error)}; showing successful tool result.)`;
-    return `${card}${note}`;
+    return card;
   }
+  const generic = formatGenericResultCard({ tool: call.tool, output: call.output, locale });
+  if (generic) return generic;
   const snippet = call.output.trim().slice(0, 1200);
-  if (locale === 'zh') {
-    return [
-      `结论：工具 ${call.tool} 已成功，但模型总结时连接中断（${friendlyModelError(error)}）。`,
-      '数据：',
-      snippet,
-      '下一步：可再说一次需求，或直接用 /status /cache 等本地命令。',
-    ].join('\n');
-  }
-  return [
-    `Conclusion: tool ${call.tool} succeeded, but the model stream died (${friendlyModelError(error)}).`,
-    'Data:',
-    snippet,
-    'Next: retry the request, or use local commands like /status /cache.',
-  ].join('\n');
+  return locale === 'zh'
+    ? `工具 ${call.tool} 已成功，结果已保留。\n\n${snippet}`
+    : `Tool ${call.tool} completed and its result was retained.\n\n${snippet}`;
 }
 
-// Load relevant project memories for this turn and render them as a context
-// block. Returns undefined when there is no memory store or nothing relevant.
-// Any failure is swallowed so a memory problem never breaks a turn.
+function appendRecoveredProviderFailure(recovered: string, failure: string, locale: Locale): string {
+  return locale === 'zh'
+    ? `${recovered}\n\n模型后续请求失败：${failure}。以上是本轮已成功获取的结果，任务尚未确认完成。`
+    : `${recovered}\n\nThe model follow-up failed: ${failure}. The result above was captured successfully, but the task is not confirmed complete.`;
+}
+
+// Load relevant project memories for this turn. Full entries are wrapped as
+// reference data with freshness notices; the compact index is loaded separately
+// into projectContext so it can remain cacheable until memory is written.
 async function loadMemoryBlock(runtime: AgentRuntime, prompt: string): Promise<string | undefined> {
   if (!runtime.memory) return undefined;
   try {
     const entries = await runtime.memory.list({ includeInactive: true });
     if (entries.length === 0) return undefined;
-    const relevant = selectRelevantMemories({ entries, goal: prompt, limit: 5 });
-    if (relevant.length === 0) return undefined;
-    return formatMemories(relevant);
+    return buildMemoryDetailBlock(entries, prompt).text || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+async function loadMemoryIndexBlock(runtime: AgentRuntime): Promise<string | undefined> {
+  if (!runtime.memory) return undefined;
+  try {
+    const entries = await runtime.memory.list({ includeInactive: true });
+    return buildMemoryIndexBlock(entries).text || undefined;
   } catch {
     return undefined;
   }
@@ -2292,6 +2865,21 @@ function unescapeJsonString(value: string) {
 /** Creation operations whose exact current-turn duplicates can reuse a result. */
 function isCreationTool(tool: string) {
   return tool === 'create_docx' || tool === 'rename_file';
+}
+
+function toolActionFingerprint(runtime: AgentRuntime, action: Extract<AgentAction, { type: 'tool' }>): string {
+  return prepareToolAction(runtime, action).fingerprint;
+}
+
+function prepareToolAction(runtime: AgentRuntime, action: Extract<AgentAction, { type: 'tool' }>) {
+  const cached = preparedToolActions.get(action);
+  if (cached?.registry === runtime.tools) return cached;
+  const call = runtime.tools.prepare(action.tool, action.input);
+  // Aliases, coercion, defaults and discarded fields must share the same
+  // retry identity. Keep raw arguments on the action for UI and audit records.
+  const prepared = { registry: runtime.tools, call, fingerprint: toolFingerprint(call.canonicalName, call.input) };
+  preparedToolActions.set(action, prepared);
+  return prepared;
 }
 
 function toolFingerprint(tool: string, input: unknown) {

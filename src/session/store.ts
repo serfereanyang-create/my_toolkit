@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 import type { AgentMessage, MessagePart, ProviderName, ResponsesContinuation } from '../providers/types.js';
 import type { LazyDevGuardState } from '../guard/types.js';
 import type { TaskRuntimeState } from '../tasks/types.js';
+import type { ResolvedToolScope } from '../tools/scope.js';
 import { serializeWrites } from '../utils/atomic.js';
 import { withFileLock, type LockOptions } from '../utils/lockfile.js';
 
@@ -57,6 +58,14 @@ export type LastTurnRecord = {
   startedAt: string;
 };
 
+export type ApplicationDiscoveryState = {
+  target: string;
+  phase: 'discovered' | 'research_required' | 'researched' | 'failed';
+  routes: string[];
+  evidence: string[];
+  updatedAt: string;
+};
+
 export type SessionRecord = {
   id: string;
   createdAt: string;
@@ -94,8 +103,16 @@ export type SessionRecord = {
   goal?: string;
   /** Set by /computer use: arms the desktop computer-control tools for this session. */
   computerUse?: boolean;
+  /** Last provider context/cache snapshot, restored for the desktop context panel. */
+  contextStats?: Record<string, unknown>;
+  /** Last snapshot with a real provider cache hit; survives a later cold request. */
+  lastCacheStats?: Record<string, unknown>;
+  /** Persisted widen-only tool scope floor, keeping the prompt prefix stable across bridge restarts. */
+  toolScopeFloor?: ResolvedToolScope;
   providerContinuation?: ResponsesContinuation;
   lastTurn?: LastTurnRecord;
+  /** Last local software discovery result, kept across restart/resume. */
+  applicationDiscovery?: ApplicationDiscoveryState;
   /**
    * When set, every message older than this stamp was deliberately removed
    * (`/clear`, compaction). `save()` uses it to keep a writer that never saw
@@ -187,6 +204,8 @@ export class SessionStore {
     // board whose board id still belongs to the source session.
     delete forked.providerContinuation;
     delete forked.lastTurn;
+    delete forked.contextStats;
+    delete forked.lastCacheStats;
     delete forked.taskRuntime;
     await this.save(forked);
     return forked;
@@ -334,7 +353,11 @@ export class SessionStore {
       session.toolCalls = record.toolCalls;
       session.finalAnswers = record.finalAnswers;
       session.lastTurn = record.lastTurn;
+      session.contextStats = record.contextStats;
+      session.lastCacheStats = record.lastCacheStats;
+      session.toolScopeFloor = record.toolScopeFloor;
       session.providerContinuation = record.providerContinuation;
+      session.applicationDiscovery = record.applicationDiscovery;
       if (record.clearedAt !== undefined) session.clearedAt = record.clearedAt;
     }
   }
@@ -563,6 +586,10 @@ function mergeForSave(existing: SessionRecord, incoming: SessionRecord): Session
   merged.providerContinuation = 'providerContinuation' in incoming
     ? incoming.providerContinuation
     : existing.providerContinuation;
+  merged.contextStats = 'contextStats' in incoming ? incoming.contextStats : existing.contextStats;
+  merged.lastCacheStats = 'lastCacheStats' in incoming ? incoming.lastCacheStats : existing.lastCacheStats;
+  merged.toolScopeFloor = 'toolScopeFloor' in incoming ? incoming.toolScopeFloor : existing.toolScopeFloor;
+  merged.applicationDiscovery = 'applicationDiscovery' in incoming ? incoming.applicationDiscovery : existing.applicationDiscovery;
   // Stamp the boundary for everyone who saves after this rewrite, so their
   // stale copies cannot put the removed messages back. The boundary is NOW,
   // not the record's `updatedAt`: `/clear` does not touch the record, so its

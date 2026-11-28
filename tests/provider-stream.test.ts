@@ -55,7 +55,7 @@ test('OpenAI streaming accumulates text deltas and tool call arguments', async (
       onTextDelta: (delta) => deltas.push(delta),
     });
     assert.deepEqual(deltas, ['Hel', 'lo']);
-    assert.deepEqual(result.actions, [{ type: 'tool', tool: 'read_file', input: { path: 'README.md' } }]);
+    assert.deepEqual(result.actions, [{ type: 'tool', tool: 'read_file', input: { path: 'README.md' }, callId: 'call_1' }]);
     assert.equal(result.streamMetrics?.transport, 'sse');
     assert.equal(result.streamMetrics?.eventCount, 4);
     assert.equal(result.streamMetrics?.outputChars, 25);
@@ -124,7 +124,7 @@ test('OpenAI streaming recovers partial tool calls when stream terminates mid-fl
       tools,
       workspaceRoot: process.cwd(),
     });
-    assert.deepEqual(result.actions, [{ type: 'tool', tool: 'read_file', input: { path: 'README.md' } }]);
+    assert.deepEqual(result.actions, [{ type: 'tool', tool: 'read_file', input: { path: 'README.md' }, callId: 'call_1' }]);
   } finally {
     globalThis.fetch = originalFetch;
   }
@@ -220,7 +220,7 @@ test('Anthropic streaming accumulates text and tool_use input json', async () =>
       onTextDelta: (delta) => deltas.push(delta),
     });
     assert.deepEqual(deltas, ['Hi ', 'there']);
-    assert.deepEqual(result.actions, [{ type: 'tool', tool: 'read_file', input: { path: 'a.ts' } }]);
+    assert.deepEqual(result.actions, [{ type: 'tool', tool: 'read_file', input: { path: 'a.ts' }, callId: 'tu1' }]);
   } finally {
     globalThis.fetch = originalFetch;
   }

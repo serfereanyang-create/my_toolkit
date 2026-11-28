@@ -154,7 +154,7 @@ async function makeJunction(link: string, target: string): Promise<boolean> {
   }
 }
 
-test('a junction inside the workspace cannot read or write outside it', async (t) => {
+test('a junction supports global file reads while workspace-scoped writes stay confined', async (t) => {
   const workspace = await mkdtemp(join(tmpdir(), 'aicode-junction-'));
   const outside = await mkdtemp(join(tmpdir(), 'aicode-outside-'));
   try {
@@ -173,7 +173,8 @@ test('a junction inside the workspace cannot read or write outside it', async (t
       { path: 'link/secret.txt' },
       { workspaceRoot: workspace, approval: 'ask', confirm: async () => true },
     );
-    assert.equal(read.ok, false, 'read through a junction must fail');
+    assert.equal(read.ok, true, 'the file tool supports global reads through aliases');
+    assert.match(read.output, /OUTSIDE-SECRET/);
 
     const write = await registry.execute(
       'write_file',
@@ -182,6 +183,32 @@ test('a junction inside the workspace cannot read or write outside it', async (t
     );
     assert.equal(write.ok, false, 'an approved write must still refuse the junction');
     assert.equal(await readFile(join(outside, 'secret.txt'), 'utf8'), 'OUTSIDE-SECRET');
+  } finally {
+    await rm(workspace, { recursive: true, force: true });
+    await rm(outside, { recursive: true, force: true });
+  }
+});
+
+test('global reads through a junction still refuse a credential directory', async (t) => {
+  const workspace = await mkdtemp(join(tmpdir(), 'aicode-credential-link-workspace-'));
+  const outside = await mkdtemp(join(tmpdir(), 'aicode-credential-link-source-'));
+  try {
+    const credentialRoot = join(outside, '.ssh');
+    await mkdir(credentialRoot);
+    // Synthetic fixture only; no actual credential directory is accessed.
+    await writeFile(join(credentialRoot, 'fixture.txt'), 'SYNTHETIC_PRIVATE_FIXTURE');
+    if (!await makeJunction(join(workspace, 'link'), credentialRoot)) {
+      t.skip('junction/symlink creation is unavailable on this machine');
+      return;
+    }
+    for (const approval of ['ask', 'auto'] as const) {
+      const read = await createDefaultToolRegistry().execute('read_file', { path: 'link/fixture.txt' }, {
+        workspaceRoot: workspace, approval, confirm: async () => true,
+      });
+      assert.equal(read.ok, false, `${approval} must retain the credential fence`);
+      assert.match(read.output, /credential stores|not allowed for read/i);
+      assert.doesNotMatch(read.output, /SYNTHETIC_PRIVATE_FIXTURE/);
+    }
   } finally {
     await rm(workspace, { recursive: true, force: true });
     await rm(outside, { recursive: true, force: true });

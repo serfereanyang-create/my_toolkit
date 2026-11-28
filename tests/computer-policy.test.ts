@@ -10,9 +10,33 @@ test('computerAnyApp lets auto mode run non-whitelisted commands', () => {
   assert.equal(decision.needsPrompt, false);
 });
 
-test('without anyApp, non-whitelisted commands stay blocked in auto mode', () => {
-  const decision = decideApproval({ ...base, command: 'python train.py --epochs 5' });
+test('full access lets shell commands reach local development services', () => {
+  const decision = decideApproval({
+    ...base,
+    toolName: 'run_command',
+    command: 'curl http://127.0.0.1:3000/health',
+    networkAllowlist: [],
+  });
+  assert.equal(decision.allowed, true);
+  assert.equal(decision.needsPrompt, false);
+  assert.match(decision.reason, /auto|full access|full-access|loopback|private/i);
+});
+
+test('ask mode still refuses a loopback shell target before approval', () => {
+  const decision = decideApproval({
+    ...base,
+    mode: 'ask',
+    command: 'curl http://127.0.0.1:3000/health',
+    networkAllowlist: [],
+  });
   assert.equal(decision.allowed, false);
+  assert.match(decision.reason, /SSRF|loopback|private/i);
+});
+
+test('full access allows non-destructive run_command without a separate anyApp flag', () => {
+  const decision = decideApproval({ ...base, toolName: 'run_command', command: 'python train.py --epochs 5' });
+  assert.equal(decision.allowed, true);
+  assert.equal(decision.needsPrompt, false);
 });
 
 test('destructive commands are blocked even with anyApp on', () => {

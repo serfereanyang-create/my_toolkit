@@ -23,6 +23,7 @@ import { TerminalUI } from '../ui/terminal.js';
 import { CommandJobManager } from '../safety/commandJobs.js';
 import { flushBackgroundWrites } from '../agent/agent.js';
 import type { AgentRuntime } from '../agent/agent.js';
+import { readTrajectoryRecords } from '../session/modelTrajectory.js';
 
 /**
  * Config-supplied tool scope, validated at the trust boundary.
@@ -42,7 +43,7 @@ export function scopeOrAuto(value: unknown): ToolScope {
 export async function createAgentRuntime(config: AppConfig) {
   const provider = createProvider(config);
   const allTools = createDefaultToolRegistry({ excelAutomation: config.excelAutomation === true });
-  for (const tool of await loadPluginTools(config.workspaceRoot)) allTools.register(tool);
+  for (const tool of await loadPluginTools(config.workspaceRoot, config.enabledPluginTools)) allTools.register(tool);
   const existingNames = new Set(allTools.list().map((tool) => tool.name));
   // This spawns MCP server processes before anything else can fail. `close()`
   // only knows about resources that made it into the returned object, so a
@@ -96,10 +97,18 @@ async function buildRuntime(
   const gitPublisher = new LocalGitPublisher(config.workspaceRoot, gitProcess, gitAudit);
   const session = config.resumeSessionId
     ? await sessions.load(config.resumeSessionId)
-    // persist: false — a fresh process has no conversation yet. Writing the
-    // record here put an empty session in the sidebar for every launch (app
-    // starts, spawned children, test harnesses); the first turn creates the file.
-    : await sessions.create({ provider: provider.name, model: provider.model, workspaceRoot: config.workspaceRoot, persist: false });
+    // The desktop binds a fresh session as soon as the bridge announces its id,
+    // before the first user message is guaranteed to reach the CLI. Persist the
+    // empty record for that transport so a reload can resume the assigned id
+    // after a startup or delivery failure. `listSessions` filters empty records,
+    // so this does not put unused shells in the visible sidebar. Plain CLI
+    // launches keep the lazy write and remain invisible until their first turn.
+    : await sessions.create({
+      provider: provider.name,
+      model: provider.model,
+      workspaceRoot: config.workspaceRoot,
+      persist: config.desktopBridge === true,
+    });
   if (config.resumeSessionId && session.lastTurn?.status === 'running') session.providerContinuation = undefined;
   // Only the Responses API accepts a `previous_response_id`. A record written
   // while the session ran on that provider, resumed on any other one (the
@@ -117,6 +126,7 @@ async function buildRuntime(
     session.provider = provider.name;
     session.model = provider.model;
   }
+  await restoreLastCacheSnapshot(session, sessions);
 
   const hooks = createConfiguredHooks(config.workspaceRoot);
   const commandJobs = new CommandJobManager();
@@ -152,6 +162,9 @@ async function buildRuntime(
     // `normalizeToolScope`, `'auto'` stays `'auto'`, because that is a legal
     // user choice the per-turn resolver is supposed to interpret.
     toolScope: scopeOrAuto(config.toolScope),
+    sessionToolScopeFloor: session.toolScopeFloor,
+    lastContextStats: session.contextStats,
+    lastCacheStats: session.lastCacheStats,
     locale: config.locale,
     gitSafety,
     gitRollback,
@@ -206,4 +219,35 @@ async function buildRuntime(
       if (closeErrors.length > 0) throw new Error(`Runtime close failures: ${closeErrors.join('; ')}`);
     },
   };
+}
+
+/**
+ * Migrate sessions written before `lastCacheStats` existed. Their latest
+ * context snapshot may be a cold request with cacheRead=0 even though the same
+ * session has older successful cache hits in its trajectory. Restore the most
+ * recent non-zero provider usage for the reopened context panel.
+ */
+async function restoreLastCacheSnapshot(session: import('../session/store.js').SessionRecord, sessions: SessionStore) {
+  if (session.lastCacheStats || !session.contextStats) return;
+  try {
+    const records = readTrajectoryRecords(sessions.filePath(session.id));
+    const hit = [...records].reverse().find((record) => {
+      const usage = record.usage as { cacheReadTokens?: unknown } | undefined;
+      return typeof usage?.cacheReadTokens === 'number' && usage.cacheReadTokens > 0;
+    });
+    if (!hit) return;
+    const usage = hit.usage as { inputTokens?: unknown; outputTokens?: unknown; cacheReadTokens?: unknown };
+    session.lastCacheStats = {
+      ...session.contextStats,
+      provider: hit.provider || session.contextStats.provider,
+      model: hit.model || session.contextStats.model,
+      ...(typeof usage.inputTokens === 'number' ? { inputTokens: usage.inputTokens } : {}),
+      ...(typeof usage.outputTokens === 'number' ? { outputTokens: usage.outputTokens } : {}),
+      cacheReadTokens: usage.cacheReadTokens,
+      providerCacheReported: true,
+    };
+    await sessions.save(session);
+  } catch {
+    // A missing/corrupt trajectory must not prevent a session from opening.
+  }
 }

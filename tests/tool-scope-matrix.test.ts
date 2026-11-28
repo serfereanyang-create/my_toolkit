@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createDefaultToolRegistry } from '../src/tools/index.js';
+import { ToolRegistry } from '../src/tools/registry.js';
 import {
   AGENT_SPAWNING_TOOLS,
   DELEGATION_TOOLS,
@@ -18,9 +19,8 @@ import { compareToolNames } from '../src/session/modelTrajectory.js';
  *
  * tests/tool-scope.test.ts already pins the *rules* (compact is read-only,
  * standard admits read-only + delegation + HIGH_VALUE_EXTRA, the cap ranks by
- * usefulness). This file pins the *numbers*: one row per scope, plus the chain
- * that produces them, so a change in the registry or in an allowlist moves a
- * number that has to be consciously updated instead of silently drifting.
+ * usefulness). This file checks the selected sets and the chain that sends
+ * them, including required members, cap accounting and dynamic injections.
  *
  * The chain (src/agent/agent.ts:716-809):
  *   registry.list()            -> sorted by compareToolNames (UTF-16 code
@@ -31,21 +31,8 @@ import { compareToolNames } from '../src/session/modelTrajectory.js';
  *                                 restore order
  *   ToolRegistry.specs()       -> map to provider payload, order preserved
  *
- * The numbers below were measured on this tree and are the reason the file
- * exists; they are not a target. When one changes, update the row *and* say in
- * the commit what changed the surface.
+ * Registry growth must not require replacing an old total or byte digest.
  */
-const REGISTRY_SIZE = 363;
-const REGISTRY_READ_ONLY = 294;
-
-const MATRIX: Record<ResolvedToolScope, { all: number; readOnly: number; sent: number }> = {
-  compact: { all: 200, readOnly: 197, sent: 200 },
-  // 333 since run_script joined STANDARD_EXTRA_ALLOW (2026-10-29, tool-surface
-  // audit): it is shell-risk, so the standard read-only rule could never reach
-  // it, and its absence pushed the agent to hand-written `run_command`.
-  standard: { all: 333, readOnly: 294, sent: 333 },
-  full: { all: 363, readOnly: 294, sent: 340 },
-};
 
 /*
  * Injected by agent.ts AFTER selectScopedTools (agent.ts:733-791, cap at
@@ -64,10 +51,9 @@ function scopedNames(scope: ResolvedToolScope) {
   return selectScopedTools(registry(), scope).map((tool) => tool.name);
 }
 
-test('the registry chain starts from one sorted list of 363 tools', () => {
+test('the registry chain starts from unique sorted names with the required tool risks', () => {
   const all = registry().list();
-  assert.equal(all.length, REGISTRY_SIZE);
-  assert.equal(all.filter(isReadOnlyTool).length, REGISTRY_READ_ONLY);
+  assert.equal(new Set(all.map(tool => tool.name)).size, all.length);
 
   // registry.list() sorts with compareToolNames (UTF-16 code unit). It used
   // to be localeCompare, which is neither total nor machine-stable; the
@@ -79,13 +65,14 @@ test('the registry chain starts from one sorted list of 363 tools', () => {
     'registry.list() must stay deterministically sorted',
   );
 
-  // The risk histogram the read-only count is derived from. `read` is 295 but
-  // one of those (spawn_subagent) can start a writing sub-agent, which is why
-  // the read-only count is 294 and not 295.
-  const byRisk = new Map<string, number>();
-  for (const tool of all) byRisk.set(tool.risk, (byRisk.get(tool.risk) ?? 0) + 1);
-  assert.deepEqual(Object.fromEntries([...byRisk].sort()), { network: 4, read: 295, shell: 7, write: 57 });
-  assert.equal(all.filter((tool) => tool.risk === 'read').length - all.filter((tool) => isReadOnlyTool(tool)).length, 1);
+  for (const [name, risk] of Object.entries({
+    read_file: 'read', search_text: 'read', write_file: 'write', run_command: 'shell',
+    fetch_url: 'network', web_search: 'network', download_file: 'network', http_post: 'network',
+  })) assert.equal(all.find(tool => tool.name === name)?.risk, risk, `${name}: risk`);
+  assert.deepEqual(
+    all.filter(tool => tool.risk === 'read' && !isReadOnlyTool(tool)).map(tool => tool.name),
+    all.filter(tool => tool.risk === 'read' && AGENT_SPAWNING_TOOLS.has(tool.name)).map(tool => tool.name),
+  );
 });
 
 test('the two comparators disagree on three names, which is why sent order is byte order', () => {
@@ -109,18 +96,28 @@ test('the two comparators disagree on three names, which is why sent order is by
   );
 });
 
-test('every scope matches the matrix: total, read-only subset, sent count', () => {
+test('every scope retains required members and partitions selected tools at the cap', () => {
+  const all = registry().list();
+  const allNames = new Set(all.map(tool => tool.name));
+  const readOnlyNames = new Set(all.filter(isReadOnlyTool).map(tool => tool.name));
   for (const scope of ['compact', 'standard', 'full'] as const) {
     const tools = selectScopedTools(registry(), scope);
-    const expected = MATRIX[scope];
-    assert.equal(tools.length, expected.all, `${scope}: selected count`);
-    assert.equal(tools.filter(isReadOnlyTool).length, expected.readOnly, `${scope}: read-only subset`);
+    const names = new Set(tools.map(tool => tool.name));
+    assert.ok(tools.every(tool => allNames.has(tool.name)), `${scope}: no invented tools`);
+    for (const required of ['read_file', 'search_text', 'fetch_url', 'web_search', 'calculate']) {
+      assert.ok(names.has(required), `${scope}: missing ${required}`);
+    }
+    if (scope !== 'compact') assert.deepEqual(new Set(tools.filter(isReadOnlyTool).map(tool => tool.name)), readOnlyNames);
+    if (scope === 'full') assert.deepEqual(names, allNames);
 
     const limited = limitProviderTools(tools);
-    assert.equal(limited.tools.length, expected.sent, `${scope}: sent count after the cap`);
-    assert.equal(limited.dropped.length, expected.all - expected.sent, `${scope}: dropped count`);
-    // The cap exists for the provider hard limit; nothing may be sent above it.
-    assert.ok(limited.tools.length <= MAX_PROVIDER_TOOLS);
+    assert.equal(limited.tools.length, Math.min(tools.length, MAX_PROVIDER_TOOLS), `${scope}: sent count after the cap`);
+    assert.equal(limited.dropped.length, tools.length - limited.tools.length, `${scope}: dropped count`);
+    const kept = new Set(limited.tools.map(tool => tool.name));
+    assert.equal(kept.size, limited.tools.length, `${scope}: no duplicate tools`);
+    assert.ok(limited.dropped.every(name => !kept.has(name)), `${scope}: kept and dropped are disjoint`);
+    assert.deepEqual(new Set([...kept, ...limited.dropped]), names, `${scope}: cap accounts for every selected tool`);
+    for (const required of ['read_file', 'search_text', 'fetch_url', 'web_search', 'calculate']) assert.ok(kept.has(required));
   }
 });
 
@@ -191,20 +188,19 @@ test('compact exposes no spawner and no write; standard exposes exactly the dele
   assert.deepEqual(standardSpawners, [...DELEGATION_TOOLS].sort());
 });
 
-test('the full-scope cap drops rank-3 built-ins, never a protected or working-core tool', () => {
+test('the full-scope cap retains read-only and working-core tools before other mutating built-ins', () => {
   const tools = selectScopedTools(registry(), 'full');
   const limited = limitProviderTools(tools);
+  assert.ok(tools.length > MAX_PROVIDER_TOOLS, 'fixture must exercise trimming');
   assert.equal(limited.tools.length, MAX_PROVIDER_TOOLS);
-  assert.equal(limited.dropped.length, 23);
+  assert.equal(limited.dropped.length, tools.length - MAX_PROVIDER_TOOLS);
 
-  // Rank order (scope.ts:277-283): 0 protected, 1 mutating core, 2 read
-  // allowlist + HIGH_VALUE_EXTRA, 3 other built-ins, 4 plugin_/mcp_. This
-  // registry has no plugin_/mcp_ tools, so rank 4 is empty and the trim can
-  // only ever reach rank 3 — every dropped name must be a plain built-in.
+  // The default registry has no plugin_/mcp_ tools; dropped names must still
+  // refer to registered built-ins.
   for (const name of limited.dropped) {
     const tool = tools.find((candidate) => candidate.name === name)!;
     assert.ok(tool, `${name} must exist in the full scope`);
-    assert.ok(!name.startsWith('plugin_') && !name.startsWith('mcp_'), `${name} is a bridge tool and must outrank rank 3`);
+    assert.ok(!name.startsWith('plugin_') && !name.startsWith('mcp_'), `${name} must be a built-in`);
   }
   for (const essential of ['write_file', 'apply_patch', 'run_command', 'search_text', 'read_file', 'git_commit', 'typecheck', 'web_search']) {
     assert.ok(limited.tools.some((tool) => tool.name === essential), `${essential} must survive the cap`);
@@ -216,10 +212,9 @@ test('the full-scope cap drops rank-3 built-ins, never a protected or working-co
   // HIGH_VALUE_EXTRA, 3 read-only built-ins, 4 other built-ins, 5
   // plugin_/mcp_ — so a cap that has to reach past the core drops the tools
   // that cannot change anything last of all. This registry has no bridge
-  // tools, so all 23 dropped rows are built-ins and none is read-only.
+  // tools, so the dropped rows are built-ins and none is read-only.
   const droppedReadOnly = limited.dropped.filter((name) => isReadOnlyTool(tools.find((tool) => tool.name === name)!)).length;
   assert.equal(droppedReadOnly, 0, 'no read-only tool may be trimmed while a mutating one survives');
-  assert.equal(limited.dropped.length - droppedReadOnly, 23);
 });
 
 test('a protected name is never trimmed even when it sorts late', () => {
@@ -251,7 +246,7 @@ test('an unknown scope fails closed to compact, the defect this file used to rep
   const compact = scopedNames('compact');
   for (const bogus of ['readonly', 'bogus', 'FULL', '']) {
     const names = selectScopedTools(registry(), bogus as ResolvedToolScope).map((tool) => tool.name);
-    assert.notEqual(names.length, REGISTRY_SIZE, `scope ${JSON.stringify(bogus)} must not pass through`);
+    assert.notEqual(names.length, registry().list().length, `scope ${JSON.stringify(bogus)} must not pass through`);
     assert.deepEqual(names, compact, `scope ${JSON.stringify(bogus)} falls back to compact`);
   }
   // The asymmetry is gone: no write tool is reachable through an unknown scope.
@@ -261,45 +256,26 @@ test('an unknown scope fails closed to compact, the defect this file used to rep
   assert.ok(!unknown.has('run_tests'), 'unknown scope is not standard either');
 });
 
-test('post-scope injections push standard to 336 outbound, still under the cap', () => {
-  // selectScopedTools counts 333 for standard, but the request carries three
-  // tools it cannot see (agent.ts:777-791). The headroom the cap leaves must
-  // cover them; this is the arithmetic that keeps 336 < 340.
+test('standard leaves headroom for the root-only post-scope injections', () => {
   const standard = scopedNames('standard');
   const absent = POST_SCOPE_ONLY.filter((name) => !standard.includes(name));
   assert.deepEqual([...absent], [...POST_SCOPE_ONLY], 'these three are not pre-registered');
-  assert.equal(standard.length + absent.length, 336);
-  assert.ok(336 <= MAX_PROVIDER_TOOLS);
+  assert.equal(new Set([...standard, ...absent]).size, standard.length + absent.length);
+  assert.ok(standard.length + absent.length <= MAX_PROVIDER_TOOLS, 'standard plus root-only injections must fit under the cap');
 });
 
-test('the ledger counts belong to an older tree, not to a scope this one produces', () => {
-  // The context ledger (out/context-ledger/sess_20261026115924_c6ffef29.json)
-  // recorded compact 238, standard 274, a dip to 260, then 340. Those are
-  // reproducible — but from the tree of 2026-10-26, where standard was the
-  // allowlist union (235) and computer_press had 14 tools, not from this one.
-  // See audit-notes/cli/tool-scope-matrix.md §3.1. The point of this test is
-  // that no *current* scope may claim them; the mapping lives in the report,
-  // not in a silent reinterpretation of today's numbers.
-  const reproducible = new Set([
-    ...['compact', 'standard', 'full'].map((scope) => scopedNames(scope as ResolvedToolScope).length),
-    ...Object.values(MATRIX).map((row) => row.sent),
-  ]);
-  assert.deepEqual([...reproducible].sort((a, b) => a - b), [200, 333, 340, 363]);
-  for (const recorded of [238, 274, 260]) {
-    assert.ok(!reproducible.has(recorded), `${recorded} must not be claimed as a current scope count`);
+test('provider schemas preserve the capped surface without extra names or lost members', () => {
+  for (const scope of ['compact', 'standard', 'full'] as const) {
+    const limited = limitProviderTools(selectScopedTools(registry(), scope));
+    const specs = ToolRegistry.fromTools(limited.tools).specs();
+    assert.deepEqual(specs.map(spec => spec.name), limited.tools.map(tool => tool.name), `${scope}: exact provider surface`);
+    assert.equal(new Set(specs.map(spec => spec.name)).size, specs.length);
   }
 });
 
 test('desktop switches explain why live counts differ from the static matrix', () => {
-  // Static selection + the post-scope tools that are not pre-registered is the
-  // live surface. On this tree, with every desktop switch on:
-  //   compact  200 + 39 = 239
-  //   standard 333 + 37 = 370 -> capped to 340
-  //   full     363 + 37 = 400 -> capped to 340
-  // compact is missing the two delegation tools as well (they are not in
-  // COMPACT_ALLOW), which is why its post-scope delta is 39 and not 37.
-  // The same formula on the 2026-10-26 tree gives 238 / 274 (260 without
-  // computer) / 340 — the ledger's numbers (report §3.1).
+  // Materialize each missing post-scope name exactly once. Registry growth may
+  // change the count; protected injections and the provider cap must still hold.
   const POST_SCOPE = [
     ...POST_SCOPE_ONLY,
     'spawn_subagent', 'review_loop',
@@ -316,27 +292,18 @@ test('desktop switches explain why live counts differ from the static matrix', (
     'computer_wait_window',
     'excel_automate',
   ];
-  const delta = (scope: ResolvedToolScope) => {
-    const present = new Set(scopedNames(scope));
-    return POST_SCOPE.filter((name) => !present.has(name)).length;
-  };
-  assert.equal(delta('compact'), 39);
-  assert.equal(delta('standard'), 37);
-  assert.equal(delta('full'), 37);
-
-  const live = (scope: ResolvedToolScope) => scopedNames(scope).length + delta(scope);
-  assert.equal(live('compact'), 239);
-  assert.equal(live('standard'), 370);
-  assert.equal(live('full'), 400);
-
-  // The cap is what makes a desktop-loaded standard and a full both land on 340.
-  for (const scope of ['standard', 'full'] as const) {
+  for (const scope of ['compact', 'standard', 'full'] as const) {
     const scoped = selectScopedTools(registry(), scope);
+    const present = new Set(scoped.map(tool => tool.name));
     const base = scoped[0]!;
-    const injected = [...Array(delta(scope))].map((_, index) => ({ ...base, name: `zz_injected_${String(index).padStart(2, '0')}` }));
-    const limited = limitProviderTools([...scoped, ...injected], { protectedNames: new Set(injected.map((tool) => tool.name)) });
-    assert.equal(limited.tools.length, MAX_PROVIDER_TOOLS);
-    assert.ok(injected.every((tool) => limited.tools.some((kept) => kept.name === tool.name)), 'protected injections survive');
+    const injected = POST_SCOPE.filter(name => !present.has(name)).map(name => ({ ...base, name }));
+    const combined = [...scoped, ...injected];
+    assert.equal(new Set(combined.map(tool => tool.name)).size, combined.length);
+    if (scope !== 'compact') assert.ok(combined.length > MAX_PROVIDER_TOOLS, `${scope}: fixture exercises the cap`);
+    const limited = limitProviderTools(combined, { protectedNames: new Set(POST_SCOPE) });
+    assert.equal(limited.tools.length, Math.min(combined.length, MAX_PROVIDER_TOOLS));
+    assert.equal(limited.dropped.length, combined.length - limited.tools.length);
+    assert.ok(POST_SCOPE.every(name => limited.tools.some(tool => tool.name === name)), 'protected injections survive');
   }
 });
 

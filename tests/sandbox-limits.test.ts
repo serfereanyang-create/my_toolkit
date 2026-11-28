@@ -49,6 +49,21 @@ test('a normal command keeps its exit code and output through the limits layer',
   assert.equal(result.timedOut, false);
 });
 
+test('a limited child receives the caller environment', async () => {
+  const result = await runSandboxedCommand({
+    command: `node -e "process.stdout.write(process.env.AICODE_HOOK_PHASE || 'missing')"`,
+    cwd: process.cwd(),
+    timeoutMs: 60_000,
+    env: {
+      ...process.env,
+      AICODE_HOOK_PHASE: 'beforeTool',
+      AICODE_HOOK_TOOL: 'run_command',
+    },
+  });
+  assert.equal(result.code, 0);
+  assert.equal(result.stdout, 'beforeTool');
+});
+
 test('the second command reuses the supervisor instead of paying startup again', async () => {
   const env = process.env;
   const first = await runSandboxedCommand({ command: 'echo warm', cwd: process.cwd(), timeoutMs: 60_000, env });

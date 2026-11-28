@@ -10,8 +10,8 @@
 
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { resolve } from 'node:path';
-import { homedir } from 'node:os';
+import { resolveOfficeOutputPath } from './docx.js';
+import { pathScopeFor } from '../safety/policy.js';
 import type { ToolDefinition, ToolContext } from './types.js';
 
 const execFileAsync = promisify(execFile);
@@ -28,10 +28,14 @@ function escapePs(value: string): string {
   return value.replace(/'/g, "''");
 }
 
-function resolveExcelPath(workspaceRoot: string, target: string): string {
-  if (/^[A-Za-z]:[\\/]/.test(target)) return resolve(target);
-  if (/^desktop[\\/]/i.test(target)) return resolve(homedir(), 'Desktop', target.replace(/^desktop[\\/]/i, ''));
-  return resolve(workspaceRoot, target);
+function resolveExcelPath(workspaceRoot: string, target: string, scope: import('../safety/policy.js').PathScope): string {
+  // Keep live Excel automation on the same office path contract as
+  // create_xlsx/create_docx/create_pptx: a plain filename means Desktop,
+  // desktop/... stays under Desktop, and workspace-relative paths remain in
+  // the workspace. The previous resolver sent a plain filename to the
+  // workspace while the generator sent it to Desktop, so a successful write
+  // was followed by a read of a different workbook.
+  return resolveOfficeOutputPath(workspaceRoot, target, scope);
 }
 
 export const excelAutomateTool: ToolDefinition<ExcelInput> = {
@@ -59,7 +63,7 @@ export const excelAutomateTool: ToolDefinition<ExcelInput> = {
   },
 
   async execute(input: ExcelInput, context: ToolContext) {
-    const workbook = resolveExcelPath(context.workspaceRoot, input.path);
+    const workbook = resolveExcelPath(context.workspaceRoot, input.path, pathScopeFor(context.approval));
     // PowerShell tab/newline escapes assembled from char codes so this TS
     // template never contains a raw backtick.
     const psTab = '`' + 't';
@@ -68,7 +72,11 @@ export const excelAutomateTool: ToolDefinition<ExcelInput> = {
       ? `$excel = New-Object -ComObject Excel.Application; $excel.Visible = $false; $excel.DisplayAlerts = $false; ` +
         `$wb = $excel.Workbooks.Open('${escapePs(workbook)}'); ` +
         `$ws = $wb.Worksheets.Item('${escapePs(input.sheet)}'); ` +
-        `$used = $ws.UsedRange; $values = $used.Value; ` +
+        // Value2 returns the actual cell matrix in Windows PowerShell. The
+        // COM adapter exposes `.Value` as a property descriptor here, which
+        // made a successful read return "Variant Value (Variant) {get} {set}"
+        // instead of workbook contents.
+        `$used = $ws.UsedRange; $values = $used.Value2; ` +
         `$out = @(); if ($values -is [object[,]]) { for ($r=1; $r -le $values.GetLength(0); $r++) { $row=@(); for ($c=1; $c -le $values.GetLength(1); $c++) { $row += [string]$values[$r,$c] }; $out += ($row -join "${psTab}") } } else { $out += [string]$values }; ` +
         `$wb.Close($false); $excel.Quit(); Write-Output ($out -join "${psNl}")`
       : `$excel = New-Object -ComObject Excel.Application; $excel.Visible = $false; $excel.DisplayAlerts = $false; ` +

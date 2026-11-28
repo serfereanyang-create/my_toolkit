@@ -152,6 +152,34 @@ test('close makes the suspension permanent', async () => {
   await assert.rejects(() => broker.request('background_browser_open', {}), /桥接正在关闭/);
 });
 
+for (const action of ['cancelAll', 'close'] as const) {
+  test(`${action} with an empty reason still suspends new host requests`, async () => {
+    const emitted: Array<Record<string, unknown>> = [];
+    const broker = new DesktopHostToolBroker('sess-1', {
+      emit: (event) => {
+        emitted.push(event);
+        if (event.type === 'host_tool_request') {
+          broker.resolve(String(event.requestId), { ok: true, output: 'executed' });
+        }
+      },
+    });
+
+    broker[action]('');
+    await assert.rejects(() => broker.request('background_browser_open', {}), { message: '' });
+    assert.equal(emitted.length, 0, 'a suspended request must not reach the host');
+    assert.equal(broker.pendingCount, 0);
+
+    broker.resume();
+    if (action === 'close') {
+      await assert.rejects(() => broker.request('background_browser_open', {}), { message: '' });
+      assert.equal(emitted.length, 0, 'resume must not reopen a closed broker');
+    } else {
+      assert.deepEqual(await broker.request('background_browser_open', {}), { ok: true, output: 'executed' });
+      assert.equal(emitted.length, 1, 'a fresh turn may issue a new host request');
+    }
+  });
+}
+
 test('the default deadline is a minute', () => {
   // Long enough for a page load in the hidden browser, short enough that a dead
   // host does not stall a turn for the whole approval budget.

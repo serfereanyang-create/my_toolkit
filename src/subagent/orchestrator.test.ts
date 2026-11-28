@@ -405,3 +405,81 @@ describe('runSubAgentBatch — 优先级与写入互斥', () => {
       .rejects.toThrow(/writePaths must stay inside/);
   });
 });
+
+describe('runSubAgentBatch — 多轮收尾', () => {
+  it('失败释放同批写锁，下一批重用 ID 和路径也能执行', async () => {
+    mockRun.mockImplementation(async (s) => {
+      if (s.id === 'owner') throw new Error('fixture setup failure');
+      return okResult(s);
+    });
+    const parent = runtime();
+    const first = await runSubAgentBatch({ concurrency: 2, subagents: [
+      { ...spec('owner'), writePaths: ['src/shared'] },
+      { ...spec('next'), writePaths: ['src/shared/file.ts'] },
+    ] }, parent);
+    expect(first.map(result => result.ok)).toEqual([false, true]);
+    mockRun.mockImplementation(async (s) => okResult(s));
+    const second = await runSubAgentBatch({ subagents: [
+      { ...spec('owner'), writePaths: ['src/shared'] },
+    ] }, parent);
+    expect(second[0]!.ok).toBe(true);
+  });
+
+  it('父 requestSignal 已中止时不启动任务，换新信号后可以开始下一批', async () => {
+    mockRun.mockImplementation(async (s) => okResult(s));
+    const controller = new AbortController();
+    controller.abort();
+    const parent = runtime({ requestSignal: controller.signal });
+    const first = await runSubAgentBatch({ subagents: [spec('same'), spec('after', ['same'])] }, parent);
+    expect(mockRun).not.toHaveBeenCalled();
+    expect(first.every(result => result.cancelled && !result.ok)).toBe(true);
+    parent.requestSignal = new AbortController().signal;
+    const second = await runSubAgentBatch({ subagents: [spec('same')] }, parent);
+    expect(second[0]!.ok).toBe(true);
+  });
+
+  it('取消事件钩子抛错不会让批次先返回并遗留仍在运行的兄弟任务', async () => {
+    let cancelled = false;
+    let releaseStopped!: () => void;
+    let releaseSibling!: () => void;
+    const stopGate = new Promise<void>(resolve => { releaseStopped = resolve; });
+    const siblingGate = new Promise<void>(resolve => { releaseSibling = resolve; });
+    mockRun.mockImplementation(async (s, _rt, _up, _goal, options) => {
+      if (s.id === 'stopped') {
+        await stopGate;
+        options?.cancelRequested?.();
+      } else {
+        await siblingGate;
+      }
+      return okResult(s);
+    });
+    const parent = runtime({
+      cancelRequested: () => cancelled,
+      subagentEmit: () => { throw new Error('fixture corrective event hook failure'); },
+    });
+    let settled = false;
+    const pending = runSubAgentBatch({ subagents: [spec('stopped'), spec('sibling')], concurrency: 2 }, parent);
+    const observed = pending.then(
+      results => { settled = true; return { results }; },
+      error => { settled = true; return { error }; },
+    );
+    try {
+      cancelled = true;
+      releaseStopped();
+      await sleep(5);
+      expect(settled, 'batch must await its running sibling even if an event hook fails').toBe(false);
+      releaseSibling();
+      const outcome = await observed;
+      expect('results' in outcome).toBe(true);
+      if ('results' in outcome) {
+        expect(outcome.results).toHaveLength(2);
+        expect(outcome.results[0]!.cancelled).toBe(true);
+        expect(outcome.results[0]!.answer).toContain('fixture corrective event hook failure');
+      }
+    } finally {
+      releaseStopped();
+      releaseSibling();
+      await observed;
+    }
+  });
+});

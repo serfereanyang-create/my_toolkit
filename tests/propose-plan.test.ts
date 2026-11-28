@@ -8,7 +8,7 @@ import { taskBoardEventPayload } from '../src/cli/desktopBridge.js';
 import { runPromptMode } from '../src/cli/repl.js';
 import { createMockProvider } from '../src/providers/mock.js';
 import { SessionStore } from '../src/session/store.js';
-import { PLANNING_TURN_INSTRUCTION, PLANNING_TURN_MAX_STEPS, planBoardFromModel } from '../src/tasks/planner.js';
+import { PLANNING_TURN_INSTRUCTION, planBoardFromModel } from '../src/tasks/planner.js';
 import { validateProposePlanInput } from '../src/tasks/proposeTool.js';
 import { TaskBoardStore } from '../src/tasks/store.js';
 import { createDefaultToolRegistry } from '../src/tools/index.js';
@@ -194,6 +194,27 @@ test('the planning instruction never reaches a non-planning turn', async () => {
   }
 });
 
+test('a standard write request enters the planning turn before execution', async () => {
+  const workspace = await mkdtemp(join(tmpdir(), 'aicode-standard-plan-'));
+  try {
+    const seen: string[] = [];
+    const provider = {
+      name: 'mock' as const,
+      model: 'mock',
+      async complete(request: { messages: Array<{ role: string; content: string }> }) {
+        seen.push(...request.messages.filter((message) => message.role === 'user').map((message) => message.content));
+        return { actions: [{ type: 'message' as const, content: '先停在计划确认' }] };
+      },
+    };
+    const { runtime, session } = await makeRuntime(workspace, provider);
+    await runPromptMode(runtime, '修改登录按钮颜色');
+    assert.ok(seen.some((content) => content.includes(PLANNING_TURN_INSTRUCTION)));
+    assert.equal(session.taskRuntime?.mode, 'awaiting_confirm');
+  } finally {
+    await rm(workspace, { recursive: true, force: true });
+  }
+});
+
 test('a planning turn carries the instruction and clears it afterwards', async () => {
   const workspace = await mkdtemp(join(tmpdir(), 'aicode-planinstr-'));
   try {
@@ -304,44 +325,33 @@ test('confirmPlan confirms and runs a model-proposed plan instead of stopping at
   }
 });
 
-/*
- * The step cap is what makes "the model writes the plan" a guarantee rather
- * than a hope. A model that ignores the opening instruction and keeps reading
- * must still be cut off inside the planning turn and nudged into proposing.
- */
-test('a planning turn that only explores is cut off and nudged into proposing', async () => {
+test('a planning turn does not apply a hidden eight-step cap', async () => {
   const workspace = await mkdtemp(join(tmpdir(), 'aicode-planbudget-'));
   try {
     let calls = 0;
-    let sawFinalCall = false;
+    for (let index = 1; index <= 9; index += 1) {
+      await import('node:fs/promises').then(({ writeFile }) => writeFile(join(workspace, `survey-${index}.md`), `survey ${index}\n`));
+    }
     const provider = {
       name: 'mock' as const,
       model: 'mock',
-      async complete(request: { messages: Array<{ role: string; content: string }> }) {
+      async complete() {
         calls += 1;
-        if (request.messages.some((m) => m.content.includes('<planning-turn-final-call>'))) {
-          sawFinalCall = true;
-          return { actions: [{ type: 'tool' as const, tool: 'propose_plan', input: proposal(), callId: 'p-final' }] };
-        }
-        // First response opens the turn; everything after is another read.
-        return { actions: [{ type: 'tool' as const, tool: 'list_files', input: { pattern: 'src/**/*.ts' }, callId: `c${calls}` }] };
+        if (calls <= 9) return { actions: [{ type: 'tool' as const, tool: 'read_file', input: { path: `survey-${calls}.md` }, callId: `c${calls}` }] };
+        return { actions: [{ type: 'tool' as const, tool: 'propose_plan', input: proposal(), callId: 'p-final' }] };
       },
     };
     const { runtime } = await makeRuntime(workspace, provider);
-    // A budget well above the planning cap: without the cap this turn would run
-    // all 20 steps, so the assertion below is about the cap and not about
-    // maxSteps happening to be small.
     runtime.config.maxSteps = 20;
     await runPromptMode(runtime, LARGE_GOAL);
 
-    assert.ok(sawFinalCall, 'the last budgeted step must carry the final-call nudge');
-    assert.ok(calls <= PLANNING_TURN_MAX_STEPS, `planning turn spent ${calls} steps, over the ${PLANNING_TURN_MAX_STEPS} cap`);
+    assert.ok(calls > 8 && calls <= 20, `planning should pass eight calls without exceeding the explicit budget: ${calls}`);
 
     const store = new TaskBoardStore(workspace);
     const boards = await store.list();
     assert.equal(boards.length, 1);
     const board = await store.load(boards[0].id);
-    assert.match(board.planMarkdown ?? '', /## 目标/, 'the cut-off turn must still produce the model plan, not the template');
+    assert.match(board.planMarkdown ?? '', /## 目标/);
   } finally {
     await rm(workspace, { recursive: true, force: true });
   }
@@ -370,43 +380,23 @@ test('a planning turn stops early once the model proposes', async () => {
   }
 });
 
-/*
- * Prose alone was not enough. A model mid-survey treats "stop reading and
- * propose" as one more thing to investigate, so the last budgeted step must
- * withdraw the read tools: propose_plan is then the only tool offered, and a
- * stale tool name is refused instead of executed.
- */
-test('the last planning step offers propose_plan as the only tool', async () => {
+test('a planning turn with repeated unchanged reads stops via the no-progress guard', async () => {
   const workspace = await mkdtemp(join(tmpdir(), 'aicode-planwithdraw-'));
   try {
-    const offered: string[][] = [];
     let calls = 0;
     const provider = {
       name: 'mock' as const,
       model: 'mock',
-      async complete(request: { messages: Array<{ role: string; content: string }>; tools: Array<{ name: string }> }) {
+      async complete() {
         calls += 1;
-        offered.push(request.tools.map((t) => t.name));
-        // A distinct pattern each time: an identical call would be caught by the
-        // duplicate-tool guard and never reach the withdrawal check under test.
-        return { actions: [{ type: 'tool' as const, tool: 'list_files', input: { pattern: `src/${calls}/**` }, callId: `c${calls}` }] };
+        return { actions: [{ type: 'tool' as const, tool: 'list_files', input: { pattern: 'src/**/*.ts' }, callId: `c${calls}` }] };
       },
     };
     const { runtime } = await makeRuntime(workspace, provider);
     runtime.config.maxSteps = 20;
     await runPromptMode(runtime, LARGE_GOAL);
 
-    assert.ok(offered.length > 0);
-    // Every step before the last keeps the real toolset.
-    assert.ok(offered[0].includes('list_files'), 'the survey must start with the read tools');
-    const last = offered[offered.length - 1];
-    assert.deepEqual(last, ['propose_plan'], `the final step must offer only propose_plan, got: ${last.join(', ')}`);
-
-    // The withdrawn call was refused, not executed.
-    const session = runtime.session;
-    const refused = session.messages.filter((m) => m.role === 'tool' && m.name === 'list_files' && String(m.content).includes('不可用'));
-    assert.ok(refused.length > 0, 'a stale read on the final step must be refused');
-    // And the turn still fell back to the template board rather than hanging.
+    assert.ok(calls < 20, 'repeated unchanged observations must stop without a fixed eight-step cap');
     const boards = await new TaskBoardStore(workspace).list();
     assert.equal(boards.length, 1);
   } finally {

@@ -56,7 +56,11 @@ export async function extractTestableEntities(filePath: string, workspaceRoot: s
   functions: FunctionSignature[];
   classes: ClassSignature[];
 }> {
-  const sourceFile = await parseSourceFile(filePath, workspaceRoot);
+  // parseSourceFile takes the display path and the absolute file path
+  // separately. Passing workspaceRoot as the second argument made every
+  // generated-test request look for a directory as if it were the source
+  // file, so valid workspace files were reported as unparseable.
+  const sourceFile = await parseSourceFile(filePath, filePath);
   if (!sourceFile) {
     throw new Error(`Failed to parse ${filePath}`);
   }

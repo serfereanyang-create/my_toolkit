@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AgentRuntime } from '../src/agent/agent.js';
@@ -46,6 +46,13 @@ test('a turn is not cut off by any step ceiling', async () => {
   try {
     // 250 tool round-trips — comfortably past the old 200 default.
     const TOTAL = 250;
+    // Each actual directory produces a distinct observation. Passing an ignored
+    // `pattern` to list_files only rereads the workspace and tests stagnation.
+    for (let index = 1; index <= TOTAL; index += 1) {
+      const path = join(workspace, 'src', String(index));
+      await mkdir(path, { recursive: true });
+      await writeFile(join(path, `progress-${index}.txt`), `observation ${index}`);
+    }
     let calls = 0;
     const provider = {
       name: 'mock' as const,
@@ -55,16 +62,20 @@ test('a turn is not cut off by any step ceiling', async () => {
         if (calls <= TOTAL) {
           // A distinct input each time so the duplicate-call guard does not skip
           // it — this is a genuinely long run, not a repeated no-op.
-          return { actions: [{ type: 'tool' as const, tool: 'list_files', input: { pattern: `src/${calls}/**` }, callId: `c${calls}` }] };
+          return { actions: [{ type: 'tool' as const, tool: 'list_files', input: { path: `src/${calls}`, maxFiles: 10 }, callId: `c${calls}` }] };
         }
         return { actions: [{ type: 'message' as const, content: 'TASK_DONE: 全部完成' }] };
       },
     };
-    const { runtime } = await makeRuntime(workspace, provider);
+    const { runtime, sessions, session } = await makeRuntime(workspace, provider);
     const result = await runAgentTurn(runtime, '长任务');
 
     assert.equal(result.ok, true);
     assert.equal(calls, TOTAL + 1, `expected ${TOTAL + 1} model calls, got ${calls}`);
+    assert.equal(session.toolCalls.length, TOTAL);
+    assert.ok(session.toolCalls.every(call => call.ok));
+    assert.equal(new Set(session.toolCalls.map(call => call.output)).size, TOTAL);
+    assert.equal((await sessions.load(session.id)).toolCalls.length, TOTAL);
     // The old failure mode must be gone entirely.
     assert.doesNotMatch(String(result.finalAnswer ?? ''), /max steps/);
   } finally {

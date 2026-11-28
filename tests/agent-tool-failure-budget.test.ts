@@ -37,24 +37,26 @@ async function makeRuntime(root: string, provider: Provider, tools: FixtureTool[
   } as unknown as AgentRuntime;
 }
 
-test('three consecutive ordinary tool failures stop the real turn with the original cause before maxSteps', async () => {
+test('three distinct ordinary failures preserve their causes and permit another route to finish', async () => {
   const root = await mkdtemp(join(tmpdir(), 'aicode-failure-budget-streak-'));
   const maxSteps = 12;
   const executed: string[] = [];
   let providerCalls = 0;
-  const tools = Array.from({ length: maxSteps }, (_, index) => {
+  const tools = Array.from({ length: 4 }, (_, index) => {
     const name = `failure_budget_consecutive_${index + 1}`;
     return fixtureTool(name, async () => {
       executed.push(name);
-      return { ok: false, output: `Ordinary lookup failure: consecutive candidate ${index + 1} is unavailable.` };
+      return index < 3 ? { ok: false, output: `Ordinary lookup failure: consecutive candidate ${index + 1} is unavailable.` }
+        : { ok: true, output: 'Fourth route resolved the candidate.' };
     });
   });
   const provider: Provider = {
     name: 'openai',
     model: 'test-model',
     async complete() {
-      const tool = tools[providerCalls]!;
       providerCalls += 1;
+      if (providerCalls === 5) return { actions: [{ type: 'message', content: 'Resolved through the fourth route.' }] };
+      const tool = tools[providerCalls - 1]!;
       return { actions: [{ type: 'tool', tool: tool.name, input: { candidate: `candidate-${providerCalls}` }, callId: `streak-${providerCalls}` }] };
     },
   };
@@ -62,19 +64,18 @@ test('three consecutive ordinary tool failures stop the real turn with the origi
   try {
     const runtime = await makeRuntime(root, provider, tools, maxSteps);
     const result = await runAgentTurn(runtime, 'Resolve the fixture candidate.');
-    assert.equal(providerCalls, 3, 'the failure budget must stop after three model calls, before the 12-step watchdog');
-    assert.deepEqual(executed, tools.slice(0, 3).map((tool) => tool.name), 'three distinct tools must actually execute without a circuit-breaker refusal');
-    assert.equal(result.ok, false);
-    assert.equal(result.hadTerminalFailure, true);
-    assert.equal(result.outcome, 'failed');
-    assert.match(result.reason ?? '', /Ordinary lookup failure: consecutive candidate 3 is unavailable\./);
-    assert.doesNotMatch(result.reason ?? '', /max\s*steps|step budget|熔断|cooldown/i);
-    assert.equal(result.finalAnswer, result.reason);
-    assert.deepEqual(runtime.session.toolCalls.map((call) => call.ok), [false, false, false]);
-    assert.deepEqual(runtime.session.finalAnswers, [result.reason]);
+    assert.equal(providerCalls, 5);
+    assert.deepEqual(executed, tools.map((tool) => tool.name));
+    assert.equal(result.ok, true);
+    assert.equal(result.outcome, 'done');
+    assert.equal(result.reason, undefined);
+    assert.match(runtime.session.toolCalls[2]?.output ?? '', /Ordinary lookup failure: consecutive candidate 3 is unavailable\./);
+    assert.equal(result.finalAnswer, 'Resolved through the fourth route.');
+    assert.deepEqual(runtime.session.toolCalls.map((call) => call.ok), [false, false, false, true]);
+    assert.deepEqual(runtime.session.finalAnswers, [result.finalAnswer]);
     const persisted = await runtime.sessions.load(runtime.session.id);
     assert.deepEqual(persisted.toolCalls, JSON.parse(JSON.stringify(runtime.session.toolCalls)));
-    assert.deepEqual(persisted.finalAnswers, [result.reason]);
+    assert.deepEqual(persisted.finalAnswers, [result.finalAnswer]);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -123,7 +124,7 @@ test('an ordinary failure injects a next-request recovery instruction and a corr
     assert.equal(requests.length, 4, 'the corrected success must allow another tool call and the final answer');
     const recovery = requests[1]?.at(-1);
     assert.equal(recovery?.role, 'user', 'recovery must be appended to the immediate next provider request');
-    assert.match(recovery?.content ?? '', /<tool-failure attempt="1\/3">/);
+    assert.match(recovery?.content ?? '', /<tool-failure attempt="1">/);
     assert.match(recovery?.content ?? '', /failure_budget_repair_lookup/);
     assert.ok(recovery?.content.includes(failure), 'the recovery instruction must preserve the tool error');
     assert.match(recovery?.content ?? '', /换一条路|Take another route/i);
@@ -150,13 +151,13 @@ test('an ordinary failure injects a next-request recovery instruction and a corr
   }
 });
 
-test('successful calls reset the consecutive streak but eight ordinary failures still exhaust the real turn budget', async () => {
+test('distinct failed routes and successful observations can continue past eight total failures', async () => {
   const root = await mkdtemp(join(tmpdir(), 'aicode-failure-budget-total-'));
   const maxSteps = 24;
   const executed: string[] = [];
   const recoveryHints: string[] = [];
   let providerCalls = 0;
-  const tools = Array.from({ length: maxSteps }, (_, index) => {
+  const tools = Array.from({ length: 20 }, (_, index) => {
     const fails = index % 2 === 0;
     const name = `failure_budget_total_${fails ? 'failure' : 'success'}_${index + 1}`;
     return fixtureTool(name, async () => {
@@ -172,8 +173,9 @@ test('successful calls reset the consecutive streak but eight ordinary failures 
     async complete(request: ProviderRequest) {
       const newest = request.messages.at(-1);
       if (newest?.content.includes('<tool-failure')) recoveryHints.push(newest.content);
-      const tool = tools[providerCalls]!;
       providerCalls += 1;
+      if (providerCalls === 21) return { actions: [{ type: 'message', content: 'All candidates examined.' }] };
+      const tool = tools[providerCalls - 1]!;
       return { actions: [{ type: 'tool', tool: tool.name, input: { candidate: `total-${providerCalls}` }, callId: `total-${providerCalls}` }] };
     },
   };
@@ -181,25 +183,22 @@ test('successful calls reset the consecutive streak but eight ordinary failures 
   try {
     const runtime = await makeRuntime(root, provider, tools, maxSteps);
     const result = await runAgentTurn(runtime, 'Resolve the fixture candidates.');
-    assert.equal(providerCalls, 15, 'eight failures interleaved with seven successes must stop before the 24-step watchdog');
-    assert.deepEqual(executed, tools.slice(0, 15).map((tool) => tool.name), 'every attempt must execute a distinct tool rather than hit a prior tool cooldown');
-    assert.deepEqual(runtime.session.toolCalls.map((call) => call.ok), Array.from({ length: 15 }, (_, index) => index % 2 === 1));
-    assert.equal(runtime.session.toolCalls.filter((call) => !call.ok).length, 8);
-    assert.equal(runtime.session.toolCalls.filter((call) => call.ok).length, 7);
-    assert.equal(recoveryHints.length, 7, 'the first seven failures must each permit recovery');
-    for (const hint of recoveryHints) {
-      assert.match(hint, /<tool-failure attempt="1\/3">/, 'each success resets only the consecutive failure count');
+    assert.equal(providerCalls, 21);
+    assert.deepEqual(executed, tools.map((tool) => tool.name));
+    assert.deepEqual(runtime.session.toolCalls.map((call) => call.ok), Array.from({ length: 20 }, (_, index) => index % 2 === 1));
+    assert.equal(runtime.session.toolCalls.filter((call) => !call.ok).length, 10);
+    assert.equal(runtime.session.toolCalls.filter((call) => call.ok).length, 10);
+    assert.equal(recoveryHints.length, 10);
+    for (const [index, hint] of recoveryHints.entries()) {
+      assert.ok(hint.includes(`<tool-failure attempt="${index + 1}">`), 'failure count is diagnostic and carries no execution quota');
     }
-    assert.equal(result.ok, false);
-    assert.equal(result.hadTerminalFailure, true);
-    assert.equal(result.outcome, 'failed');
-    assert.match(result.reason ?? '', /Ordinary lookup failure: total candidate 15 is unavailable\./);
-    assert.doesNotMatch(result.reason ?? '', /max\s*steps|step budget|熔断|cooldown/i);
-    assert.equal(result.finalAnswer, result.reason);
-    assert.deepEqual(runtime.session.finalAnswers, [result.reason]);
+    assert.equal(result.ok, true);
+    assert.equal(result.outcome, 'done');
+    assert.equal(result.reason, undefined);
+    assert.deepEqual(runtime.session.finalAnswers, ['All candidates examined.']);
     const persisted = await runtime.sessions.load(runtime.session.id);
     assert.deepEqual(persisted.toolCalls, JSON.parse(JSON.stringify(runtime.session.toolCalls)));
-    assert.deepEqual(persisted.finalAnswers, [result.reason]);
+    assert.deepEqual(persisted.finalAnswers, [result.finalAnswer]);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

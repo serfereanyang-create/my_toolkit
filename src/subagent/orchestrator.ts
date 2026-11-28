@@ -133,6 +133,8 @@ export async function runSubAgentBatch(
   let settled = 0;
   let inFlight = 0;
   let parentCancelled = false;
+  const isParentCancelled = () => parentRuntime.cancelRequested?.() === true
+    || parentRuntime.requestSignal?.aborted === true;
 
   // Workers park here when the ready queue is momentarily empty but tasks are
   // still running; completing a task wakes them with newly unblocked work.
@@ -201,7 +203,7 @@ export async function runSubAgentBatch(
         // a safe boundary (between steps) instead of us killing a live process.
         cancelRequested: () => {
           if (Date.now() > deadline) { stopReason = 'timeout'; return true; }
-          if (parentRuntime.cancelRequested?.() === true) { stopReason = 'parent'; return true; }
+          if (isParentCancelled()) { stopReason = 'parent'; return true; }
           return false;
         },
       });
@@ -233,13 +235,40 @@ export async function runSubAgentBatch(
       parentCancelled = true;
     }
 
+    // runner emits the normal completion event before the orchestrator knows
+    // whether the cooperative stop was caused by the parent or the timeout.
+    // Send one corrective terminal event so the desktop directory does not
+    // downgrade both cases to a generic failure.
+    if (stopReason !== null) {
+      try {
+        parentRuntime.subagentEmit?.({
+          phase: 'done',
+          id: result.id,
+          goal: spec.label?.trim() || spec.goal,
+          expert: spec.expert,
+          ok: result.ok,
+          answer: result.answer,
+          subSessionId: result.sessionId,
+          durationMs: result.durationMs,
+          steps: result.steps,
+          ...(result.timedOut ? { timedOut: true } : {}),
+          ...(result.cancelled ? { cancelled: true } : {}),
+          ...(result.segments ? { segments: result.segments } : {}),
+        });
+      } catch (err) {
+        // A failed observer must not reject Promise.all while sibling runners
+        // still hold slots and write locks. Preserve the error on this result.
+        result.answer += `\n子智能体状态通知失败：${err instanceof Error ? err.message : String(err)}`;
+      }
+    }
+
     record(result);
     release(id);
   };
 
   const worker = async (): Promise<void> => {
     while (settled < total) {
-      if (parentCancelled || parentRuntime.cancelRequested?.() === true) {
+      if (parentCancelled || isParentCancelled()) {
         parentCancelled = true;
         notify();
         return;

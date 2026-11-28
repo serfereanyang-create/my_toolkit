@@ -369,6 +369,63 @@ export function networkTargets(text: string, remoteShell = false): string[] {
   return found;
 }
 
+/** File inputs read by network clients; literal --data-raw/--form-string do not read files. */
+function networkInputTargets(program: string, args: string[]): Array<{ path: string; opaque?: boolean }> {
+  const targets: Array<{ path: string; opaque?: boolean }> = [];
+  const curl = program === 'curl';
+  for (let index = 0; index < args.length; index++) {
+    const arg = args[index]!;
+    let flag = arg;
+    let value: string | undefined;
+    let shortValue = false;
+    const inline = curl
+      ? /^(--[\w-]+)=(.*)$/.exec(arg)
+      : /^(-{1,2}[\w-]+)[=:](.*)$/.exec(arg);
+    if (inline) { flag = inline[1]!; value = inline[2]!; }
+    if (curl && /^-[^-]/.test(arg)) {
+      // Stop at the first option taking a value: -fsSd@file uploads a file,
+      // while -oTd@file names an output file and contains no upload option.
+      for (let offset = 1; offset < arg.length; offset++) {
+        if (!'AbcCdeEFHKmoPQrTtuUwXxyYzD'.includes(arg[offset]!)) continue;
+        flag = `-${arg[offset]}`;
+        value = arg.slice(offset + 1) || undefined;
+        shortValue = true;
+        break;
+      }
+    }
+    const direct = curl
+      ? ['-T', '--upload-file', '-K', '--config'].includes(flag)
+      : ['--post-file', '--body-file', '-infile'].includes(flag.toLowerCase());
+    const data = curl && ['-d', '--data', '--data-ascii', '--data-binary', '-H', '--header', '--proxy-header'].includes(flag);
+    const encoded = curl && flag === '--data-urlencode';
+    const form = curl && (flag === '-F' || flag === '--form');
+    if (!direct && !data && !encoded && !form) {
+      // Values of literal-payload and other value-taking options are data,
+      // even if they look like another flag (e.g. --data-raw "-d@.env").
+      if (value === undefined && (shortValue || (curl && [
+        '--data-raw', '--form-string', '--user-agent', '--request', '--output',
+        '--url', '--user', '--proxy', '--proxy-user', '--referer', '--write-out',
+      ].includes(flag)))) index++;
+      continue;
+    }
+    if (value === undefined) value = args[++index];
+    if (!value) continue;
+    if (direct) targets.push({ path: value, opaque: flag === '-K' || flag === '--config' });
+    else if (data && value.startsWith('@')) targets.push({ path: value.slice(1) });
+    else if (encoded) {
+      // name=value / =value are literal; name@file / @file read a file.
+      const at = value.indexOf('@');
+      if (at >= 0 && !value.slice(0, at).includes('=')) targets.push({ path: value.slice(at + 1) });
+    } else if (form) {
+      const body = value.slice(value.indexOf('=') + 1);
+      if (body.startsWith('@') || body.startsWith('<')) {
+        for (const file of body.slice(1).split(',')) targets.push({ path: file.replace(/^@/, '').split(';')[0]! });
+      }
+    }
+  }
+  return targets;
+}
+
 /** `curl -o <path>` / `wget -O <path>` / `--output=<path>`：下载内容往哪写。 */
 export function outputTargets(args: string[]): string[] {
   const targets: string[] = [];
@@ -510,6 +567,10 @@ type AnalyzeOptions = {
   readRoots?: string[];
   /** 网络白名单；给了就按它判 curl/ssh 之类。 */
   networkAllowlist?: string[];
+  /** 完全访问下允许 shell 连接本机回环/私网服务。 */
+  allowPrivateNetwork?: boolean;
+  /** Only the approval policy grants full-access public shell egress. */
+  allowPublicNetwork?: boolean;
   /** git 子命令级破坏性判断（policy 注入）。 */
   destructiveGit?: DestructiveGitPredicate;
 };
@@ -597,10 +658,26 @@ function analyzeTokens(
   }
 
   if (NETWORK_PROGRAMS.has(program) || REMOTE_SHELL_PROGRAMS.has(program)) {
+    // Destination permission never grants permission to read local secrets.
+    // Keep .env upload-specific: ordinary local .env editing is unaffected.
+    const inputs = networkInputTargets(program, args);
+    for (const { path: target } of inputs) {
+      const resolved = resolveTarget(target, options.workspaceRoot);
+      if (isCredentialPath(resolved) || /(?:^|\/)\.env(?:\.|\/|$)/i.test(resolved)) {
+        return { verdict: 'blocked', reason: `${program} 的网络输入包含凭据或敏感文件 ${target}`, segments };
+      }
+      const roots = options.readRoots?.length ? options.readRoots : DEFAULT_READ_ROOTS;
+      if (target !== '-' && isAbsoluteTarget(target) && !underAnyRoot(resolved, roots)) {
+        return { verdict: 'blocked', reason: `${program} 在读允许范围之外的网络输入 ${target}`, segments };
+      }
+    }
     for (const target of networkTargets(detailed.map((token) => token.text).join(' '), REMOTE_SHELL_PROGRAMS.has(program))) {
       // 没有配置白名单时不做网络判断（配置层负责），有白名单就一视同仁。
       if (!options.networkAllowlist) continue;
-      const verdict = evaluateNetworkTarget(target, options.networkAllowlist);
+      const verdict = evaluateNetworkTarget(target, options.networkAllowlist, {
+        allowPrivateNetwork: options.allowPrivateNetwork,
+        purpose: options.allowPublicNetwork ? 'full-access' : undefined,
+      });
       if (!verdict.ok) {
         return {
           verdict: 'blocked',
@@ -618,6 +695,9 @@ function analyzeTokens(
       if (options.workspaceRoot && !isInsideWorkspaceTarget(target, options.workspaceRoot)) {
         return { verdict: 'blocked', reason: `${program} 把下载内容写到工作区之外 ${target}`, segments };
       }
+    }
+    if (inputs.some((input) => input.opaque || input.path === '-' || /[*?{}\[\]$%`]/.test(input.path))) {
+      return { verdict: 'prompt', reason: `${program} 的网络输入或配置无法静态检查，需要确认`, segments };
     }
   }
 
@@ -766,6 +846,10 @@ export function analyzeCommand(
     readRoots?: string[];
     /** 网络白名单（policy 层给；不给就不判出网）。 */
     networkAllowlist?: string[];
+    /** 完全访问下允许 shell 连接本机回环/私网服务。 */
+    allowPrivateNetwork?: boolean;
+    /** 完全访问的公共出网权限；不覆盖用户显式配置的主机列表。 */
+    allowPublicNetwork?: boolean;
     /** git 子命令级破坏性判断（policy 层给；不给就不做该判断）。 */
     destructiveGit?: DestructiveGitPredicate;
   } = {},
@@ -787,6 +871,8 @@ export function analyzeCommand(
       shell,
       readRoots: options.readRoots,
       networkAllowlist: options.networkAllowlist,
+      allowPrivateNetwork: options.allowPrivateNetwork,
+      allowPublicNetwork: options.allowPublicNetwork,
       destructiveGit: options.destructiveGit,
     });
     collected.push(...analysis.segments);

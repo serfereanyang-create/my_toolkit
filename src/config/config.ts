@@ -6,6 +6,7 @@ import { isApprovalMode } from '../providers/types.js';
 import type { ToolScope } from '../tools/scope.js';
 import { VENDOR_PROFILES, firstEnv, isVendorId } from '../providers/vendors.js';
 import { DEFAULT_DELEGATION_LEVEL } from '../agent/toolStrategy.js';
+import { PUBLIC_READ_NETWORK } from '../safety/network.js';
 
 /**
  * Read a config's delegation level, applying the default for an absent value.
@@ -97,6 +98,7 @@ export async function loadConfig(args: CliArgs, env: NodeJS.ProcessEnv = process
     backgroundBrowserOnly: args.backgroundBrowserOnly ?? false,
     excelAutomation: args.excelAutomation ?? false,
     allowedApps: args.allowedApps,
+    enabledPluginTools: args.enabledPluginTools,
     apiKey: apiKeyFromEnv(provider, env) ?? mergedFileConfig.apiKey,
     approval: args.approval ?? approvalFromEnv(env) ?? mergedFileConfig.approval ?? 'ask',
     workspaceRoot,
@@ -145,9 +147,12 @@ export async function loadConfig(args: CliArgs, env: NodeJS.ProcessEnv = process
   };
 }
 
-// A conservative default allowlist of read-only reference sources. Users extend
-// this via .aicode/config.json `network.allowlist` or AICODE_NETWORK_ALLOWLIST.
+// Public web research is enabled by default. SSRF/private-target checks still
+// run in safety/network.ts. The public-read capability is scoped by the trusted
+// calling tool; it is not an egress wildcard for shell/POST/download. Users can
+// replace the list via .aicode/config.json or AICODE_NETWORK_ALLOWLIST.
 export const DEFAULT_NETWORK_ALLOWLIST = [
+  PUBLIC_READ_NETWORK,
   'wikipedia.org',
   'developer.mozilla.org',
   // github.com covers api.github.com and raw.githubusercontent.com through the
@@ -161,8 +166,10 @@ export const DEFAULT_NETWORK_ALLOWLIST = [
   'nodejs.org',
   // Provider docs and API references the model cites constantly.
   'openai.com',
-  // Search endpoint used by the web_search tool (DuckDuckGo HTML, no API key).
+  // Search endpoints used by the web_search tool (Bing RSS / DuckDuckGo HTML,
+  // no API key). Keep this aligned with src/tools/search-web.ts.
   'duckduckgo.com',
+  'bing.com',
 ];
 
 function resolveNetworkConfig(
@@ -369,9 +376,9 @@ async function readFileConfig(path: string): Promise<FileConfig> {
   try {
     const text = await readFile(path, 'utf8');
     // Windows Notepad and some PowerShell redirects write UTF-8 with a BOM.
-    // `JSON.parse('﻿{...}')` throws, which used to stop the CLI before it
+    // `JSON.parse('\uFEFF{...}')` throws, which used to stop the CLI before it
     // could even report a config error.
-    const parsed = JSON.parse(text.replace(/^﻿/, '')) as unknown;
+    const parsed = JSON.parse(text.replace(/^\uFEFF/, '')) as unknown;
     if (!isRecord(parsed)) throw new Error('expected a JSON object');
     return normalizeFileConfig(parsed);
   } catch (error) {

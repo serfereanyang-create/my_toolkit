@@ -251,6 +251,17 @@ export function resolveToolScopeForTurn(options: {
   // Preserve the existing explicit high/max expansion, including for a small
   // prompt whose caller deliberately requested stronger reasoning.
   if (options.reasoningEffort === 'high' || options.reasoningEffort === 'max') return 'full';
+
+  // Local execution requests need the structured shell/process tools even when
+  // the task is otherwise small. Compact mode intentionally omits run_command;
+  // leaving it omitted makes "run this in the terminal" fall back to prose or
+  // an unavailable tool, which is a capability failure rather than a scope
+  // preference. Computer-control tools are injected separately, but standard
+  // keeps the terminal route available alongside them.
+  if (/(终端|命令提示符|powershell|cmd\.exe|shell|terminal|run\s+(?:this|the)|执行命令|运行命令|启动程序|安装依赖|install\s+dependencies)/i.test(options.prompt)) {
+    return 'standard';
+  }
+
   if (complexity === 'small') return 'compact';
   return 'standard';
 }

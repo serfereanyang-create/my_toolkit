@@ -98,5 +98,5 @@ export class ToolHealthTracker {
   }
 }
 
-/** 进程级默认实例（agent 主循环共享）。 */
+/** 进程级诊断统计；主循环不以它拒绝其他目标或会话的调用。 */
 export const globalToolHealth = new ToolHealthTracker();

@@ -204,6 +204,7 @@ export function createAnthropicProvider(options: AnthropicProviderOptions): Prov
             type: 'tool' as const,
             tool: block.name ?? 'unknown_tool',
             input: parseToolArguments(block.inputJson).input,
+            ...(block.id ? { callId: block.id } : {}),
           }))
           .filter((action) => action.tool !== 'unknown_tool');
         if (actions.length > 0) return { actions, thinking: thinkingParts.join('') || undefined, usage, streamMetrics: metrics.finish(), raw: { stream: events, text: textParts.join('') } };

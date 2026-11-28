@@ -2,9 +2,12 @@ import { formatSandboxResult, runSandboxedCommand } from '../safety/sandbox.js';
 import type { ToolDefinition } from '../tools/types.js';
 import { readPluginManifest, type PluginToolManifest } from './manifest.js';
 
-export async function loadPluginTools(workspaceRoot: string): Promise<ToolDefinition[]> {
+export async function loadPluginTools(workspaceRoot: string, enabledPluginTools?: string[]): Promise<ToolDefinition[]> {
   const manifest = await readPluginManifest(workspaceRoot);
-  return (manifest.tools ?? []).map(pluginToolDefinition);
+  const enabled = enabledPluginTools === undefined ? undefined : new Set(enabledPluginTools);
+  return (manifest.tools ?? [])
+    .filter((tool) => enabled === undefined || enabled.has(tool.name))
+    .map(pluginToolDefinition);
 }
 
 function pluginToolDefinition(tool: PluginToolManifest): ToolDefinition<{ command: string; timeoutMs: number }> {

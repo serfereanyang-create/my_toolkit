@@ -1,6 +1,6 @@
 import { mkdir, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { deflateRawSync } from 'node:zlib';
 import type { ToolDefinition } from './types.js';
 import { pathScopeFor, resolveWorkspacePath, type PathScope } from '../safety/policy.js';
@@ -208,11 +208,28 @@ export function resolveDesktopPath(path: string, defaultName = '新建文档.doc
 
 export function resolveOfficeOutputPath(workspaceRoot: string, targetPath: string, scope: PathScope = 'workspace') {
   const normalized = targetPath.replace(/\\/g, '/');
-  if (/^desktop(?:\/|$)/i.test(normalized) || isAbsolute(targetPath) || /^[A-Za-z]:[\\/]/.test(targetPath)) {
-    return resolveDesktopPath(targetPath);
+  if (/^desktop(?:\/|$)/i.test(normalized)) {
+    return insideDesktop(resolveDesktopPath(targetPath));
+  }
+  if (isAbsolute(targetPath) || /^[A-Za-z]:[\\/]/.test(targetPath)) {
+    // An absolute path is only allowed when the session is unrestricted. Under
+    // workspace scope it must still resolve inside the workspace, otherwise
+    // `C:/Windows/evil.docx` (or `desktop/../../../Windows/evil.docx`) escaped.
+    if (scope === 'unrestricted') return resolve(targetPath);
+    return resolveWorkspacePath(workspaceRoot, targetPath, scope);
   }
   if (normalized.includes('/')) return resolveWorkspacePath(workspaceRoot, targetPath, scope);
-  return resolveDesktopPath(targetPath);
+  return insideDesktop(resolveDesktopPath(targetPath));
+}
+
+/** `join()` collapses `..`, so a desktop alias must be re-checked after it. */
+function insideDesktop(target: string) {
+  const desktop = join(homedir(), 'Desktop');
+  const rel = relative(desktop, target);
+  if (rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+    throw new Error(`Path escapes the desktop folder: ${target}`);
+  }
+  return target;
 }
 
 function withDocxExtension(path: string) {

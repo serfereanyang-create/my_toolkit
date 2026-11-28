@@ -23,6 +23,12 @@ test('resolveToolScope maps auto mode from task size and reasoning effort', () =
   assert.equal(resolveToolScope({ requested: 'auto', prompt: 'open file', shouldUseTaskBoard: false, reasoningEffort: 'high' }), 'full');
 });
 
+test('auto scope exposes terminal execution for explicit local command requests', () => {
+  const scope = resolveToolScope({ requested: 'auto', prompt: '在终端运行 npm test', shouldUseTaskBoard: false, reasoningEffort: 'off' });
+  assert.equal(scope, 'standard');
+  assert.ok(names(scope).includes('run_command'));
+});
+
 test('manual tool scope override wins over auto mapping', () => {
   assert.equal(resolveToolScope({ requested: 'compact', prompt: '实现完整登录流程并补测试', shouldUseTaskBoard: true, reasoningEffort: 'max' }), 'compact');
   assert.equal(resolveToolScope({ requested: 'full', prompt: '读取 package.json', shouldUseTaskBoard: false, reasoningEffort: 'off' }), 'full');

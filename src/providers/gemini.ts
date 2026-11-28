@@ -7,7 +7,7 @@ import { netFetch } from '../utils/net.js';
 
 export type GeminiProviderOptions = { apiKey?: string; baseUrl?: string; model: string };
 
-type GeminiPart = { text?: string; thought?: boolean; functionCall?: { name?: string; args?: unknown }; functionResponse?: unknown; inlineData?: { mimeType: string; data: string } };
+type GeminiPart = { text?: string; thought?: boolean; functionCall?: { id?: string; name?: string; args?: unknown }; functionResponse?: unknown; inlineData?: { mimeType: string; data: string } };
 type GeminiResponse = {
   candidates?: Array<{ content?: { role?: string; parts?: GeminiPart[] }; finishReason?: string }>;
   usageMetadata?: { promptTokenCount?: number; candidatesTokenCount?: number; cachedContentTokenCount?: number };
@@ -109,7 +109,7 @@ export function createGeminiProvider(options: GeminiProviderOptions): Provider {
       const parts = events.flatMap((e) => e.candidates?.[0]?.content?.parts ?? []);
       const textParts = parts.filter((p) => p.text && !p.thought).map((p) => p.text!);
       const thinking = parts.filter((p) => p.thought && p.text).map((p) => p.text!).join('') || undefined;
-      const actions: AgentAction[] = parts.filter((p) => p.functionCall?.name).map((p) => ({ type: 'tool' as const, tool: p.functionCall!.name!, input: p.functionCall!.args ?? {} }));
+      const actions: AgentAction[] = parts.filter((p) => p.functionCall?.name).map((p) => ({ type: 'tool' as const, tool: p.functionCall!.name!, input: p.functionCall!.args ?? {}, ...(p.functionCall!.id ? { callId: p.functionCall!.id } : {}) }));
       const usage = events.map((e) => e.usageMetadata).filter(Boolean).at(-1);
       // `promptTokenCount` includes the cached content; keep the shared shape
       // net-of-cache so cache-hit rate and cost are not double counted.

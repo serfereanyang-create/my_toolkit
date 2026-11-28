@@ -154,13 +154,21 @@ function answerSmallTalk(prompt: string) {
 }
 
 function latestUserMessage(messages: AgentMessage[]) {
-  return [...messages].reverse().find((message) => message.role === 'user');
+  return [...messages].reverse().find(isTaskMessage);
 }
 
 function currentTurnToolCount(messages: AgentMessage[]) {
-  const lastUserIndex = findLastIndex(messages, (message) => message.role === 'user');
+  const lastUserIndex = findLastIndex(messages, isTaskMessage);
   if (lastUserIndex < 0) return 0;
   return messages.slice(lastUserIndex + 1).filter((message) => message.role === 'tool').length;
+}
+
+// The agent injects complete reminder envelopes as user-role messages. They
+// guide the existing task and must not reset this deterministic demo's plan.
+// Anchor the whole envelope so a real request quoting a tag still starts a turn.
+function isTaskMessage(message: AgentMessage): boolean {
+  return message.role === 'user'
+    && !/^\s*<(system-reminder|tool-failure|tool-blocked)\b[^>]*>[\s\S]*<\/\1>\s*$/.test(message.content);
 }
 
 function findLastIndex<T>(items: T[], predicate: (item: T) => boolean) {

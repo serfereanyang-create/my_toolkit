@@ -3,6 +3,7 @@ import { supervisorFor } from '../agent/agent.js';
 import { createProvider } from '../providers/index.js';
 import { type ResolvedTier } from '../dispatch/tierRouter.js';
 import { DESTRUCTIVE_CONFIRM_REASON, isDestructiveApprovalRequest } from '../safety/policy.js';
+import { reserveSubagentSlot } from './budget.js';
 import { resolveDispatchSelection } from '../dispatch/plan.js';
 import { completeWithFallback, configForTier, isFallbackWorthy, tierProvider } from '../dispatch/tierProvider.js';
 
@@ -417,7 +418,70 @@ export { DESTRUCTIVE_CONFIRM_REASON, isDestructiveApprovalRequest };
  * 单段步数用尽时不停在这里：runSubAgentWithRollover 会新开一个会话，带着交接
  * 摘要继续，直到完成或段数用尽。
  */
+/**
+ * Run one sub-agent, holding a process-wide slot for its whole duration.
+ *
+ * The slot is what stops a fan-out from fanning out again without bound: the
+ * depth limit bounds a chain, `MAX_SUBAGENT_CONCURRENCY` bounds one batch, and
+ * this bounds the process. A refusal is returned as a normal failed result —
+ * see subagent/budget.ts for why it is a refusal and not a queue.
+ */
 export async function runSubAgent(
+  spec: SubAgentSpec,
+  parentRuntime: AgentRuntime,
+  upstreamResults: Map<string, SubAgentResult>,
+  parentGoal?: string,
+  options?: { cancelRequested?: () => boolean },
+): Promise<SubAgentResult> {
+  const slot = reserveSubagentSlot();
+  if (!slot.ok) {
+    const answer = `已达全局子代理并发上限（${slot.limit} 个，当前 ${slot.live} 个在跑）。`
+      + '请等已在跑的子代理完成，或直接自己完成这项工作。';
+    parentRuntime.subagentEmit?.({
+      phase: 'done',
+      id: spec.id,
+      goal: spec.label?.trim() || spec.goal,
+      expert: spec.expert,
+      ok: false,
+      answer,
+      subSessionId: '',
+      durationMs: 0,
+      steps: 0,
+    });
+    return {
+      id: spec.id,
+      goal: spec.goal,
+      expert: spec.expert,
+      ok: false,
+      answer,
+      sessionId: '',
+      durationMs: 0,
+      steps: 0,
+    };
+  }
+  try {
+    return await runSubAgentInner(spec, parentRuntime, upstreamResults, parentGoal, options);
+  } catch (err) {
+    // Setup and observer failures may happen before the rollover try/catch.
+    // Close any unit they started, even if its onChange observer throws again.
+    const supervisor = parentRuntime.supervisor;
+    if (supervisor?.snapshot().units.some(unit => unit.kind === 'subagent' && unit.id === spec.id && unit.status === 'running')) {
+      try {
+        const cancelled = parentRuntime.cancelRequested?.() === true || parentRuntime.requestSignal?.aborted === true;
+        supervisor.finish('subagent', spec.id, cancelled ? 'cancelled' : 'failed', {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      } catch {
+        // finish mutates the unit before notifying; keep the original failure.
+      }
+    }
+    throw err;
+  } finally {
+    slot.release();
+  }
+}
+
+async function runSubAgentInner(
   spec: SubAgentSpec,
   parentRuntime: AgentRuntime,
   upstreamResults: Map<string, SubAgentResult>,
@@ -430,6 +494,9 @@ export async function runSubAgent(
   options?: { cancelRequested?: () => boolean },
 ): Promise<SubAgentResult> {
   const t0 = Date.now();
+  const parentCancelled = () => parentRuntime.cancelRequested?.() === true
+    || parentRuntime.requestSignal?.aborted === true;
+  const cancelRequested = () => options?.cancelRequested?.() === true || parentCancelled();
 
   // ── 1. 找到对应专家配置 ──────────────────────────────────────────────────────
   // By profile id, and a miss is fatal. The fallback used to be "last profile
@@ -676,7 +743,7 @@ export async function runSubAgent(
       {
         segmentSteps,
         buildGoal,
-        cancelRequested: options?.cancelRequested,
+        cancelRequested,
         onSegmentStart: (segment, sessionId) => {
           // Each segment is the same logical unit continuing, so this updates the
           // existing entry (and its segment index) rather than adding a row.
@@ -697,6 +764,12 @@ export async function runSubAgent(
     );
   } catch (err) {
     const answer = err instanceof Error ? err.message : String(err);
+    const cancelled = parentCancelled();
+    supervisorFor(parentRuntime).finish('subagent', spec.id, cancelled ? 'cancelled' : 'failed', {
+      error: answer,
+      steps: totalStepsOf(),
+      sessionId: firstSessionId,
+    });
     parentRuntime.subagentEmit?.({
       phase: 'done',
       id: spec.id,
@@ -707,6 +780,7 @@ export async function runSubAgent(
       subSessionId: firstSessionId,
       durationMs: Date.now() - t0,
       steps: totalStepsOf(),
+      ...(cancelled ? { cancelled: true } : {}),
     });
     return {
       id: spec.id,
@@ -717,10 +791,12 @@ export async function runSubAgent(
       sessionId: firstSessionId,
       durationMs: Date.now() - t0,
       steps: totalStepsOf(),
+      ...(cancelled ? { cancelled: true } : {}),
     };
   }
 
-  supervisorFor(parentRuntime).finish('subagent', spec.id, outcome.ok ? 'done' : 'failed', {
+  const cancelled = !outcome.ok && parentCancelled();
+  supervisorFor(parentRuntime).finish('subagent', spec.id, outcome.ok ? 'done' : cancelled ? 'cancelled' : 'failed', {
     steps: outcome.steps,
     sessionId: outcome.sessionId || firstSessionId,
     ...(outcome.exhausted ? { error: outcome.answer } : {}),
@@ -736,6 +812,7 @@ export async function runSubAgent(
     subSessionId: outcome.sessionId || firstSessionId,
     durationMs: Date.now() - t0,
     steps: outcome.steps,
+    ...(cancelled ? { cancelled: true } : {}),
   });
 
   return {
@@ -747,6 +824,7 @@ export async function runSubAgent(
     sessionId: outcome.sessionId || firstSessionId,
     durationMs: Date.now() - t0,
     steps: outcome.steps,
+    ...(cancelled ? { cancelled: true } : {}),
     ...(segments.length > 1 ? { segments: segments.length } : {}),
     ...(outcome.exhausted ? { exhaustedSegments: true } : {}),
   };

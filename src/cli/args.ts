@@ -64,6 +64,13 @@ export function parseArgs(argv: string[]): CliArgs {
         args.allowedApps = value.split(',').map((item) => item.trim()).filter(Boolean);
         break;
       }
+      case '--enabled-plugin-tools': {
+        const value = readValue();
+        args.enabledPluginTools = value === 'none'
+          ? []
+          : value.split(',').map((item) => item.trim()).filter(Boolean);
+        break;
+      }
       case '--reasoning-effort': {
         const value = readValue();
         if (value !== 'auto' && value !== 'off' && value !== 'low' && value !== 'medium' && value !== 'high' && value !== 'max') {

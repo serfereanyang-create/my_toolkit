@@ -99,6 +99,7 @@ import { sessionAnalyticsTools } from '../usage/sessionAnalyticsTool.js';
 import { prDescriptionTools } from '../prreview/prDescriptionTool.js';
 import { commitAnalyzerTools } from '../prreview/commitAnalyzerTool.js';
 import { memoryDigestTools } from '../memory/memoryDigestTool.js';
+import { memoryTools } from '../memory/tools.js';
 import { commitLintTools } from '../prreview/commitLintTool.js';
 import { reviewChecklistTools } from '../prreview/reviewChecklistTool.js';
 import { sessionTitleTools } from '../session/sessionTitleTool.js';
@@ -126,6 +127,7 @@ import { generateAPIDocTool, generateArchitectureDocTool, generateChangelogTool,
 import { queryCallGraphTool, impactAnalysisTool, queryTypeRelationsTool, buildCodeGraphTool } from './graph.js';
 import { semanticSearchTool, findSimilarCodeTool, detectCodeClonesTool, semanticIndexStatsTool, buildSemanticIndexTool } from './semantic.js';
 import { codebaseSearchTool } from './codebase.js';
+import { discoverApplicationTool } from './applicationDiscovery.js';
 
 export function createDefaultToolRegistry(options?: { excelAutomation?: boolean }) {
   const registry = new ToolRegistry();
@@ -137,6 +139,7 @@ export function createDefaultToolRegistry(options?: { excelAutomation?: boolean 
   registry.register(tsGotoDefinitionTool);
   registry.register(tsExactReferencesTool);
   registry.register(environmentInfoTool);
+  registry.register(discoverApplicationTool);
   registry.register(cacheProbeTool);
   registry.register(projectIndexTool);
   registry.register(repoMapTool);
@@ -479,6 +482,7 @@ export function createDefaultToolRegistry(options?: { excelAutomation?: boolean 
   prDescriptionTools.forEach((tool: any) => registry.register(tool));   // PR description generator
   commitAnalyzerTools.forEach((tool: any) => registry.register(tool));   // Git hotspot & coupling analysis
   memoryDigestTools.forEach((tool: any) => registry.register(tool));   // Memory digest (plan/apply)
+  memoryTools.forEach((tool) => registry.register(tool));               // Memory list/read/versioned write
   commitLintTools.forEach((tool: any) => registry.register(tool));     // Commit message linting
   reviewChecklistTools.forEach((tool: any) => registry.register(tool)); // Review checklist generator
   sessionTitleTools.forEach((tool: any) => registry.register(tool));      // Session title suggestion

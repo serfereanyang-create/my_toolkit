@@ -374,6 +374,21 @@ function containsDestructiveGit(command: string): boolean {
   return false;
 }
 
+function containsGitPush(command: string): boolean {
+  for (const segment of splitCommandSegments(command)) {
+    const tokens = tokenizeCommand(segment.text);
+    if (!tokens.length) continue;
+    const program = tokens[0]!.trim().replace(/^['"]|['"]$/g, '').split(/[/\\]/).pop()?.toLowerCase() ?? '';
+    if (!/^git(?:\.exe)?$/.test(program)) continue;
+    let index = 1;
+    while (index < tokens.length && tokens[index]!.startsWith('-')) {
+      index += /^(?:-C|--git-dir|--work-tree|-c|--namespace|--exec-path)$/i.test(tokens[index]!) ? 2 : 1;
+    }
+    if (tokens[index]?.toLowerCase() === 'push') return true;
+  }
+  return false;
+}
+
 /**
  * The git rule set, exported so `analyzeCommand` can apply it inside segments.
  *
@@ -511,15 +526,23 @@ export function isAutoAllowedWrite(
  *
  * Returns the refusal reason, or null when nothing hard-denies.
  */
+function networkPurposeFor(options: { mode: ApprovalMode; toolName?: string }): 'read' | 'full-access' | undefined {
+  if (['fetch_url', 'web_search', 'background_browser_open', 'background_browser_navigate'].includes(options.toolName ?? '')) return 'read';
+  if (options.mode === 'auto' && ['http_post', 'download_file', 'background_browser_download'].includes(options.toolName ?? '')) return 'full-access';
+  return undefined;
+}
+
 function hardDenyReason(options: {
   risk: ToolRisk;
+  mode: ApprovalMode;
+  toolName?: string;
   command?: string;
   url?: string;
   networkAllowlist?: string[];
   workspaceRoot: string;
 }): string | null {
   if (options.risk === 'network') {
-    const verdict = evaluateNetworkTarget(options.url ?? '', options.networkAllowlist ?? []);
+    const verdict = evaluateNetworkTarget(options.url ?? '', options.networkAllowlist ?? [], { purpose: networkPurposeFor(options) });
     return verdict.ok ? null : verdict.reason;
   }
   if (options.risk !== 'shell') return null;
@@ -528,6 +551,8 @@ function hardDenyReason(options: {
     workspaceRoot: options.workspaceRoot,
     readRoots: readableRootsFor(options.workspaceRoot),
     networkAllowlist: options.networkAllowlist,
+    allowPrivateNetwork: options.mode === 'auto' && options.toolName === 'run_command',
+    allowPublicNetwork: options.mode === 'auto' && options.toolName === 'run_command',
     destructiveGit: isDestructiveGitInvocation,
   });
   if (analysis.verdict === 'blocked') return `blocked destructive command pattern: ${analysis.reason}`;
@@ -546,6 +571,8 @@ export { isCredentialPath } from './commandAnalysis.js';
 export function decideApproval(options: {
   mode: ApprovalMode;
   risk: ToolRisk;
+  /** Calling tool name, when the request came through ToolRegistry. */
+  toolName?: string;
   command?: string;
   targetPath?: string;
   url?: string;
@@ -614,7 +641,7 @@ export function decideApproval(options: {
   }
 
   if (options.risk === 'network') {
-    const verdict = evaluateNetworkTarget(options.url ?? '', options.networkAllowlist ?? []);
+    const verdict = evaluateNetworkTarget(options.url ?? '', options.networkAllowlist ?? [], { purpose: networkPurposeFor(options) });
     if (!verdict.ok) {
       return { allowed: false, needsPrompt: false, reason: verdict.reason };
     }
@@ -634,6 +661,8 @@ export function decideApproval(options: {
       // 因为换了层就绕过去。
       readRoots: readableRootsFor(options.workspaceRoot),
       networkAllowlist: options.networkAllowlist,
+      allowPrivateNetwork: options.mode === 'auto' && options.toolName === 'run_command',
+      allowPublicNetwork: options.mode === 'auto' && options.toolName === 'run_command',
       // 同一份 git 破坏性规则也用在分段里：`cmd /c "git clean -fdx"` 的第一段
       // 是 cmd，policy 的整串判断看不到里面的 git。
       destructiveGit: isDestructiveGitInvocation,
@@ -689,13 +718,19 @@ export function decideApproval(options: {
     if (isAllowedAppCommand(command, options.allowedApps)) {
       return { allowed: true, needsPrompt: false, reason: 'command runs an always-allowed app' };
     }
-    // "任意应用": auto mode may run any non-destructive command.
+    // 完全访问 is the approval mode shown in the composer. It must be the
+    // authoritative switch for ordinary shell execution; otherwise the UI can
+    // say "完全访问" while a harmless local curl/npm/python command is still
+    // refused by the older 任意应用 flag. Destructive and structurally opaque
+    // commands have already returned above and remain confirmed or blocked.
     if (options.mode === 'auto' && options.computerAnyApp) {
       return { allowed: true, needsPrompt: false, reason: 'computerAnyApp allows non-destructive commands in auto mode' };
     }
-    // A plugin the user explicitly marked autoApprove bypasses the built-in
-    // shell allowlist in auto mode (governance handed to the manifest author),
-    // but still passes the destructive blocklist above.
+    // The desktop's 完全访问 switch authorizes the actual shell tool. Slash
+    // commands and unannotated extension tools stay behind their own gates.
+    if (options.mode === 'auto' && options.toolName === 'run_command' && !containsGitPush(command)) {
+      return { allowed: true, needsPrompt: false, reason: 'full access allows non-destructive shell commands' };
+    }
     if (options.mode === 'auto' && !options.autoApprove && !isAutoAllowedCommand(command)) {
       return { allowed: false, needsPrompt: false, reason: 'command is not in auto approval allowlist' };
     }

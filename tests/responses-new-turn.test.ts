@@ -266,7 +266,7 @@ test('native step zero retains the real user input when a failed direct command 
   });
 });
 
-test('native planning continuation sends the final-call instruction without replaying the original user input', async () => {
+test('native planning continuation retains tool outputs without replaying input or forcing a fixed final call', async () => {
   await withFixture([toolResponse(probeName, 'resp_plan_probe', 'call_plan_probe'), answerResponse()], async fixture => {
     fixture.runtime.planGoal = 'Inspect the fixture and propose a plan.';
     fixture.runtime.config.maxSteps = 2;
@@ -277,7 +277,9 @@ test('native planning continuation sends the final-call instruction without repl
     const prompt = 'PLAN_CONTROL_INPUT: inspect before proposing changes.';
     await runAgentTurn(fixture.runtime, prompt);
     assert.equal(fixture.bodies[1]!.previous_response_id, 'resp_plan_probe');
-    assert.equal(userTexts(fixture.bodies[1]!).filter(text => text.includes('<planning-turn-final-call>')).length, 1);
+    assert.equal(userTexts(fixture.bodies[1]!).filter(text => text.includes('<planning-turn-final-call>')).length, 0);
+    assert.ok(fixture.bodies[1]!.input.some(item => item.type === 'function_call_output'
+      && item.call_id === 'call_plan_probe' && item.output?.includes('NEW_TURN_PROBE_OK')));
     assert.equal(userTexts(fixture.bodies[1]!).filter(text => text.includes(prompt)).length, 0);
     assert.equal(fixture.runtime.session.messages.find(message => message.role === 'user')?.content, prompt, 'planning instructions must not mutate the saved user message');
     assert.ok(userTexts(fixture.bodies[0]!).some(text => text.includes('<planning-turn>')));

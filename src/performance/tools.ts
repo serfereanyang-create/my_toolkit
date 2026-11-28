@@ -6,7 +6,14 @@
 
 import { defineTool } from '../tools/define.js';
 import type { ToolResult } from '../tools/types.js';
+import { execFile } from 'node:child_process';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { extname, isAbsolute, relative, resolve, sep } from 'node:path';
+import { promisify } from 'node:util';
+import { pathToFileURL } from 'node:url';
 import { globSync } from 'glob';
+import * as ts from 'typescript';
 import {
   analyzePerformance,
   type PerformanceIssueSeverity,
@@ -19,6 +26,149 @@ import {
   stressTest,
   type BenchmarkResult,
 } from './benchmark.js';
+
+const execFileAsync = promisify(execFile);
+
+function assertWorkspaceFile(file: string, workspaceRoot: string): string {
+  if (isAbsolute(file)) throw new Error('file must be relative to the workspace');
+  const absolute = resolve(workspaceRoot, file);
+  const rel = relative(resolve(workspaceRoot), absolute);
+  if (rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+    throw new Error('file must stay inside the workspace');
+  }
+  return absolute;
+}
+
+type ChildBenchmark = {
+  name: string;
+  iterations: number;
+  totalTime: number;
+  mean: number;
+  median: number;
+  min: number;
+  max: number;
+  p95: number;
+  iterationsPerSecond: number;
+};
+
+async function benchmarkImportedFunction(
+  file: string,
+  functionName: string,
+  args: unknown[],
+  iterations: number,
+  workspaceRoot: string,
+): Promise<ChildBenchmark> {
+  const sourcePath = assertWorkspaceFile(file, workspaceRoot);
+  const extension = extname(sourcePath).toLowerCase();
+  if (!['.js', '.jsx', '.mjs', '.cjs', '.ts', '.tsx', '.mts', '.cts'].includes(extension)) {
+    throw new Error('benchmark_file_function only supports JavaScript or TypeScript source files');
+  }
+  if (!/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(functionName)) {
+    throw new Error('functionName must be a valid exported identifier');
+  }
+
+  let modulePath = sourcePath;
+  let temporaryRoot: string | undefined;
+  try {
+    if (['.ts', '.tsx', '.mts', '.cts'].includes(extension)) {
+      temporaryRoot = await mkdtemp(resolve(tmpdir(), 'aicode-benchmark-'));
+      const source = await readFile(sourcePath, 'utf8');
+      const transpiled = ts.transpileModule(source, {
+        compilerOptions: {
+          target: ts.ScriptTarget.ES2022,
+          module: ts.ModuleKind.NodeNext,
+          esModuleInterop: true,
+        },
+        fileName: sourcePath,
+      }).outputText;
+      modulePath = resolve(temporaryRoot, 'module.mjs');
+      await writeFile(modulePath, transpiled, 'utf8');
+    }
+
+    const runner = `
+      import { performance } from 'node:perf_hooks';
+      const file = process.env.AICODE_BENCH_FILE;
+      const functionName = process.env.AICODE_BENCH_FUNCTION;
+      const args = JSON.parse(process.env.AICODE_BENCH_ARGS || '[]');
+      const iterations = Number(process.env.AICODE_BENCH_ITERATIONS || '1');
+      console.log = (...values) => process.stderr.write(values.map(String).join(' ') + '\\n');
+      console.warn = (...values) => process.stderr.write(values.map(String).join(' ') + '\\n');
+      const loaded = await import(file);
+      const candidate = loaded[functionName] ?? (loaded.default && loaded.default[functionName]);
+      if (typeof candidate !== 'function') throw new Error('exported function not found: ' + functionName);
+      for (let i = 0; i < 3; i += 1) await candidate(...args);
+      const samples = [];
+      const started = performance.now();
+      for (let i = 0; i < iterations; i += 1) {
+        const runStarted = performance.now();
+        const value = candidate(...args);
+        if (value && typeof value.then === 'function') await value;
+        samples.push(performance.now() - runStarted);
+      }
+      const totalTime = performance.now() - started;
+      samples.sort((a, b) => a - b);
+      const mean = samples.reduce((sum, value) => sum + value, 0) / samples.length;
+      const percentile = (ratio) => samples[Math.min(samples.length - 1, Math.max(0, Math.ceil(ratio * samples.length) - 1))] || 0;
+      process.stdout.write(JSON.stringify({
+        name: functionName,
+        iterations,
+        totalTime,
+        mean,
+        median: samples[Math.floor(samples.length / 2)] || 0,
+        min: samples[0] || 0,
+        max: samples[samples.length - 1] || 0,
+        p95: percentile(0.95),
+        iterationsPerSecond: totalTime > 0 ? iterations / (totalTime / 1000) : 0,
+      }));
+    `;
+    const result = await execFileAsync(process.execPath, ['--input-type=module', '--eval', runner], {
+      cwd: workspaceRoot,
+      windowsHide: true,
+      timeout: 15_000,
+      maxBuffer: 512 * 1024,
+      env: {
+        ...process.env,
+        AICODE_BENCH_FILE: pathToFileURL(modulePath).href,
+        AICODE_BENCH_FUNCTION: functionName,
+        AICODE_BENCH_ARGS: JSON.stringify(args),
+        AICODE_BENCH_ITERATIONS: String(iterations),
+      },
+    });
+    const parsed = JSON.parse(result.stdout.trim()) as ChildBenchmark;
+    if (!Number.isFinite(parsed.mean) || parsed.iterations !== iterations) throw new Error('benchmark runner returned invalid data');
+    return parsed;
+  } finally {
+    if (temporaryRoot) await rm(temporaryRoot, { recursive: true, force: true });
+  }
+}
+
+function syntheticBenchmark(name: string, mean: number): BenchmarkResult {
+  const safeMean = Number.isFinite(mean) && mean >= 0 ? mean : 0;
+  return {
+    name,
+    runs: [{ duration: safeMean }],
+    statistics: { mean: safeMean, median: safeMean, min: safeMean, max: safeMean, stdDev: 0, variance: 0, p95: safeMean, p99: safeMean },
+    iterationsPerSecond: safeMean > 0 ? 1000 / safeMean : 0,
+    totalIterations: 1,
+    totalTime: safeMean,
+  };
+}
+
+function performanceMean(value: unknown): number | undefined {
+  if (typeof value === 'number' && Number.isFinite(value) && value >= 0) return value;
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  const record = value as Record<string, unknown>;
+  const statistics = record.statistics;
+  if (statistics && typeof statistics === 'object' && !Array.isArray(statistics)) {
+    const mean = (statistics as Record<string, unknown>).mean;
+    if (typeof mean === 'number' && Number.isFinite(mean) && mean >= 0) return mean;
+  }
+  for (const key of ['mean', 'meanMs', 'durationMs']) {
+    const mean = record[key];
+    if (typeof mean === 'number' && Number.isFinite(mean) && mean >= 0) return mean;
+  }
+  return undefined;
+}
 
 /**
  * 性能分析工具
@@ -203,8 +353,8 @@ export const analyzePerformanceTool = defineTool({
  */
 export const benchmarkFileTool = defineTool({
   name: 'benchmark_file_function',
-  description: '对文件中的函数进行基准测试（安全：仅支持从项目文件导入）',
-  risk: 'read',
+  description: '在隔离的 Node 子进程中对工作区文件导出的函数做真实基准测试（只允许工作区内的 JS/TS 文件）',
+  risk: 'shell',
   input: {
     file: {
       type: 'string',
@@ -219,6 +369,11 @@ export const benchmarkFileTool = defineTool({
       description: '迭代次数，默认 100',
       optional: true,
     },
+    args: {
+      type: 'array',
+      description: '传给函数的参数数组，默认 []',
+      optional: true,
+    },
   },
   examples: [
     {
@@ -227,12 +382,28 @@ export const benchmarkFileTool = defineTool({
     },
   ],
   
-  async execute({ file, functionName, iterations = 100 }, context): Promise<ToolResult> {
-    return {
-      ok: false,
-      output: '基准测试功能需要在沙箱环境中执行，暂不支持动态代码执行。\n' +
-              '建议：在项目中创建独立的基准测试文件，使用 Vitest bench 或类似工具。',
-    };
+  async execute({ file, functionName, iterations = 100, args = [] }, context): Promise<ToolResult> {
+    try {
+      const count = Math.max(1, Math.min(Math.floor(iterations), 100_000));
+      const result = await benchmarkImportedFunction(file, functionName, args, count, context.cwd);
+      return {
+        ok: true,
+        output: [
+          `基准测试完成: ${file}#${functionName}`,
+          `迭代次数: ${result.iterations}`,
+          `平均耗时: ${result.mean.toFixed(4)} ms`,
+          `中位数: ${result.median.toFixed(4)} ms; P95: ${result.p95.toFixed(4)} ms`,
+          `吞吐量: ${result.iterationsPerSecond.toFixed(2)} ops/s`,
+        ].join('\n'),
+        data: result,
+      };
+    } catch (error) {
+      return {
+        ok: false,
+        output: `基准测试失败: ${error instanceof Error ? error.message : String(error)}`,
+        outcome: 'failed',
+      };
+    }
   },
 });
 
@@ -241,7 +412,7 @@ export const benchmarkFileTool = defineTool({
  */
 export const detectRegressionFromHistoryTool = defineTool({
   name: 'detect_regression_from_history',
-  description: '基于历史性能数据检测回归（需要先有基准数据）',
+  description: '读取 .aicode/performance/history.jsonl（或指定 historyFile）中的基准记录，检测当前文件的性能回归',
   risk: 'read',
   input: {
     currentFile: {
@@ -253,6 +424,11 @@ export const detectRegressionFromHistoryTool = defineTool({
       description: '回归阈值（百分比），默认 10%',
       optional: true,
     },
+    historyFile: {
+      type: 'string',
+      description: '历史记录 JSONL 路径，默认 .aicode/performance/history.jsonl',
+      optional: true,
+    },
   },
   examples: [
     {
@@ -261,14 +437,56 @@ export const detectRegressionFromHistoryTool = defineTool({
     },
   ],
   
-  async execute({ currentFile, threshold = 10 }, context): Promise<ToolResult> {
+  async execute({ currentFile, threshold = 10, historyFile = '.aicode/performance/history.jsonl' }, context): Promise<ToolResult> {
+    const historyPath = resolve(context.cwd, historyFile);
+    let lines: string[];
+    try {
+      lines = (await readFile(historyPath, 'utf8')).split(/\r?\n/).filter(Boolean);
+    } catch (error) {
+      const code = error && typeof error === 'object' ? (error as NodeJS.ErrnoException).code : undefined;
+      if (code === 'ENOENT') {
+        return {
+          ok: true,
+          output: `没有找到性能历史记录: ${historyFile}`,
+          data: { status: 'no_history', currentFile, historyFile, hasRegression: false },
+        };
+      }
+      return { ok: false, output: `读取性能历史失败: ${error instanceof Error ? error.message : String(error)}`, outcome: 'failed' };
+    }
+
+    const normalized = currentFile.replaceAll('\\', '/');
+    const records = lines.map((line) => {
+      try { return JSON.parse(line) as Record<string, unknown>; } catch { return undefined; }
+    }).filter((record): record is Record<string, unknown> => Boolean(record));
+    const record = [...records].reverse().find((candidate) => {
+      const file = candidate.currentFile ?? candidate.file;
+      return typeof file === 'string' && file.replaceAll('\\', '/') === normalized;
+    }) ?? records.at(-1);
+
+    const baseline = record ? performanceMean(record.baseline ?? record.baselineMs ?? record.baselineMean) : undefined;
+    const current = record ? performanceMean(record.current ?? record.currentMs ?? record.currentMean) : undefined;
+    if (baseline === undefined || current === undefined) {
+      return {
+        ok: true,
+        output: `未找到 ${currentFile} 的完整性能基准记录（需要 baseline 和 current）。`,
+        data: { status: 'record_missing', currentFile, historyFile, hasRegression: false, records: records.length },
+      };
+    }
+
+    const regression = detectRegression(
+      syntheticBenchmark('baseline', baseline),
+      syntheticBenchmark('current', current),
+      Math.max(0, threshold),
+    );
     return {
-      ok: false,
-      output: '性能回归检测需要历史基准数据。\n' +
-              '建议：\n' +
-              '1. 使用 analyze_performance 进行静态分析\n' +
-              '2. 在 CI/CD 中集成性能测试并记录历史数据\n' +
-              '3. 使用专业的性能监控工具（如 Clinic.js、0x）',
+      ok: true,
+      output: [
+        `性能回归检测: ${currentFile}`,
+        `baseline=${baseline.toFixed(4)} ms; current=${current.toFixed(4)} ms`,
+        `变化=${regression.actualChange.toFixed(2)}%; 阈值=${regression.threshold}%`,
+        regression.message,
+      ].join('\n'),
+      data: { status: 'compared', currentFile, historyFile, baseline, current, ...regression },
     };
   },
 });

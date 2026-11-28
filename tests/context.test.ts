@@ -10,6 +10,7 @@ import { createMockProvider } from '../src/providers/mock.js';
 import { SessionStore } from '../src/session/store.js';
 import { createDefaultToolRegistry } from '../src/tools/index.js';
 import { formatProjectContext, readProjectContext } from '../src/agent/context.js';
+import { SUMMARY_PREFIX } from '../src/agent/autoCompact.js';
 
 test('git tools are registered as read-only tools', () => {
   const registry = createDefaultToolRegistry();
@@ -56,4 +57,39 @@ test('slash commands summarize plan and export session path', async () => {
   assert.match(exported, new RegExp(`${session.id}\\.json$`));
 
   await rm(workspace, { recursive: true, force: true });
+});
+
+test('/context reports the model window and auto-compact buffer', async () => {
+  const workspace = await mkdtemp(join(tmpdir(), 'aicode-context-status-'));
+  try {
+    const config = await loadConfig({ provider: 'mock', workspace }, {});
+    const provider = createMockProvider(config.model);
+    const sessions = new SessionStore(config.sessionDir);
+    const session = await sessions.create({ provider: provider.name, model: provider.model, workspaceRoot: workspace });
+    await sessions.appendMessage(session, { role: 'user', content: 'context status' });
+    const output = await handleSlashCommand({ line: '/context', config, provider, tools: createDefaultToolRegistry(), sessions, session });
+    assert.match(output, /Context Usage/);
+    assert.match(output, /Auto-compact window:/);
+    assert.match(output, /Autocompact buffer:/);
+  } finally {
+    await rm(workspace, { recursive: true, force: true });
+  }
+});
+
+test('/compact uses the same summary marker and clears provider continuation', async () => {
+  const workspace = await mkdtemp(join(tmpdir(), 'aicode-manual-compact-'));
+  try {
+    const config = await loadConfig({ provider: 'mock', workspace }, {});
+    const provider = createMockProvider(config.model);
+    const sessions = new SessionStore(config.sessionDir);
+    const session = await sessions.create({ provider: provider.name, model: provider.model, workspaceRoot: workspace });
+    session.providerContinuation = { responseId: 'old-response' };
+    for (let index = 0; index < 6; index += 1) await sessions.appendMessage(session, { role: 'user', content: `message ${index}` });
+    const output = await handleSlashCommand({ line: '/compact 2', config, provider, tools: createDefaultToolRegistry(), sessions, session });
+    assert.match(output, /Compacted/);
+    assert.equal(session.providerContinuation, undefined);
+    assert.ok(session.messages[0]!.content.startsWith(SUMMARY_PREFIX));
+  } finally {
+    await rm(workspace, { recursive: true, force: true });
+  }
 });

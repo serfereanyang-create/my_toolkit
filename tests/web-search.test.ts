@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { parseDuckDuckGoResults, webSearchTool } from '../src/tools/search-web.js';
+import { parseBingRssResults, parseDuckDuckGoResults, webSearchTool } from '../src/tools/search-web.js';
 import { createDefaultToolRegistry } from '../src/tools/index.js';
+import { hostMatchesAllowlist } from '../src/safety/network.js';
 
 // A trimmed sample of the DuckDuckGo HTML result markup.
 const SAMPLE_HTML = `
@@ -26,9 +27,14 @@ test('parseDuckDuckGoResults extracts title, decoded url, and snippet', () => {
 
 test('web_search validate builds the search endpoint url and clamps limit', () => {
   const parsed = webSearchTool.validate({ query: 'python requests docs', limit: 99 });
-  assert.match(parsed.url, /^https:\/\/html\.duckduckgo\.com\/html\/\?q=/);
+  assert.match(parsed.url, /^https:\/\/cn\.bing\.com\/search\?format=rss&q=/);
   assert.match(parsed.url, /python%20requests%20docs/);
   assert.equal(parsed.limit, 10); // clamped to MAX_RESULTS
+});
+
+test('parseBingRssResults extracts official result links and descriptions', () => {
+  const results = parseBingRssResults('<rss><channel><item><title>DeepSeek API</title><link>https://www.deepseek.com/en/platform/</link><description>Build with DeepSeek API &amp; tools.</description></item></channel></rss>');
+  assert.deepEqual(results, [{ title: 'DeepSeek API', url: 'https://www.deepseek.com/en/platform/', snippet: 'Build with DeepSeek API & tools.' }]);
 });
 
 test('web_search validate rejects an empty query', () => {
@@ -45,4 +51,10 @@ test('web_search is gated by the network allowlist (denied when host not allowed
   // duckduckgo.com is not in this restricted allowlist → blocked before any fetch.
   assert.equal(result.ok, false);
   assert.match(result.output, /blocked|allowlist/i);
+});
+
+test('public network default wildcard still leaves explicit private-target SSRF checks to the network policy', () => {
+  assert.equal(hostMatchesAllowlist('docs.example.org', ['*']), true);
+  assert.equal(hostMatchesAllowlist('docs.example.com', ['example.com']), true);
+  assert.equal(hostMatchesAllowlist('docs.example.org', ['other.test']), false);
 });

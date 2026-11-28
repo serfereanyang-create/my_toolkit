@@ -58,6 +58,46 @@ type TerminalUIOptions = {
   version?: string;
 };
 
+export type WorkflowStage = 'discover' | 'research' | 'route' | 'execute' | 'verify';
+
+/**
+ * Structured recovery telemetry shared by the JSON bridge and the desktop UI.
+ * The raw tool_result remains authoritative for the original error; this event
+ * only explains what the agent decided to do with that error next.
+ */
+export type ToolRecoveryEvent = {
+  tool: string;
+  toolCallId?: string;
+  phase: 'failure' | 'route' | 'resolved' | 'blocked';
+  action: 'await_model' | 'retry_same' | 'switch_route' | 'continue' | 'stop';
+  attempt: number;
+  totalFailures?: number;
+  outcome?: string;
+  reason: string;
+  previousTool?: string;
+  nextTool?: string;
+  hint?: string;
+  transient?: boolean;
+  terminal?: boolean;
+  stage?: WorkflowStage;
+};
+
+/** Keep native JSON events self describing for desktop consumers. */
+export function workflowStageForTool(tool: string, input?: unknown): WorkflowStage {
+  const name = tool.toLowerCase();
+  const record = input && typeof input === 'object' ? input as Record<string, unknown> : undefined;
+  const action = typeof record?.action === 'string' ? record.action.toLowerCase() : '';
+  const command = typeof record?.command === 'string' ? record.command.toLowerCase() : '';
+  if (/(discover|application_discovery|resolve_app|locate_app|inspect_workspace|project_index|file_info)/.test(name)) return 'discover';
+  if (/(web_search|search_web|fetch_url|background_browser|browser_search|research|http|download|url)/.test(name)) return 'research';
+  if (/(route|routing|dispatch|select_backend|resolve_route|plan_route)/.test(name)) return 'route';
+  if (/(verify|validate|typecheck|lint|test|build|audit|check|review|diff)/.test(name)
+    || /(\btest\b|typecheck|lint|build|audit|validate|verify)/.test(command)) return 'verify';
+  if (action === 'verify' || action === 'validate' || action === 'check') return 'verify';
+  if (/(read|list|glob|find|grep|tree|search)/.test(name)) return 'discover';
+  return 'execute';
+}
+
 type ContextSnapshot = {
   inputTokens: number;
   outputTokens: number;
@@ -200,6 +240,7 @@ export class TerminalUI {
     this.stopSpinner();
     this.toolIndex = 0;
     this.runningTools.clear();
+    this.toolInputs.clear();
     this.turnOutputTokens = 0;
     this.turnStartedAt = Date.now();
     if (this.options.json) return this.jsonEvent('turn_start', { prompt });
@@ -276,6 +317,8 @@ export class TerminalUI {
    *  Usage comes from the provider's real token counts (contextStats), never
    *  from a local estimate. */
   turnEnd() {
+    this.runningTools.clear();
+    this.toolInputs.clear();
     if (this.options.json || this.options.quiet || !process.stdout.isTTY) return;
     const usage = this.lastContext && (this.lastContext.inputTokens > 0 || this.lastContext.cacheReadTokens > 0)
       ? formatContextFooter(this.lastContext, this.turnOutputTokens)
@@ -368,13 +411,14 @@ export class TerminalUI {
     }
   }
 
-  toolStart(tool: string, input: unknown) {
+  toolStart(tool: string, input: unknown, toolCallId?: string) {
     this.stopSpinner();
     this.toolIndex += 1;
-    this.runningTools.set(tool, Date.now());
-    this.toolInputs.set(tool, input);
+    const key = toolCallId ? `call:${toolCallId}` : `tool:${tool}`;
+    this.runningTools.set(key, Date.now());
+    this.toolInputs.set(key, input);
 
-    if (this.options.json) return this.jsonEvent('tool_start', { index: this.toolIndex, tool, input, status: 'running' });
+    if (this.options.json) return this.jsonEvent('tool_start', { index: this.toolIndex, tool, input, stage: workflowStageForTool(tool, input), status: 'running', ...(toolCallId ? { toolCallId } : {}) });
     if (this.options.quiet) return;
     // exec_cell/render.rs running row: `[•] Running <title>` — the bullet is
     // the activity indicator (static dim fallback without truecolor), the
@@ -386,16 +430,20 @@ export class TerminalUI {
     );
   }
 
-  toolResult(tool: string, result: ToolResult) {
+  toolResult(tool: string, result: ToolResult, toolCallId?: string) {
     this.stopSpinner();
-    const startedAt = this.runningTools.get(tool);
-    if (startedAt) this.runningTools.delete(tool);
-    this.toolInputs.delete(tool);
+    const key = toolCallId ? `call:${toolCallId}` : `tool:${tool}`;
+    const startedAt = this.runningTools.get(key);
+    const input = this.toolInputs.get(key);
+    this.runningTools.delete(key);
+    this.toolInputs.delete(key);
     const duration = startedAt ? `${Date.now() - startedAt}ms` : 'done';
     const plainOutput = stripMarkdownDecorations(result.output ?? '');
     if (this.options.json) {
       return this.jsonEvent('tool_result', {
         tool,
+        stage: workflowStageForTool(tool, input),
+        ...(toolCallId ? { toolCallId } : {}),
         ok: result.ok,
         durationMs: startedAt ? Date.now() - startedAt : undefined,
         output: plainOutput,
@@ -435,6 +483,31 @@ export class TerminalUI {
       const bodyColor = result.ok ? this.color('dim') : this.color('red');
       this.writeBlock(plainOutput, bodyColor, { indent: '    ', noWrap: true });
     }
+  }
+
+  /**
+   * Emit a recovery decision separately from the tool result. Keeping this as
+   * its own event prevents a retry hint from replacing the original error and
+   * lets the desktop show the complete route: failure → retry/switch → stop.
+   */
+  toolRecovery(event: ToolRecoveryEvent) {
+    const stage = event.stage ?? workflowStageForTool(event.tool);
+    const payload = { ...event, stage };
+    if (this.options.json) return this.jsonEvent('tool_recovery', payload);
+    if (this.options.quiet) return;
+    const label = event.action === 'retry_same'
+      ? 'Retrying'
+      : event.action === 'switch_route'
+        ? 'Switching route'
+        : event.action === 'stop'
+          ? 'Recovery stopped'
+          : event.action === 'continue'
+            ? 'Recovery complete'
+            : 'Recovery';
+    const target = event.nextTool && event.nextTool !== event.tool ? ` → ${event.nextTool}` : '';
+    this.write(`  ${this.color('dim')}↳ ${this.style(label, event.action === 'stop' ? 'red' : 'cyan')}${target}${this.color('reset')}`);
+    const detail = event.hint || event.reason;
+    if (detail) this.write(`${this.color('dim')}    ${detail}${this.color('reset')}`);
   }
 
   info(content: string) {

@@ -191,6 +191,22 @@ test('tool strategy classifies code edit prompts as inspect first', () => {
   assert.ok(strategy.cacheHints.some((hint) => hint.includes('find_symbol')));
 });
 
+test('tool strategy preserves the dependency order for create then read-back requests', () => {
+  const strategy = planToolStrategy({ prompt: '创建 fixtures/short.txt，写入内容，然后回读确认', recentTools: [], workspaceRoot: process.cwd() });
+
+  assert.equal(strategy.intent, 'code_edit');
+  assert.deepEqual(strategy.recommendedTools, ['write_file', 'read_file']);
+  assert.ok(strategy.avoidTools.includes('read_file target before write'));
+  assert.ok(strategy.cacheHints.some((hint) => hint.includes('write_file comes before read_file')));
+});
+
+test('tool strategy routes external research to web_search before local file tools', () => {
+  const strategy = planToolStrategy({ prompt: '查一下 DeepSeek 官方文档和最新联网资料', recentTools: [], workspaceRoot: process.cwd() });
+  assert.equal(strategy.intent, 'web_research');
+  assert.deepEqual(strategy.recommendedTools.slice(0, 2), ['web_search', 'fetch_url']);
+  assert.ok(strategy.avoidTools.includes('read_json'));
+});
+
 test('tool strategy does not treat English edit substrings inside search prompts as code_edit', () => {
   const additional = planToolStrategy({ prompt: 'search for additional button handlers', recentTools: [], workspaceRoot: process.cwd() });
   const prefix = planToolStrategy({ prompt: 'find the prefix function', recentTools: [], workspaceRoot: process.cwd() });
@@ -532,6 +548,16 @@ test('recovery hints explain path and edit failures', () => {
   // rather than have the turn ended for it.
   assert.match(recoveryHintForToolFailure('read_file', 'Path escapes workspace') ?? '', /retry with a workspace-relative path/);
   assert.match(recoveryHintForToolFailure('read_file', '路径越出工作区') ?? '', /retry with a workspace-relative path/);
+});
+test('web failures choose a different route instead of repeating a blocked URL', () => {
+  const forbidden = recoveryHintForToolFailure('fetch_url', 'HTTP 403 Forbidden for https://openai.com/index/codex/') ?? '';
+  assert.match(forbidden, /Do not retry the same URL/);
+  assert.match(forbidden, /web_search/);
+  assert.match(forbidden, /background_browser/);
+  const missing = recoveryHintForToolFailure('fetch_url', 'HTTP 404 Not Found') ?? '';
+  assert.match(missing, /web_search/);
+  const throttled = recoveryHintForToolFailure('fetch_url', 'HTTP 429 Too Many Requests') ?? '';
+  assert.match(throttled, /at most once|different source/i);
 });
 test('a missing shell command is answered with the replacement, in both locales', () => {
   // The English shapes.

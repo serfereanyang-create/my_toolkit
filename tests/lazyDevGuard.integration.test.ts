@@ -135,7 +135,9 @@ test('prompt mode enters development allow path after low-risk translation confi
 
     assert.equal(result.ok, true);
     assert.equal(fixture.providerCalls.length, 1);
-    assert.equal(latestUserMessage(fixture.providerCalls.at(-1)!), originalPrompt);
+    const forwarded = latestUserMessage(fixture.providerCalls.at(-1)!) ?? '';
+    assert.ok(forwarded.startsWith(originalPrompt));
+    assert.match(forwarded, /<planning-turn>/);
     assert.notEqual(latestUserMessage(fixture.providerCalls.at(-1)!), 'A');
     assert.equal(fixture.runtime.session.guard?.lazyDev?.currentRequirement?.status, 'passed');
     assert.equal(saved?.currentRequirement?.status, 'passed');
@@ -156,7 +158,8 @@ test('prompt mode enters development with original requirement after correct gua
 
     assert.equal(result.ok, true);
     assert.equal(fixture.providerCalls.length, 1);
-    assert.equal(latestUserMessage(fixture.providerCalls.at(-1)!), originalPrompt);
+    const forwarded = latestUserMessage(fixture.providerCalls.at(-1)!) ?? '';
+    assert.ok(forwarded.startsWith(originalPrompt));
     assert.notEqual(latestUserMessage(fixture.providerCalls.at(-1)!), correctAnswer);
     assert.equal(fixture.runtime.session.guard?.lazyDev?.currentRequirement?.status, 'passed');
     assert.equal(saved?.currentRequirement?.status, 'passed');

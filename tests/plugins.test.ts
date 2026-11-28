@@ -23,6 +23,20 @@ test('plugin manifest loads read-only declared command tools', async () => {
   await rm(workspace, { recursive: true, force: true });
 });
 
+test('desktop plugin allowlist controls workspace plugin registration', async () => {
+  const workspace = await mkdtemp(join(tmpdir(), 'aicode-plugin-filter-'));
+  await mkdir(join(workspace, '.aicode'), { recursive: true });
+  await writeFile(join(workspace, '.aicode', 'plugins.json'), JSON.stringify({ tools: [
+    { name: 'plugin_one', description: 'One', command: 'echo one' },
+    { name: 'plugin_two', description: 'Two', command: 'echo two' },
+  ] }));
+
+  assert.deepEqual((await loadPluginTools(workspace, ['plugin_two'])).map((tool) => tool.name), ['plugin_two']);
+  assert.deepEqual((await loadPluginTools(workspace, [])).map((tool) => tool.name), []);
+
+  await rm(workspace, { recursive: true, force: true });
+});
+
 test('plugin tools execute through the registry and approval policy', async () => {
   const workspace = await mkdtemp(join(tmpdir(), 'aicode-plugin-run-'));
   await mkdir(join(workspace, '.aicode'), { recursive: true });

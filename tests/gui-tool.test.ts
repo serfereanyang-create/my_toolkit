@@ -11,11 +11,23 @@ import { GUI_TOOL_NAMES, runGuiTool } from '../src/cli/guiTool.js';
 
 test('the allowlist is exactly the computer_* actions the panel offers', () => {
   assert.deepEqual([...GUI_TOOL_NAMES].sort(), [
-    'computer_activate', 'computer_click', 'computer_drag', 'computer_elements',
+    'computer_activate', 'computer_background_elements', 'computer_background_fill', 'computer_background_press',
+    'computer_click', 'computer_drag', 'computer_elements',
     'computer_key', 'computer_list_windows', 'computer_open',
     'computer_press', 'computer_screenshot', 'computer_scroll',
     'computer_type', 'computer_wait_window', 'computer_window_shot',
   ]);
+});
+
+test('background GUI actions validate required guards and refuse foreground fields', async () => {
+  for (const name of ['computer_background_press', 'computer_background_fill']) {
+    const missing = await runGuiTool(name, '{"window":"Native","index":0}', process.cwd());
+    assert.equal(missing.ok, false);
+    assert.match(missing.error ?? '', /expected is required/);
+    const coordinates = await runGuiTool(name, '{"window":"Native","index":0,"expected":"OK","x":1,"y":2}', process.cwd());
+    assert.equal(coordinates.ok, false);
+    assert.match(coordinates.error ?? '', /Unknown background native/);
+  }
 });
 
 test('anything outside the allowlist is refused, not ignored', async () => {

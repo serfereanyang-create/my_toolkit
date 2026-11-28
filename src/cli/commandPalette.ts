@@ -16,6 +16,7 @@ export function commandPaletteItems(): OverlayItem[] {
     { id: '/retry', keyword: '/retry', detail: 'Re-send the last user message', tags: ['retry', 'resend'] },
     { id: '/history', keyword: '/history [N]', detail: 'Show last N conversation messages (default 10)', tags: ['history', 'messages'] },
     { id: '/tokens', keyword: '/tokens', detail: 'Show context size in chars and estimated tokens', tags: ['tokens', 'context', 'usage'] },
+    { id: '/context', keyword: '/context', detail: 'Show context window, auto-compact threshold, buffer, and tool-result usage', tags: ['context', 'compact', 'usage', 'window'] },
 
     // ── Project setup ────────────────────────────────────────────────────────
     { id: '/init', keyword: '/init [desc]', detail: 'Create or update workspace AGENTS.md instructions', tags: ['init', 'agents', 'setup'] },
@@ -145,7 +146,14 @@ export async function runCommandPalette(runtime: AgentRuntime): Promise<CommandP
     };
   }
 
-  const output = await handleSlashCommand({ line: command, ...runtime });
+  let output: string;
+  try {
+    output = await handleSlashCommand({ line: command, ...runtime });
+  } catch (error) {
+    // A failing command reports and returns to the prompt; it is not a reason
+    // for the palette (or the caller above it) to unwind.
+    return { status: 'continue', message: `Command failed: ${error instanceof Error ? error.message : String(error)}` };
+  }
   if (output === '__EXIT__') return { status: 'exit' };
   return { status: 'continue', message: output };
 }

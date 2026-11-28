@@ -61,10 +61,18 @@ export function createOpenAIProvider(options: OpenAIProviderOptions): Provider {
       // effort tier to reasoning_effort. If the endpoint rejects it (custom
       // proxies / non-reasoning models often 400), retry once without it.
       // Vendor-aware mode: the vendor profile builds the native body param instead.
-      const effort = vendor ? undefined : openaiReasoningEffort(request.reasoningEffort);
+      const genericEffort = openaiReasoningEffort(request.reasoningEffort);
       const vendorExtra = vendor
         ? vendor.reasoningBodyParam(request.reasoningEffort ?? 'auto', options.model)
         : undefined;
+      // Custom OpenAI-compatible gateways often expose a model under a vendor
+      // name that the local profile cannot classify correctly. If the vendor
+      // profile has no native parameter, still send the standard
+      // reasoning_effort for an explicitly configured custom endpoint; the
+      // existing 4xx downgrade removes it once if that gateway rejects it.
+      const effort = vendor
+        ? (request.customProvider && !vendorExtra ? genericEffort : undefined)
+        : genericEffort;
 
       let streamedOutput = false;
       try {
@@ -352,6 +360,7 @@ function actionsFromToolCalls(toolCalls: Map<number, { id?: string; name?: strin
       type: 'tool' as const,
       tool: call.name ?? 'unknown_tool',
       input: parseToolArguments(call.arguments).input,
+      ...(call.id ? { callId: call.id } : {}),
     }))
     .filter((action) => action.tool !== 'unknown_tool');
 }

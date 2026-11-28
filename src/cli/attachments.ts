@@ -41,7 +41,7 @@ function attachmentTypeLabel(name: string) {
   const ext = extname(name).toLowerCase();
   if (['.md', '.txt', '.rtf', '.docx', '.pdf'].includes(ext)) return 'document';
   if (['.json', '.jsonl', '.yaml', '.yml', '.xml', '.toml', '.ini', '.properties', '.csv', '.tsv'].includes(ext)) return 'data';
-  if (['.js', '.ts', '.jsx', '.tsx', '.py', '.java', '.go', '.rs', '.c', '.cpp', '.html', '.css'].includes(ext)) return 'code';
+  if (['.js', '.ts', '.jsx', '.tsx', '.py', '.java', '.go', '.rs', '.c', '.cpp', '.html', '.htm', '.css'].includes(ext)) return 'code';
   if (['.zip', '.tar', '.gz', '.7z', '.rar'].includes(ext)) return 'archive';
   return 'file';
 }
