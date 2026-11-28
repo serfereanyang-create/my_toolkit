@@ -126,11 +126,15 @@ test('short write-read chains execute once without creating a task board', async
     const sessions = new SessionStore(sessionDir);
     const session = await sessions.create({ provider: 'mock', model: 'fixture', workspaceRoot: workspace });
     let providerCalls = 0;
+    const toolChoices: unknown[] = [];
+    const toolCounts: number[] = [];
     const provider: Provider = {
       name: 'mock',
       model: 'fixture',
       async complete(request: ProviderRequest) {
         providerCalls += 1;
+        toolChoices.push(request.toolChoice);
+        toolCounts.push(request.tools.length);
         const toolResults = request.messages.filter((message) => message.role === 'tool');
         if (toolResults.length === 0) {
           return { actions: [{ type: 'tool', tool: 'write_file', input: { path: 'short-chain.txt', content: 'SHORT_CHAIN_OK' } }] };
@@ -160,9 +164,11 @@ test('short write-read chains execute once without creating a task board', async
       ui: new TerminalUI({ quiet: true, noColor: true }),
     };
 
-    const result = await runPromptMode(runtime, '写入 fixture 并回读');
+    const result = await runPromptMode(runtime, '创建 short-chain.txt，写入 fixture 并回读');
     assert.equal(result.ok, true);
     assert.equal(providerCalls, 3, 'write, read, then final answer should be one ordinary turn');
+    assert.deepEqual(toolChoices, [{ name: 'write_file' }, 'auto', 'auto']);
+    assert.equal(toolCounts[0], 1, 'the first request exposes only write_file to gateways that ignore tool_choice');
     assert.equal(session.taskRuntime, undefined, 'short work must not create a board pointer');
     assert.equal((await new TaskBoardStore(workspace).list()).length, 0, 'short work must not persist a task board');
     const content = await (await import('node:fs/promises')).readFile(join(workspace, 'short-chain.txt'), 'utf8');

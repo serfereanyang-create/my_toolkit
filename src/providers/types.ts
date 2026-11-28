@@ -63,6 +63,8 @@ export type ProviderRequest = {
   workspaceRoot: string;
   projectContext?: string;
   toolStrategy?: string;
+  /** Optional per-request function selection used for explicit dependency order. */
+  toolChoice?: 'auto' | 'required' | { name: string };
   /** Optional streaming callback for assistant text deltas. */
   onTextDelta?: (delta: string) => void;
   /** Streaming callback for reasoning/thinking deltas (separate from the answer). */

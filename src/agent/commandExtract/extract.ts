@@ -445,7 +445,7 @@ function hasSearchVerb(value: string) {
 function hasEditVerb(value: string) {
   return hasChineseOrEnglishWord(
     value,
-    ['修复', '修改', '实现', '新增', '删除', '重构', '优化', '改成', '改'],
+    ['修复', '修改', '实现', '新增', '创建', '新建', '写入', '生成', '删除', '重构', '优化', '改成', '改'],
     ['fix', 'modify', 'implement', 'add', 'delete', 'refactor', 'optimize', 'update', 'create', 'write'],
   );
 }

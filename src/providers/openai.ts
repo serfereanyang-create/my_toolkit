@@ -82,6 +82,7 @@ export function createOpenAIProvider(options: OpenAIProviderOptions): Provider {
           model: options.model,
           messages,
           tools,
+          toolChoice: request.toolChoice,
           onTextDelta: request.onTextDelta ? (delta) => { streamedOutput = true; request.onTextDelta!(delta); } : undefined,
           onThinkingDelta: request.onThinkingDelta ? (delta) => { streamedOutput = true; request.onThinkingDelta!(delta); } : undefined,
           reasoningEffort: effort,
@@ -103,6 +104,7 @@ export function createOpenAIProvider(options: OpenAIProviderOptions): Provider {
             model: options.model,
             messages,
             tools,
+            toolChoice: request.toolChoice,
             reasoningEffort: effort,
             vendorExtra,
             vendor,
@@ -124,6 +126,7 @@ async function completeStreaming(options: {
   model: string;
   messages: unknown[];
   tools: ReturnType<typeof toOpenAITools>;
+  toolChoice?: ProviderRequest['toolChoice'];
   onTextDelta?: (delta: string) => void;
   onThinkingDelta?: (delta: string) => void;
   reasoningEffort?: 'low' | 'medium' | 'high';
@@ -143,7 +146,9 @@ async function completeStreaming(options: {
     };
     if (options.tools.length > 0) {
       body.tools = options.tools;
-      body.tool_choice = 'auto';
+      body.tool_choice = options.toolChoice && typeof options.toolChoice === 'object'
+        ? { type: 'function', function: { name: options.toolChoice.name } }
+        : (options.toolChoice ?? 'auto');
       // Every wire format's system prompt asks for exactly one tool call per
       // turn; without this field the chat/completions and Responses formats let
       // the model batch several calls while the Anthropic format (no such knob)
@@ -264,6 +269,7 @@ async function completeNonStreaming(options: {
   model: string;
   messages: unknown[];
   tools: ReturnType<typeof toOpenAITools>;
+  toolChoice?: ProviderRequest['toolChoice'];
   reasoningEffort?: 'low' | 'medium' | 'high';
   vendorExtra?: Record<string, unknown>;
   vendor?: VendorProfile;
@@ -277,7 +283,9 @@ async function completeNonStreaming(options: {
     };
     if (options.tools.length > 0) {
       body.tools = options.tools;
-      body.tool_choice = 'auto';
+      body.tool_choice = options.toolChoice && typeof options.toolChoice === 'object'
+        ? { type: 'function', function: { name: options.toolChoice.name } }
+        : (options.toolChoice ?? 'auto');
       body.parallel_tool_calls = false;
     }
     if (withExtras && options.reasoningEffort) body.reasoning_effort = options.reasoningEffort;

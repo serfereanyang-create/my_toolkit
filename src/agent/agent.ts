@@ -28,7 +28,7 @@ import { autoCompactTokenLimit, resolveModelContextWindow } from './modelWindows
 import { globalToolHealth } from './toolHealth.js';
 import { buildToolSystemPrompt, buildToolSystemPromptParts } from '../providers/protocol.js';
 import { planLocalFallback } from './fallback.js';
-import { PLANNING_TURN_INSTRUCTION } from '../tasks/planner.js';
+import { isExplicitCreateReadback, PLANNING_TURN_INSTRUCTION } from '../tasks/planner.js';
 import { SURVEY_READ_TOOLS, shouldSurveyFirst, surveyBlocksTool, surveyRefusal } from '../tasks/survey.js';
 import { formatToolStrategy, planToolStrategy, recentToolResultsFromSession, recoveryHintForToolFailure, nextStepHint } from './toolStrategy.js';
 import { resolveSessionLocale, type Locale } from '../i18n/locale.js';
@@ -1095,6 +1095,8 @@ async function runAgentTurnCore(
   let finalAnswer: string | undefined;
   let warnedAboutCompaction = false;
   let lastToolName: string | undefined;
+  const forceInitialWrite = isExplicitCreateReadback(prompt) && runtime.tools.get('write_file') !== undefined;
+  let initialWriteCompleted = false;
   let stoppedBy: 'steps' | 'tokens' | undefined;
   /** Model round-trips actually made, reported to the caller on every exit. */
   let stepsTaken = 0;
@@ -1123,6 +1125,13 @@ async function runAgentTurnCore(
       await maybeMidTurnCompact(runtime, compactUsage);
     }
     const stepTools = runtime.tools;
+    // Provider gateways do not all honor tool_choice consistently. For a
+    // clearly new-file write-readback chain, expose only write_file on the
+    // first request as a hard runtime dependency fence; after the write
+    // succeeds the full tool surface returns for readback and verification.
+    const requestTools = forceInitialWrite && !initialWriteCompleted && stepTools.get('write_file')
+      ? ToolRegistry.fromTools([stepTools.get('write_file')!])
+      : stepTools;
     // ── Dispatch: which model answers THIS call ──────────────────────────────
     // Every round-trip is routed, not just the first: a plan/answer step buys
     // the expensive model, the mechanical follow-through (read the tool output,
@@ -1276,13 +1285,13 @@ async function runAgentTurnCore(
       // The identity must match the real request's, or the predicted cache
       // range is computed from a different system prompt than the one sent —
       // the delegation block alone is ~600 chars and would skew the estimate.
-      const promptCacheBasis = buildPromptCacheBasis(packed.messages, stepTools.specs(), projectContext, toolStrategy, {
+      const promptCacheBasis = buildPromptCacheBasis(packed.messages, requestTools.specs(), projectContext, toolStrategy, {
         workspaceRoot: runtime.config.workspaceRoot,
         desktopBridge: runtime.config.desktopBridge,
         delegation: runtime.config.delegation,
         beginner: runtime.config.profile === 'beginner',
       });
-      const stablePrompt = buildToolSystemPromptParts(stepTools.specs(), projectContext, undefined, {
+      const stablePrompt = buildToolSystemPromptParts(requestTools.specs(), projectContext, undefined, {
         workspaceRoot: runtime.config.workspaceRoot,
         desktopBridge: runtime.config.desktopBridge,
         delegation: runtime.config.delegation,
@@ -1317,7 +1326,7 @@ async function runAgentTurnCore(
       // `stepTools` selection also captures the planning turn's last step,
       // where the registry narrows to `[propose_plan]` — a real mid-turn change
       // of tool surface that the ledger would otherwise have to guess at.
-      const sentToolNames = stepTools.list().map((tool) => tool.name);
+      const sentToolNames = requestTools.list().map((tool) => tool.name);
       // Same registry, same scope filter, same cap — this is the number the
       // provider received. The ledger used to record `runtime.tools.list()
       // .length` (the unfiltered registry), which is why a 246-tool turn and a
@@ -1328,7 +1337,8 @@ async function runAgentTurnCore(
           signal: runtime.requestSignal,
           timeoutMs: runtime.config.requestTimeoutMs,
           messages: packed.messages,
-          tools: stepTools.specs(),
+          tools: requestTools.specs(),
+          toolChoice: forceInitialWrite && !initialWriteCompleted ? { name: 'write_file' } : 'auto',
           workspaceRoot: runtime.config.workspaceRoot,
           projectContext,
           toolStrategy,
@@ -1793,6 +1803,7 @@ async function runAgentTurnCore(
         const toolResult = executions[batchIndex]!;
         const toolName = batchAction.tool;
         lastToolName = batchAction.tool;
+        if (toolResult.ok && toolName === 'write_file') initialWriteCompleted = true;
         const fingerprint = toolActionFingerprint(runtime, batchAction);
         const transient = !toolResult.record.ok && isTransientToolFailure(toolResult.output);
         if (!toolResult.record.ok) {

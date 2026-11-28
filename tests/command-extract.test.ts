@@ -192,6 +192,12 @@ test('a named document is read only when the prompt asks for its content', () =>
   }
 });
 
+test('create and write readback prompts never take the direct read shortcut', () => {
+  const extraction = extractCommand('创建 fixtures/short.txt，写入 SHORT_LIVE_OK，然后回读确认内容');
+  assert.notEqual(extraction.intent, 'file_read');
+  assert.equal(planCommand(extraction).mode, 'strategy');
+});
+
 test('a search verb needs a named target, not a goal', () => {
   const named = extractCommand('在哪里引用了 createSession');
   assert.equal(named.intent, 'code_search');

@@ -125,7 +125,9 @@ export function createOpenAIResponsesProvider(options: OpenAIResponsesProviderOp
         model: options.model,
         input,
         tools: toOpenAIResponsesTools(request.tools),
-        tool_choice: 'auto',
+        tool_choice: request.toolChoice && typeof request.toolChoice === 'object'
+          ? { type: 'function', name: request.toolChoice.name }
+          : (request.toolChoice ?? 'auto'),
       };
       // Same contract as chat/completions: the shared system prompt asks for
       // one tool call per turn, and only this field makes that true on the wire.

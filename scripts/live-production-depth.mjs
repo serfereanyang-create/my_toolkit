@@ -43,10 +43,15 @@ const created = await createAgentRuntime(config);
 const originalProvider = created.provider;
 let modelCalls = 0;
 let retrySignals = 0;
+const requestTrace = [];
 const provider = {
   ...originalProvider,
   async complete(request) {
     modelCalls += 1;
+    requestTrace.push({
+      choice: request.toolChoice ?? null,
+      tools: request.tools.map((tool) => tool.name),
+    });
     try {
       return await originalProvider.complete(request);
     } catch (error) {
@@ -104,6 +109,7 @@ for (const [name, prompt] of cases) {
     boardsAfter: afterBoards.length,
     contextStats: session.contextStats ?? null,
     cacheStats: session.lastCacheStats ?? null,
+    requestTrace: requestTrace.slice(),
   };
   results.push(row);
   process.stdout.write(`[LIVE] ${name} end ok=${row.ok} tools=${calls.length} totalModelCalls=${modelCalls} boards=${afterBoards.length}\n`);

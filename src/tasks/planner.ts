@@ -25,6 +25,19 @@ function isExplicitWriteReadback(prompt: string): boolean {
 }
 
 /**
+ * A narrow runtime hint for a newly-created target. This is stricter than the
+ * task-board exception because forcing write_file on an existing target could
+ * overwrite content before the agent has inspected it.
+ */
+export function isExplicitCreateReadback(prompt: string): boolean {
+  const text = prompt.toLowerCase();
+  const create = /创建|新建|新文件|create\s+(?:a|an|the\s+)?new|new\s+file/.test(text);
+  const write = /写入|生成|write|generate/.test(text);
+  const readback = /回读|读取确认|写入后读取|写入后回读|read\s*back|readback/.test(text);
+  return create && write && readback;
+}
+
+/**
  * Instruction appended to the newest user message of a planning turn.
  *
  * It lives here rather than in the system prompt because the system prompt is

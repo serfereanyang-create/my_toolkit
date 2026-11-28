@@ -99,6 +99,32 @@ test('OpenAI complete sends tools and parses tool_calls', async () => {
   }
 });
 
+test('OpenAI complete serializes a forced first tool choice', async () => {
+  const originalFetch = globalThis.fetch;
+  let outboundBody: Record<string, unknown> | undefined;
+  globalThis.fetch = async (_input, init) => {
+    outboundBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
+    return new Response([
+      'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"write-1","function":{"name":"read_file","arguments":"{}"}}]}}]}',
+      '',
+      'data: [DONE]',
+      '',
+    ].join('\n'), { status: 200, headers: { 'content-type': 'text/event-stream' } });
+  };
+  try {
+    const provider = createOpenAIProvider({ apiKey: 'k', baseUrl: 'https://openai.test/v1', model: 'm' });
+    await provider.complete({
+      messages: [{ role: 'user', content: 'create a new file and read it back', createdAt: new Date().toISOString() }],
+      tools: sampleTools,
+      toolChoice: { name: 'write_file' },
+      workspaceRoot: process.cwd(),
+    });
+    assert.deepEqual(outboundBody?.tool_choice, { type: 'function', function: { name: 'write_file' } });
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
 test('Anthropic complete sends tools and parses tool_use', async () => {
   const originalFetch = globalThis.fetch;
   let outboundBody: Record<string, unknown> | undefined;

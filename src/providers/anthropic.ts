@@ -76,6 +76,11 @@ export function createAnthropicProvider(options: AnthropicProviderOptions): Prov
           }),
         };
         if (tools.length > 0) body.tools = tools;
+        if (request.toolChoice && typeof request.toolChoice === 'object') {
+          body.tool_choice = { type: 'tool', name: request.toolChoice.name };
+        } else if (request.toolChoice === 'required') {
+          body.tool_choice = { type: 'any' };
+        }
         if (thinking) body.thinking = thinking;
         // Custom Anthropic-compatible gateways often expose reasoning under
         // the OpenAI-compatible field name; keep the native field too.
