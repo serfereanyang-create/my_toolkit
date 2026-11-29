@@ -4,7 +4,7 @@ import { prefStrArray, type Prefs, type SavePref } from './prefs';
 import { desktop } from '../../lib/ipc';
 import {
   CATEGORY_LABEL, DEFAULT_ENABLED_IDS, groupByCategory, pluginMeta, statusMap,
-  type PluginDef, type PluginStatus,
+  type PluginDef, type PluginStatus, type WorkspacePluginDef,
 } from '../../lib/plugins';
 
 /* Plugin settings (iteration 20): the catalog and per-plugin availability now
@@ -16,6 +16,7 @@ import {
 export function PluginsSettings({ prefs, savePref }: { prefs: Prefs; savePref: SavePref }) {
   const [defs, setDefs] = useState<PluginDef[]>([]);
   const [status, setStatus] = useState<PluginStatus | null>(null);
+  const [workspacePlugins, setWorkspacePlugins] = useState<WorkspacePluginDef[]>([]);
   const [loadState, setLoadState] = useState<'loading' | 'ready' | 'error'>('loading');
   const [loadError, setLoadError] = useState('');
   const [reloadTick, setReloadTick] = useState(0);
@@ -24,11 +25,14 @@ export function PluginsSettings({ prefs, savePref }: { prefs: Prefs; savePref: S
     let cancelled = false;
     setLoadState('loading');
     setLoadError('');
-    Promise.all([desktop.plugins.catalog(), desktop.plugins.status()])
-      .then(([c, s]) => {
+    Promise.all([desktop.plugins.catalog(), desktop.plugins.status(), desktop.plugins.workspace()])
+      .then(([c, s, w]) => {
         if (cancelled) return;
-        setDefs(c);
+        // Internal agent capabilities are registered for backend availability
+        // and migration checks, but are not user-facing plugin toggles.
+        setDefs(c.filter((plugin) => !plugin.internal));
         setStatus(s);
+        setWorkspacePlugins(w);
         setLoadState('ready');
       })
       .catch((error: unknown) => {
@@ -44,12 +48,19 @@ export function PluginsSettings({ prefs, savePref }: { prefs: Prefs; savePref: S
   }, [reloadTick]);
 
   const enabled = prefStrArray(prefs, 'pluginsEnabled', DEFAULT_ENABLED_IDS);
+  const enabledWorkspace = prefStrArray(prefs, 'workspacePluginTools', workspacePlugins.map((plugin) => plugin.name));
   const availability = statusMap(status);
 
   function toggle(id: string, next: boolean) {
     const set = new Set(enabled);
     if (next) set.add(id); else set.delete(id);
     savePref({ pluginsEnabled: defs.filter((p) => set.has(p.id)).map((p) => p.id) });
+  }
+
+  function toggleWorkspace(name: string, next: boolean) {
+    const set = new Set(enabledWorkspace);
+    if (next) set.add(name); else set.delete(name);
+    savePref({ workspacePluginTools: workspacePlugins.filter((plugin) => set.has(plugin.name)).map((plugin) => plugin.name) });
   }
 
   const groups = groupByCategory(defs);
@@ -95,6 +106,27 @@ export function PluginsSettings({ prefs, savePref }: { prefs: Prefs; savePref: S
           </div>
         </section>
       ))}
+
+      {workspacePlugins.length > 0 && (
+        <section className="settings-group">
+          <h3 className="settings-group-heading">工作区命令插件</h3>
+          <p className="settings-group-description">这些命令来自当前工作区的 <code>.aicode/plugins.json</code>，修改后会在下次启动 Agent 会话时生效。</p>
+          <div className="settings-card">
+            {workspacePlugins.map((plugin) => (
+              <div key={plugin.name} className="app-row">
+                <span className="app-row-icon" style={{ color: 'var(--accent)' }}>⌘</span>
+                <div className="app-row-text">
+                  <span className="app-row-title"><code>{plugin.name}</code><span className="plugin-unavailable-badge">{plugin.risk}</span></span>
+                  <span className="app-row-desc">{plugin.description || '工作区命令插件'}</span>
+                </div>
+                <div className="app-row-control">
+                  <Toggle checked={enabledWorkspace.includes(plugin.name)} onChange={(next) => toggleWorkspace(plugin.name, next)} label={plugin.name} />
+                </div>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
 
       {loadState === 'loading' && (
         <div className="settings-placeholder" role="status" aria-live="polite">插件目录加载中…</div>

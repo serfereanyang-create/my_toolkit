@@ -2,8 +2,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { RotateCcw, Search } from 'lucide-react';
 import { desktop } from '../../lib/ipc';
 import {
-  SHORTCUT_ACTIONS, serializeChord, chordFromEvent, validateChord,
-  parseChord, resolveBindings, findConflicts,
+  SHORTCUT_ACTIONS, serializeChord, chordFromEvent,
+  parseChord, resolveBindings, findConflicts, validateBindings, validateBindingChange,
 } from '../../lib/keybindings';
 
 /* Keyboard shortcuts page (iteration 19): every row is now REBINDABLE.
@@ -63,19 +63,31 @@ function chordKeys(serialized: string): string[] {
 export function ShortcutsSettings() {
   const [query, setQuery] = useState('');
   const [overrides, setOverrides] = useState<Record<string, string>>({});
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState('');
   const [capturing, setCapturing] = useState<string | null>(null);
   const [captureError, setCaptureError] = useState<string | null>(null);
   const [resetError, setResetError] = useState<{ id: string; message: string } | null>(null);
+  const [saving, setSaving] = useState(false);
+  const savingRef = useRef(false);
   const captureIdRef = useRef<string | null>(null);
   captureIdRef.current = capturing;
 
   const reload = useCallback(() => {
-    desktop.keybindings.get().then(setOverrides).catch(() => undefined);
+    setLoading(true);
+    setLoadError('');
+    return desktop.keybindings.get()
+      .then((next) => { setOverrides(next); })
+      .catch((error: unknown) => {
+        setLoadError(error instanceof Error ? error.message : String(error ?? '读取快捷键失败'));
+      })
+      .finally(() => setLoading(false));
   }, []);
-  useEffect(() => { reload(); }, [reload]);
+  useEffect(() => { void reload(); }, [reload]);
 
   const bindings = useMemo(() => resolveBindings(overrides), [overrides]);
   const conflicts = useMemo(() => findConflicts(bindings), [bindings]);
+  const configurationError = useMemo(() => validateBindings(overrides), [overrides]);
   const conflictedIds = useMemo(() => {
     const set = new Set<string>();
     for (const ids of conflicts.values()) for (const id of ids) set.add(id);
@@ -88,39 +100,62 @@ export function ShortcutsSettings() {
     function onDown(event: KeyboardEvent) {
       event.preventDefault();
       event.stopPropagation();
+      if (savingRef.current || loading || loadError) return;
       if (event.key === 'Escape') { setCapturing(null); setCaptureError(null); return; }
       const chord = chordFromEvent(event);
       if (!chord) return; // modifier-only press: keep waiting
-      const err = validateChord(chord);
-      if (err) { setCaptureError(err); return; }
       const serialized = serializeChord(chord);
-      const id = captureIdRef.current!;
-      void desktop.keybindings.set(id, serialized).then((r) => {
+      const id = captureIdRef.current;
+      if (!id) return;
+      const err = validateBindingChange(overrides, id, serialized);
+      if (err) { setCaptureError(err); return; }
+      const label = SHORTCUT_ACTIONS.find(action => action.id === id)!.label;
+      // A previous conflicting chord may have left an alert visible. A valid
+      // replacement starts a new save transaction and must clear that stale
+      // error before the saving status is rendered.
+      setCaptureError(null);
+      savingRef.current = true;
+      setSaving(true);
+      void Promise.resolve().then(() => desktop.keybindings.set(id, serialized)).then((r) => {
         if (r?.ok) {
+          setOverrides(previous => ({ ...previous, [id]: r.chord ?? serialized }));
           setCapturing(null);
           setCaptureError(null);
-          reload();
+          void reload();
           window.dispatchEvent(new Event('zcode:keybindings-changed'));
         } else {
-          setCaptureError(r?.error ?? '保存失败');
+          setCaptureError(`保存「${label}」失败：${r?.error ?? '请重新选择组合键后重试'}`);
         }
+      }).catch((error: unknown) => {
+        setCaptureError(`保存「${label}」失败：${error instanceof Error ? error.message : String(error)}；请重试`);
+      }).finally(() => {
+        savingRef.current = false;
+        setSaving(false);
       });
     }
     document.addEventListener('keydown', onDown, true);
     return () => document.removeEventListener('keydown', onDown, true);
-  }, [capturing, reload]);
+  }, [capturing, reload, overrides, loading, loadError]);
 
   async function resetOne(id: string) {
+    if (savingRef.current || loading || loadError) return;
     setResetError(null);
+    const error = validateBindingChange(overrides, id, null);
+    if (error) { setResetError({ id, message: error }); return; }
+    const label = SHORTCUT_ACTIONS.find(action => action.id === id)!.label;
+    savingRef.current = true;
+    setSaving(true);
     try {
       const result = await desktop.keybindings.set(id, null);
-      if (!result?.ok) { setResetError({ id, message: result?.error ?? '恢复默认失败' }); return; }
-      reload();
+      if (!result?.ok) { setResetError({ id, message: `「${label}」：${result?.error ?? '恢复默认失败，请重试'}` }); return; }
+      setOverrides(previous => { const next = { ...previous }; delete next[id]; return next; });
+      void reload();
       window.dispatchEvent(new Event('zcode:keybindings-changed'));
     } catch (error) {
-      // The rebind path reported captureError; the reset path returned a bare
-      // rejected promise, so a failed reset looked like a click that did nothing.
-      setResetError({ id, message: error instanceof Error ? error.message : String(error ?? '未知错误') });
+      setResetError({ id, message: `「${label}」：${error instanceof Error ? error.message : String(error ?? '未知错误')}；请重试` });
+    } finally {
+      savingRef.current = false;
+      setSaving(false);
     }
   }
 
@@ -150,6 +185,17 @@ export function ShortcutsSettings() {
           matches the "带 ⚠" wording below. A plain bullet is font-independent. */}
       <div className="sc-hint">点击键位标签，按下新的组合键即可改绑；按 Esc 取消。标有「键位冲突」的条目与其他命令冲突。</div>
 
+      {loading && <div className="settings-notice-row" role="status" aria-live="polite">正在读取已保存的快捷键…</div>}
+      {loadError && (
+        <div className="settings-error-row" role="alert">
+          <span>快捷键读取失败：{loadError}</span>
+          <button type="button" onClick={() => void reload()}>重试</button>
+        </div>
+      )}
+      {!loading && !loadError && configurationError && (
+        <div className="settings-error-row" role="alert">当前快捷键配置需要修正：{configurationError}</div>
+      )}
+
       {resetError && (
         <div className="settings-error-row" role="alert">
           <span>恢复默认失败：{resetError.message}</span>
@@ -177,15 +223,16 @@ export function ShortcutsSettings() {
                     <button
                       type="button"
                       className={`sc-chip${isCapturing ? ' capturing' : ''}${conflict ? ' conflict' : ''}`}
-                      onClick={() => { setCapturing(isCapturing ? null : item.id); setCaptureError(isCapturing ? null : `按下 ${item.label} 的新键位…`); }}
+                      disabled={loading || Boolean(loadError) || saving}
+                      onClick={() => { setCapturing(isCapturing ? null : item.id); setCaptureError(null); }}
                       title={isCapturing ? '按 Esc 取消' : '点击改绑'}
                     >
                       {isCapturing
-                        ? <span className="sc-capture-text">{captureError ?? '按下新键位…（Esc 取消）'}</span>
+                        ? <span className="sc-capture-text" role={captureError ? 'alert' : saving ? 'status' : undefined}>{saving ? '正在保存…' : captureError ?? '按下新键位…（Esc 取消）'}</span>
                         : chordKeys(serialized).map((k, i) => <kbd key={i} className="shortcut-key">{k}</kbd>)}
                     </button>
                     {custom && !isCapturing && (
-                      <button type="button" className="sc-reset" title="恢复默认" onClick={() => { void resetOne(item.id); }}>
+                      <button type="button" className="sc-reset" title="恢复默认" disabled={loading || Boolean(loadError) || saving} onClick={() => { void resetOne(item.id); }}>
                         <RotateCcw size={12} />
                       </button>
                     )}

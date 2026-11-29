@@ -1,4 +1,4 @@
-import React, { useEffect, useReducer, useRef } from 'react';
+import React, { Profiler, useEffect, useReducer, useRef } from 'react';
 import { flushSync } from 'react-dom';
 import { createRoot } from 'react-dom/client';
 import type { AppState, ChatItem } from '../src/types';
@@ -87,13 +87,19 @@ function Preview() {
     return { ...initialState, chat, activeSessionId: 'preview-session', workspaceRoot: 'C:/workspace/YOYcode' };
   });
   const dispatchRef = useRef(dispatch);
+  const commitCosts = useRef<number[] | null>(null);
   dispatchRef.current = dispatch;
 
   useEffect(() => {
+    let scenario = 0;
     const preview = {
       /** Rebuild the transcript from scratch so scenarios never share state. */
-      reset: (turns = 24) => {
-        dispatchRef.current({ type: 'chat/load', sessionId: 'preview-session', chat: historyChat(turns) });
+      reset: (turns = 24, prefill = '') => {
+        const chat = historyChat(turns);
+        if (prefill) chat.push({ id: 'assistant-live', kind: 'assistant', text: prefill });
+        // Each fixture gets a fresh identity; loading the same session now
+        // correctly restores its cached snapshot instead of replacing history.
+        dispatchRef.current({ type: 'chat/load', sessionId: `preview-scenario-${++scenario}`, chat });
         dispatchRef.current({ type: 'agent/status', status: 'running' });
       },
       /**
@@ -121,6 +127,8 @@ function Preview() {
           observer.observe({ entryTypes: ['longtask'] });
         } catch { observer = null; }
         const renderCosts: number[] = [];
+        const commits: number[] = [];
+        commitCosts.current = commits;
         const layoutCosts: number[] = [];
         const startedAt = performance.now();
         for (let index = 0; index < deltas; index += 1) {
@@ -138,6 +146,7 @@ function Preview() {
         }
         const totalMs = performance.now() - startedAt;
         recording = false;
+        commitCosts.current = null;
         observer?.disconnect();
         // Drop the first interval: it spans the time before streaming began.
         const measured = frames.slice(1);
@@ -164,6 +173,9 @@ function Preview() {
           layoutP95: round(pick([...layoutCosts].sort((left, right) => left - right), 0.95)),
           domNodes: document.querySelectorAll('*').length,
           renderSeries: renderCosts.map((value) => Math.round(value * 10) / 10),
+          // Includes the hook's timer commits, which dispatch timings alone
+          // miss because Markdown is committed on a separate 32ms cadence.
+          commitSeries: commits.map(round),
           streamingTextLength: live?.textContent?.length ?? 0,
           rows: document.querySelectorAll('.stream-inner > *').length,
         };
@@ -177,14 +189,14 @@ function Preview() {
 
   return (
     <div style={{ height: '100vh', display: 'flex', flexDirection: 'column' }}>
-      <ConversationStream
+      <Profiler id="conversation" onRender={(_id, _phase, duration) => { commitCosts.current?.push(duration); }}><ConversationStream
         state={state}
         dispatch={dispatch}
         onApprove={() => {}}
         onEditUser={() => {}}
         onUndo={() => {}}
         onOpenFile={() => {}}
-      />
+      /></Profiler>
     </div>
   );
 }

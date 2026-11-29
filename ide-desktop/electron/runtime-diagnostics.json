@@ -1,0 +1,4 @@
+{
+  "nodeExperimentalWarning": "^\\(node:\\d+\\) ExperimentalWarning: [^\\r\\n]+$",
+  "nodeWarningHint": "^\\(Use (?:`(?:node|electron)(?:\\.exe)? --trace-warnings[ \\t]*\\.\\.\\.`|(?:node|electron)(?:\\.exe)? --trace-warnings[ \\t]*\\.\\.\\.)[ \\t]+to show where the warning was created\\)$"
+}

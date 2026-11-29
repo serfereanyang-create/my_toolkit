@@ -461,7 +461,7 @@ export const PerformancePanel: React.FC<PerformancePanelProps> = ({
           min-height: 80px;
           margin-bottom: 16px;
           padding: 20px;
-          border: 1px solid var(--border);
+          border: 1px solid color-mix(in srgb, var(--fg) 58%, transparent);
           border-radius: 8px;
           color: var(--fg-muted);
           background: var(--bg-elevated);
@@ -488,7 +488,7 @@ export const PerformancePanel: React.FC<PerformancePanelProps> = ({
         
         .performance-result {
           background: var(--bg-elevated);
-          border: 1px solid var(--border);
+          border: 1px solid color-mix(in srgb, var(--fg) 58%, transparent);
           border-radius: 8px;
           padding: 24px;
         }
@@ -576,7 +576,7 @@ export const PerformancePanel: React.FC<PerformancePanelProps> = ({
         .complexity-reason {
           margin-top: 8px;
           padding-top: 8px;
-          border-top: 1px solid var(--border);
+          border-top: 1px solid color-mix(in srgb, var(--fg) 58%, transparent);
           font-size: var(--fs-4);
           color: var(--fg-muted);
           font-style: italic;

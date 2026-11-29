@@ -46,6 +46,13 @@ async function main() {
     assert.equal(current.first, '后台输入🚲');
     assert.ok(current.trustedInputs > 0);
   });
+  await check('Fill uses the same trusted Chromium input path', async () => {
+    const before = (await state()).trustedInputs;
+    await action('fill', { selector: '#first', value: '后台填充' });
+    const current = await state();
+    assert.equal(current.first, '后台填充');
+    assert.ok(current.trustedInputs > before);
+  });
   await check('Tab moves native focus and Enter performs the default form submission', async () => {
     await action('key', { key: 'Tab' });
     assert.equal((await state()).active, 'second');
@@ -71,7 +78,7 @@ async function main() {
     assert.equal((await call('click', { x: 5000, y: 5000 })).ok, false);
     const current = await state();
     assert.equal(current.coveredClicks, 0);
-    assert.equal(current.first, '后台输入🚲');
+    assert.equal(current.first, '后台填充');
     assert.equal(service.apps.size, 1);
   });
   await check('Screenshot pixel coordinates remain correct with 150% renderer zoom', async () => {

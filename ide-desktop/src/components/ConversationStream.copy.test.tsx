@@ -44,6 +44,29 @@ const reply = [
 ].join('\n');
 
 describe('copy a finished reply', () => {
+  it('never paints old Node runtime warning rows as red error banners', () => {
+    const warning = '(node:38820) ExperimentalWarning: Importing JSON modules is an experimental feature and might change at any time';
+    const hint = '(Use electron --trace-warnings...  to show where the warning was created)';
+    const markup = renderStream([
+      { id: 'old-warning', kind: 'error', text: warning },
+      { id: 'old-hint', kind: 'error', text: hint },
+      { id: 'real-error', kind: 'error', text: 'API 401: Unauthorized' },
+    ]);
+    expect(markup).not.toContain('ExperimentalWarning');
+    expect(markup).not.toContain('trace-warnings');
+    expect(markup).toContain('API 401: Unauthorized');
+    expect(markup.match(/class="msg-error"/g)).toHaveLength(1);
+  });
+
+  it('does not paint the transient model follow-up failure as a red banner', () => {
+    const markup = renderStream([
+      { id: 'follow-up', kind: 'error', text: '模型后续请求失败，整体任务尚未确认完成。模型总结时连接中断（503 Service temporarily unavailable）。' },
+      { id: 'real-error', kind: 'error', text: '文件写入失败：权限拒绝' },
+    ]);
+    expect(markup).not.toContain('模型后续请求失败');
+    expect(markup).toContain('文件写入失败：权限拒绝');
+    expect(markup.match(/class="msg-error"/g)).toHaveLength(1);
+  });
   it('offers one button on a plain reply and names what it copies', () => {
     const markup = renderStream([{ id: 'a1', kind: 'assistant', text: '普通回复，没有代码块。' }]);
     expect(markup).toContain('class="msg-reply-actions"');

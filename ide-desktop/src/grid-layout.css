@@ -1,0 +1,335 @@
+/* Grid layout pass: one 8px rhythm across the desktop shell, conversation,
+   settings and result surfaces. The existing components keep their behavior;
+   this file only gives their surfaces shared tracks and spacing. */
+:root {
+  --grid-unit: 8px;
+  --grid-1: 8px;
+  --grid-2: 16px;
+  --grid-3: 24px;
+  --grid-4: 32px;
+  --grid-5: 40px;
+  --grid-6: 48px;
+  --grid-border-radius: 12px;
+  --grid-control-radius: 8px;
+  --grid-content-max: 1180px;
+}
+
+.chat-shell {
+  --shell-gutter: clamp(var(--grid-2), 2.2vw, var(--grid-4));
+  --conversation-width: min(100%, var(--grid-content-max));
+  gap: 0;
+}
+
+.chat-shell > .rail,
+.chat-shell > .main,
+.chat-shell > .preview-sidebar,
+.chat-shell > .inspector,
+.chat-shell > .browser-panel,
+.chat-shell > .side-chat-panel {
+  min-width: 0;
+  min-height: 0;
+}
+
+.rail.rail-workbench {
+  --rail-grid-pad: var(--grid-2);
+  --rail-grid-gap: var(--grid-1);
+  padding-block: 0;
+}
+
+.rail.rail-workbench .rail-project-head {
+  min-height: calc(var(--grid-6) + var(--grid-1));
+  padding: var(--grid-2);
+  gap: var(--grid-1);
+}
+
+.rail.rail-workbench .rail-primary {
+  gap: var(--grid-1);
+  padding: 0 var(--grid-2) var(--grid-2);
+}
+
+.rail.rail-workbench .rail-primary-row,
+.rail.rail-workbench .rail-view,
+.rail.rail-workbench .rail-session .rail-convo {
+  min-height: var(--control-height);
+  height: auto;
+  padding-block: 0;
+  border-radius: var(--grid-control-radius);
+}
+
+.rail.rail-workbench .rail-scroll {
+  padding: var(--grid-1) var(--grid-1) var(--grid-3);
+}
+
+.rail.rail-workbench .rail-navigation {
+  margin: 0 0 var(--grid-3);
+  padding-bottom: var(--grid-2);
+}
+
+.rail.rail-workbench .rail-history-head {
+  margin-inline: var(--grid-1);
+  margin-bottom: var(--grid-1);
+}
+
+.rail.rail-workbench .rail-session {
+  margin-block: 2px;
+  border-radius: var(--grid-control-radius);
+}
+
+.main {
+  min-width: 0;
+  min-height: 0;
+}
+
+/* The main pane has four stable bands. Keeping all view content inside one
+   stage prevents the composer and task status from becoming implicit grid
+   rows when a conversation, diff review, or workspace view is mounted. */
+.chat-shell > .main {
+  grid-template-rows: auto minmax(0, 1fr) auto auto;
+}
+
+/* The desktop workbench has an older, more specific three-row rule. Match its
+   specificity here so the structural layout remains authoritative. */
+.desktop-window .chat-shell > .main {
+  grid-template-rows: auto minmax(0, 1fr) auto auto;
+}
+
+.chat-shell > .main > .main-stage {
+  position: relative;
+  display: grid;
+  grid-template-rows: minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1fr);
+  grid-row: 2;
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
+  overflow: hidden;
+}
+
+.chat-shell > .main > .main-stage > * {
+  grid-area: 1 / 1;
+  min-width: 0;
+  min-height: 0;
+}
+
+.chat-shell > .main > .main-stage > .stream,
+.chat-shell > .main > .main-stage > .secondary,
+.chat-shell > .main > .main-stage > .quality-view,
+.chat-shell > .main > .main-stage > .automation-view,
+.chat-shell > .main > .main-stage > .editor-view {
+  overflow: auto;
+}
+
+.chat-shell > .main > .main-stage > .diff-review-panel {
+  position: absolute;
+  inset: auto var(--shell-gutter) var(--grid-2);
+  z-index: 18;
+  width: auto;
+  max-height: min(320px, calc(100% - var(--grid-4)));
+  margin: 0 auto;
+}
+
+.main-topbar {
+  min-height: var(--grid-6);
+  padding-inline: var(--shell-gutter);
+  gap: var(--grid-1);
+}
+
+.main-topbar-inner {
+  display: flex;
+  flex: 1 1 auto;
+  align-items: inherit;
+  align-content: inherit;
+  flex-wrap: inherit;
+  gap: inherit;
+  width: min(100%, var(--conversation-width));
+  min-width: 0;
+  margin-inline: auto;
+}
+
+.main-heading,
+.main-title,
+.workspace-breadcrumb,
+.main-topbar-spacer,
+.main-topbar-background,
+.task-card-wrapper,
+.task-files-anchor,
+.main-topbar-apps,
+.git-capsule {
+  min-width: 0;
+}
+
+.main-heading {
+  display: grid;
+  gap: 2px;
+  align-content: center;
+}
+
+.main-title {
+  line-height: 1.25;
+}
+
+.main-topbar-background,
+.main-topbar-apps,
+.task-files-trigger,
+.git-capsule-seg {
+  min-height: var(--grid-4);
+}
+
+.stream {
+  padding-inline: var(--shell-gutter);
+}
+
+.stream-inner {
+  width: min(100%, var(--conversation-width));
+  gap: var(--grid-3);
+  padding-block: var(--grid-4) var(--grid-3);
+}
+
+.composer-wrap {
+  padding: var(--grid-1) var(--shell-gutter) var(--grid-2);
+}
+
+.composer-stack {
+  width: min(100%, var(--conversation-width));
+}
+
+.composer-workbench .composer {
+  border-radius: var(--grid-border-radius);
+}
+
+.composer-workbench .composer-editor {
+  gap: var(--grid-1);
+  padding: var(--grid-2) var(--grid-3) var(--grid-1);
+}
+
+.composer-workbench .composer-bar {
+  gap: var(--grid-1) var(--grid-2);
+  padding: var(--grid-1) var(--grid-2);
+  border-radius: 0 0 var(--grid-border-radius) var(--grid-border-radius);
+}
+
+.composer-workbench .composer-tools,
+.composer-workbench .composer-settings,
+.composer-workbench .composer-submit-actions {
+  gap: var(--grid-1);
+}
+
+.preview-sidebar {
+  min-width: 0;
+  box-sizing: border-box;
+  border-left: 1px solid var(--border-subtle);
+}
+
+.chat-shell > :is(.inspector, .browser-panel, .side-chat-panel, .workspace-tools-panel) {
+  box-sizing: border-box;
+}
+
+.preview-sidebar .sidebar-apps-header {
+  min-height: var(--grid-6);
+  padding: var(--grid-1) var(--grid-2);
+}
+
+.preview-sidebar .preview-tabbar {
+  min-height: var(--grid-5);
+  height: var(--grid-5);
+  padding: 4px var(--grid-1);
+  gap: 4px;
+}
+
+.preview-sidebar .preview-tab {
+  height: var(--grid-4);
+  padding-inline: var(--grid-1);
+  border-radius: var(--grid-control-radius);
+}
+
+.preview-sidebar .preview-toolbar {
+  min-height: var(--grid-5);
+  padding: 4px var(--grid-1);
+  gap: 4px;
+}
+
+.settings-view {
+  grid-template-columns: 240px minmax(0, 1fr);
+}
+
+.settings-nav {
+  padding: var(--grid-2) var(--grid-1) var(--grid-2);
+}
+
+.settings-search {
+  margin-block: var(--grid-2);
+}
+
+.settings-content {
+  padding: var(--grid-4) clamp(var(--grid-3), 4vw, var(--grid-6)) var(--grid-6);
+}
+
+.settings-page {
+  width: min(100%, 960px);
+}
+
+.settings-page-title {
+  margin-bottom: var(--grid-3);
+}
+
+.settings-group {
+  margin-bottom: var(--grid-3);
+}
+
+.settings-card {
+  border-radius: var(--grid-border-radius);
+}
+
+.setting-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(180px, 34%);
+  align-items: center;
+  gap: var(--grid-3);
+  padding: var(--grid-2);
+}
+
+.setting-row-control {
+  min-width: 0;
+  justify-content: flex-end;
+}
+
+.settings-form-grid {
+  gap: var(--grid-2);
+}
+
+.settings-form-card {
+  padding: var(--grid-2);
+  border-radius: var(--grid-border-radius);
+}
+
+@media (max-width: 900px) {
+  .settings-view {
+    grid-template-columns: 216px minmax(0, 1fr);
+  }
+
+  .setting-row {
+    display: flex;
+    align-items: flex-start;
+    gap: var(--grid-1);
+  }
+
+  .setting-row-control {
+    justify-content: flex-start;
+  }
+}
+
+@media (max-width: 700px) {
+  .settings-view {
+    grid-template-columns: 176px minmax(0, 1fr);
+  }
+
+  .settings-content {
+    padding-inline: var(--grid-2);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .grid-layout * {
+    scroll-behavior: auto;
+  }
+}

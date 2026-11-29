@@ -22,7 +22,7 @@
  *   - only http/https URLs, and only workspace-relative .html paths.
  *   - navigation is anchored to the approved origin, re-checked every time, so
  *     a redirect or in-page submit cannot reach an unapproved site.
- *   - downloads, permission prompts and window.open are refused.
+ *   - unsolicited downloads, permission prompts and window.open are refused.
  *   - page scripts are built here and run with JSON-encoded arguments; no
  *     caller string is ever concatenated into executable code.
  */
@@ -33,6 +33,8 @@ const fsSync = require('node:fs');
 const crypto = require('node:crypto');
 const { BrowserWindow, session } = require('electron');
 const { resolveWorkspacePath } = require('./preview-policy.cjs');
+const { captureOffscreenPage } = require('./offscreen-capture.cjs');
+const { clickRenderer, keyRenderer, fillRenderer, withRenderer } = require('./background-input.cjs');
 
 const VIEWPORT = { width: 1280, height: 800 };
 const NAVIGATION_TIMEOUT_MS = 30_000;
@@ -73,6 +75,7 @@ class HiddenPage {
     /** Pending download, so a `will-download` fired by a click can be awaited. */
     this.pendingDownload = null;
     this.downloads = [];
+    this.activeDownloads = new Set();
   }
 
   allowOrigin(value) {
@@ -102,6 +105,11 @@ class BackgroundBrowserService {
     /** conversation id → Map<browserId, HiddenPage> */
     this._sessions = new Map();
     this._disposed = false;
+    this._opening = new Set();
+    this._operations = new WeakMap();
+    this._operationTimeoutMs = NAVIGATION_TIMEOUT_MS;
+    this._presentations = new WeakMap();
+    this._presentationCaptureTimeoutMs = 1500;
   }
 
   /**
@@ -157,6 +165,8 @@ class BackgroundBrowserService {
       if (details?.isMainFrame === false) return;
       if (!page.allows(event.url)) event.preventDefault();
     });
+    wc.on('did-navigate', (_event, target) => { page.url = target; });
+    wc.on('did-navigate-in-page', (_event, target, isMainFrame) => { if (isMainFrame) page.url = target; });
     wc.setWindowOpenHandler(() => ({ action: 'deny' }));
 
     // Downloads used to be refused unconditionally, which is what made
@@ -169,7 +179,8 @@ class BackgroundBrowserService {
       // The latch that decides whether this file is wanted outlives the
       // transfer: `pendingDownload` is cleared the moment a transfer starts, so
       // it cannot also answer "is the caller still waiting on this request".
-      const pending = page.pendingDownload ?? (page.downloadRequest?.claim() ?? null);
+      const request = page.downloadRequest;
+      const pending = request ? request.claim() : page.pendingDownload;
       if (!pending) {
         // An unsolicited download (an advertisement, a tracker probe). Only
         // what the agent explicitly requested is allowed to touch disk.
@@ -177,6 +188,8 @@ class BackgroundBrowserService {
         return;
       }
       page.pendingDownload = null;
+      page.activeDownloads.add(item);
+      if (request) request.item = item;
 
       const name = uniqueDownloadName(page.downloadRoot, sanitizeDownloadName(item.getFilename(), pending.suggestedName));
       const relative = path.posix.join(DOWNLOAD_DIR, name);
@@ -190,19 +203,22 @@ class BackgroundBrowserService {
       const settle = (result) => {
         if (settled) return;
         settled = true;
-        if (page.downloadRequest?.settle) page.downloadRequest.settle(result);
+        if (request?.settle) request.settle(result);
         else pending.resolve(result);
       };
 
       const cap = pending.maxBytes;
       item.on('updated', (_event, state) => {
-        if (state !== 'progressing') return;
+        if (state !== 'progressing' || settled || request?.settled) return;
         if (item.getReceivedBytes() > cap) {
-          try { item.cancel(); } catch { /* already gone */ }
           settle({ ok: false, output: `下载失败：文件超过 ${Math.round(cap / (1024 * 1024))} MB 上限。` });
+          if (!request) { try { item.cancel(); } catch {} }
         }
       });
       item.once('done', (_event, state) => {
+        page.activeDownloads.delete(item);
+        if (request?.item === item) request.item = null;
+        if (settled || request?.settled) return;
         if (state === 'completed') {
           const bytes = item.getReceivedBytes();
           page.downloads.push({ path: relative, url: item.getURL(), bytes });
@@ -218,7 +234,8 @@ class BackgroundBrowserService {
         // session by the caller's fallback, which is the only place that can
         // report what the site actually answered. Settling first would hide it
         // behind a bare state name.
-        pending.onFailure?.(state);
+        if (pending.onFailure) pending.onFailure(state);
+        else settle({ ok: false, output: `下载失败：浏览器传输${state === 'cancelled' ? '已取消' : '中断'}。` });
       });
 
       item.setSavePath(target);
@@ -334,6 +351,196 @@ class BackgroundBrowserService {
     return page;
   }
 
+  _ownedPage({ sessionId, browserId, workspaceRoot }) {
+    const page = this._page(String(sessionId), browserId);
+    if (page.workspaceRoot && page.workspaceRoot !== this._workspaceKey(workspaceRoot)) throw new Error('此后台浏览器不属于当前工作区，请重新打开页面。');
+    return page;
+  }
+
+  _presentationInfo(page) {
+    let url = page.url;
+    let size = [VIEWPORT.width, VIEWPORT.height];
+    try {
+      url = page.win.webContents.getURL() || url;
+      size = page.win.getContentSize?.() || size;
+    } catch {}
+    return { url, width: size[0], height: size[1] };
+  }
+
+  getPresentationInfo(owner) {
+    if (this._disposed) throw new Error('后台浏览器已退出。');
+    const page = this._ownedPage(owner);
+    return this._presentations.get(page)?.info() || this._presentationInfo(page);
+  }
+
+  watchPresentation({ sessionId, browserId, workspaceRoot }, onFrame) {
+    if (this._disposed) throw new Error('后台浏览器已退出。');
+    if (typeof onFrame !== 'function') throw new TypeError('后台浏览器画面需要接收回调。');
+    const owner = { sessionId: String(sessionId), browserId: String(browserId), workspaceRoot };
+    const page = this._ownedPage(owner);
+    const contents = page.win.webContents;
+    if (page.win.isDestroyed() || contents.isDestroyed()) throw new Error('后台浏览器页面已关闭。');
+    let stream = this._presentations.get(page);
+    if (!stream) {
+      const state = this._operationState(page);
+      const lifecycle = state.controller.signal;
+      const watchers = new Set();
+      let active = true;
+      let revision = 0;
+      let sequence = 0;
+      let lastSentAt = -Infinity;
+      let pendingFrame;
+      let timer;
+      let capture;
+      let captureRequested = false;
+      let info = this._presentationInfo(page);
+      const current = () => active && !this._disposed && !lifecycle.aborted
+        && this._sessions.get(owner.sessionId)?.get(owner.browserId) === page
+        && (!page.workspaceRoot || page.workspaceRoot === this._workspaceKey(owner.workspaceRoot))
+        && !page.win.isDestroyed() && !contents.isDestroyed();
+      const notify = (watcher, frame) => {
+        if (!watcher.active) return;
+        try {
+          const result = watcher.onFrame({ ...watcher.owner, ...frame });
+          if (result && typeof result.then === 'function') Promise.resolve(result).catch(() => watcher.unsubscribe());
+        } catch { watcher.unsubscribe(); }
+      };
+      const cancelCapture = (retry = false) => {
+        const previous = capture;
+        if (retry && previous) captureRequested = true;
+        capture = undefined;
+        previous?.abort(new Error('后台浏览器画面订阅已更新。'));
+      };
+      const end = (closed, error) => {
+        if (!active) return;
+        active = false;
+        clearTimeout(timer);
+        pendingFrame = undefined;
+        cancelCapture();
+        contents.removeListener('paint', onPaint);
+        contents.removeListener('destroyed', onClosed);
+        contents.removeListener('render-process-gone', onCrash);
+        page.win.removeListener('closed', onClosed);
+        lifecycle.removeEventListener('abort', onClosed);
+        this._presentations.delete(page);
+        const marker = { ...info, sequence: ++sequence, data: '', mediaType: 'image/png', closed: true, ...(error ? { error } : {}) };
+        for (const watcher of [...watchers]) {
+          if (closed) notify(watcher, marker);
+          watcher.active = false;
+        }
+        watchers.clear();
+      };
+      const flush = () => {
+        timer = undefined;
+        if (!current()) { end(true); return; }
+        const remaining = 125 - (Date.now() - lastSentAt);
+        if (remaining > 0) { timer = setTimeout(flush, remaining); return; }
+        const frame = pendingFrame;
+        pendingFrame = undefined;
+        if (!frame) return;
+        let data = '';
+        try {
+          if (!frame.error) {
+            const png = frame.png || frame.image.toPNG();
+            if (!png?.length) throw new Error('后台浏览器画面编码为空。');
+            data = png.toString('base64');
+          }
+        } catch { return; }
+        info = frame.info;
+        lastSentAt = Date.now();
+        const payload = { ...info, sequence: ++sequence, data, mediaType: 'image/png', ...(frame.error ? { error: frame.error } : {}) };
+        for (const watcher of [...watchers]) {
+          if (!current()) { end(true); break; }
+          if (watcher.afterRevision < frame.revision) notify(watcher, payload);
+        }
+      };
+      const enqueue = frame => {
+        if (!current()) { end(true); return; }
+        pendingFrame = { ...frame, revision: ++revision };
+        if (timer !== undefined) return;
+        const delay = Math.max(0, 125 - (Date.now() - lastSentAt));
+        if (delay === 0) flush();
+        else timer = setTimeout(flush, delay);
+      };
+      const onPaint = (_event, _rect, image) => {
+        if (!current()) { end(true); return; }
+        try {
+          if (!image || image.isEmpty()) return;
+          const size = image.getSize();
+          if (size.width < 1 || size.height < 1) return;
+          enqueue({ image, info: { ...this._presentationInfo(page), ...size } });
+        } catch {}
+      };
+      const onClosed = () => end(true);
+      const onCrash = (_event, details) => end(true, `后台浏览器页面进程已退出${details?.reason ? `：${details.reason}` : '。'}`);
+      stream = {
+        watchers,
+        get revision() { return revision; },
+        info: () => ({ ...this._presentationInfo(page), width: info.width, height: info.height }),
+        cancelCapture,
+        resumeCapture: () => { if (captureRequested && current()) stream.refresh(); },
+        end,
+        refresh: () => {
+          if (!current()) { end(true); return; }
+          cancelCapture();
+          captureRequested = true;
+          if (state.running) {
+            try { contents.invalidate?.(); } catch {}
+            return;
+          }
+          captureRequested = false;
+          const controller = new AbortController();
+          capture = controller;
+          const before = revision;
+          void captureOffscreenPage(contents, { signal: controller.signal, timeoutMs: this._presentationCaptureTimeoutMs }).then(frame => {
+            if (capture !== controller || !current() || revision !== before) return;
+            enqueue({ png: frame.png, info: { ...this._presentationInfo(page), ...frame.size } });
+          }, error => {
+            if (capture !== controller || !current() || revision !== before) return;
+            enqueue({ error: error instanceof Error ? error.message : String(error), info: this._presentationInfo(page) });
+          }).finally(() => { if (capture === controller) capture = undefined; });
+          try { contents.invalidate?.(); } catch {}
+        },
+      };
+      this._presentations.set(page, stream);
+      contents.on('paint', onPaint);
+      contents.once('destroyed', onClosed);
+      contents.once('render-process-gone', onCrash);
+      page.win.once('closed', onClosed);
+      lifecycle.addEventListener('abort', onClosed, { once: true });
+    }
+    const watcher = { owner, onFrame, active: true, afterRevision: stream.revision };
+    watcher.unsubscribe = () => {
+      if (!watcher.active) return;
+      watcher.active = false;
+      stream.watchers.delete(watcher);
+      if (stream.watchers.size === 0) stream.end(false);
+    };
+    stream.watchers.add(watcher);
+    queueMicrotask(() => { if (watcher.active) stream.refresh(); });
+    return watcher.unsubscribe;
+  }
+
+  _operationState(page) {
+    let state = this._operations.get(page);
+    if (!state) {
+      state = { controller: new AbortController(), tail: Promise.resolve(), running: false };
+      this._operations.set(page, state);
+    }
+    return state;
+  }
+
+  _workspaceKey(root) {
+    const absolute = path.resolve(String(root));
+    return process.platform === 'win32' ? absolute.toLowerCase() : absolute;
+  }
+
+  _abortOpenings(sessionId) {
+    for (const launch of this._opening) {
+      if (sessionId === undefined || launch.sessionId === sessionId) launch.controller.abort(new Error('后台浏览器打开请求已随会话或工作区关闭。'));
+    }
+  }
+
   /** Normalize an open request into a loadable URL. */
   async _resolveOpenTarget(input, workspaceRoot) {
     if (typeof input.url === 'string') {
@@ -349,18 +556,46 @@ class BackgroundBrowserService {
   }
 
   async open({ sessionId, workspaceRoot, input, signal }) {
-    const target = await this._resolveOpenTarget(input, workspaceRoot);
     signal?.throwIfAborted();
-    const browserId = `browser_${crypto.randomBytes(8).toString('hex')}`;
-    const page = await this._createPage(target.url, workspaceRoot, signal);
-    if (signal?.aborted) { page.close(); signal.throwIfAborted(); }
-    page.browserId = browserId;
-    this._session(sessionId).set(browserId, page);
-    return {
-      ok: true,
-      output: `已在隐藏浏览器中打开 ${target.label}。browserId 为 ${browserId}，后续操作请带上它。`,
-      data: { browserId, url: page.url, hidden: true },
-    };
+    if (this._disposed) throw new Error('后台浏览器已退出。');
+    const launch = { sessionId, controller: new AbortController() };
+    this._opening.add(launch);
+    const forwardAbort = () => launch.controller.abort(signal.reason || new Error('后台浏览器打开已取消。'));
+    signal?.addEventListener('abort', forwardAbort, { once: true });
+    const lifecycle = launch.controller.signal;
+    const deadline = setTimeout(() => launch.controller.abort(new Error('后台浏览器打开超时，请检查页面或工作区路径。')), this._operationTimeoutMs);
+    let aborted;
+    const cancellation = new Promise((_resolve, reject) => {
+      aborted = () => reject(lifecycle.reason || new Error('后台浏览器打开已取消。'));
+      lifecycle.addEventListener('abort', aborted, { once: true });
+    });
+    const operation = (async () => {
+      let page;
+      try {
+        lifecycle.throwIfAborted();
+        const target = await this._resolveOpenTarget(input, workspaceRoot);
+        lifecycle.throwIfAborted();
+        const browserId = `browser_${crypto.randomBytes(8).toString('hex')}`;
+        page = await this._createPage(target.url, workspaceRoot, lifecycle);
+        lifecycle.throwIfAborted();
+        page.browserId = browserId;
+        page.workspaceRoot = this._workspaceKey(workspaceRoot);
+        this._session(sessionId).set(browserId, page);
+        page.win?.once?.('closed', () => { void this.close({ sessionId, input: { browserId } }); });
+        return { ok: true, output: `已打开 ${target.label}。browserId 为 ${browserId}，后续操作请带上它。`, data: { browserId, url: page.url, hidden: true, ...(typeof input.path === 'string' ? { path: input.path } : {}) } };
+      } catch (error) { page?.close(); throw error; }
+    })();
+    try {
+      if (signal?.aborted) forwardAbort();
+      const result = await Promise.race([operation, cancellation]);
+      lifecycle.throwIfAborted();
+      return result;
+    } finally {
+      clearTimeout(deadline);
+      this._opening.delete(launch);
+      signal?.removeEventListener('abort', forwardAbort);
+      lifecycle.removeEventListener('abort', aborted);
+    }
   }
 
   /**
@@ -401,7 +636,7 @@ class BackgroundBrowserService {
    * Both end in the same handler above, so the file lands in one place with one
    * naming scheme and one size cap.
    */
-  async download({ sessionId, input }) {
+  async download({ sessionId, input, signal }) {
     const page = this._page(sessionId, input.browserId);
     const rawUrl = typeof input.url === 'string' ? input.url : '';
     const target = rawUrl ? new URL(rawUrl) : null;
@@ -432,28 +667,13 @@ class BackgroundBrowserService {
       };
     }
 
-    const result = await new Promise((resolve) => {
-      const pending = {
-        resolve,
-        maxBytes,
-        suggestedName: typeof input.name === 'string' ? input.name : undefined,
-      };
-      page.pendingDownload = pending;
-      // The download handler clears `pendingDownload` the moment a transfer
-      // starts, so a still-installed entry means no download has begun yet.
-      const isLive = () => page.pendingDownload === pending;
-      // Once a transfer has started, the caller is still waiting on it — the
-      // request latch below is what keeps the failure path able to answer.
-      const request = {
-        claimed: false,
-        claim() {
-          if (this.claimed || !isLive()) return null;
-          this.claimed = true;
-          page.downloadRequest = this;
-          return pending;
-        },
-      };
-      page.downloadRequest = request;
+    const { request, pending } = createDownloadRequest(page, {
+      maxBytes, suggestedName: typeof input.name === 'string' ? input.name : undefined,
+      timeoutMs: downloadTimeoutMs, signal,
+      timeoutMessage: `下载超时：${Math.round(downloadTimeoutMs / 1000)} 秒内没有收到文件。链接可能指向一个网页而不是文件，可先用 navigate 打开它再 inspect。`,
+    });
+    let fallbackTimer;
+    try {
       // What the transfer actually did, so the fallback below can tell an
       // interruption (retry through the session) from a page answer.
       let downloadState = null;
@@ -461,41 +681,31 @@ class BackgroundBrowserService {
         downloadState = state || 'failed';
         void fallback(downloadState);
       };
-      // The download latch, not `page.pendingDownload`: the handler releases
-      // that as soon as the transfer starts, and both a success and a failure
-      // must still be able to answer this caller.
-      const awaiting = () => page.downloadRequest === request && !request.settled;
-      const timer = setTimeout(() => {
-        if (!awaiting()) return;
-        request.settled = true;
-        page.downloadRequest = null;
-        page.pendingDownload = null;
-        resolve({ ok: false, output: `下载超时：${Math.round(downloadTimeoutMs / 1000)} 秒内没有收到文件。链接可能指向一个网页而不是文件，可先用 navigate 打开它再 inspect。` });
-      }, downloadTimeoutMs);
-      timer.unref?.();
-
-      const settleOnce = (value) => {
+      let fallbackStarted = false;
+      let fallbackFailure;
+      const finishFallback = result => {
         if (request.settled) return;
-        request.settled = true;
-        page.downloadRequest = null;
-        page.pendingDownload = null;
-        clearTimeout(timer);
-        resolve(value);
+        if (!result.ok && request.item) fallbackFailure = result;
+        else request.settle(result);
       };
-      request.settle = settleOnce;
       const fallback = async (state) => {
         if (request.settled) return;
+        if (fallbackStarted) {
+          if (fallbackFailure && !request.item) request.settle(fallbackFailure);
+          return;
+        }
+        fallbackStarted = true;
         try {
-          const fetched = await this._fetchIntoDownloads(page, target, maxBytes, pending.suggestedName);
+          const fetched = await this._fetchIntoDownloads(page, target, maxBytes, pending.suggestedName, request.signal);
           // When the retry is what failed, say what the download manager saw
           // too — `interrupted` is the site refusing this client, and a reader
           // debugging "why can't it fetch this PDF" needs that distinction.
           const output = fetched.ok || !state || state === 'cancelled'
             ? fetched.output
             : `${fetched.output}（浏览器直接下载也失败了：${state}）`;
-          settleOnce({ ...fetched, output });
+          finishFallback({ ...fetched, output });
         } catch (error) {
-          settleOnce({ ok: false, output: `下载失败：${error instanceof Error ? error.message : String(error)}` });
+          finishFallback({ ok: false, output: `下载失败：${error instanceof Error ? error.message : String(error)}` });
         }
       };
 
@@ -505,8 +715,8 @@ class BackgroundBrowserService {
       // download response rejects `loadURL` with ERR_FAILED (so the caller saw
       // an error while the file was actually arriving), and a page response
       // would silently replace the page the agent was reading.
-      page.win.webContents.downloadURL(target.toString());
-      void (async () => {
+      if (!request.settled) page.win.webContents.downloadURL(target.toString());
+      fallbackTimer = setTimeout(() => {
         // Most hosts serve a file as a file. A few (Cloudflare-fronted sites do
         // this) treat a programmatic download differently and answer with an
         // HTML challenge; Chromium reports that as `interrupted` with 0 bytes,
@@ -514,13 +724,17 @@ class BackgroundBrowserService {
         // time to report, retry through the page's own session — which carries
         // whatever cookie the page already holds — and file the bytes here.
         // A completed transfer settles first and never reaches this.
-        await new Promise((r) => setTimeout(r, 1500));
-        if (request.settled) return;
-        await fallback(downloadState);
-      })();
-    });
-
-    return { ...result, data: { browserId: input.browserId, ...(result.data ?? {}) } };
+        if (!request.claimed) void fallback(downloadState);
+      }, 1500);
+      fallbackTimer.unref?.();
+      const result = await request.promise;
+      return { ...result, data: { browserId: input.browserId, ...(result.data ?? {}) } };
+    } catch (error) {
+      request.settle({ ok: false, output: `下载失败：${error instanceof Error ? error.message : String(error)}` });
+      throw error;
+    } finally {
+      clearTimeout(fallbackTimer);
+    }
   }
 
   /**
@@ -533,12 +747,15 @@ class BackgroundBrowserService {
    * answer instead of a mysterious failure, because "the site blocked this" and
    * "the link is a web page" lead the model to different next steps.
    */
-  async _fetchIntoDownloads(page, target, maxBytes, suggestedName) {
-    const response = await page.win.webContents.session.fetch(target.toString(), { redirect: 'follow' });
+  async _fetchIntoDownloads(page, target, maxBytes, suggestedName, signal) {
+    signal?.throwIfAborted();
+    const response = await page.win.webContents.session.fetch(target.toString(), { redirect: 'follow', ...(signal ? { signal } : {}) });
+    signal?.throwIfAborted();
     if (!response.ok) {
       return { ok: false, output: `下载失败：服务器返回 HTTP ${response.status}。该站点可能拒绝这个请求，可用 navigate 打开页面后手动点击下载链接。` };
     }
     const buffer = Buffer.from(await response.arrayBuffer());
+    signal?.throwIfAborted();
     if (buffer.length > maxBytes) {
       return { ok: false, output: `下载失败：文件 ${Math.round(buffer.length / (1024 * 1024))} MB，超过 ${Math.round(maxBytes / (1024 * 1024))} MB 上限。` };
     }
@@ -563,7 +780,9 @@ class BackgroundBrowserService {
     const name = uniqueDownloadName(page.downloadRoot, sanitizeDownloadName(requested, suggestedName));
     const relative = path.posix.join(DOWNLOAD_DIR, name);
     await fs.mkdir(path.join(page.downloadRoot, DOWNLOAD_DIR), { recursive: true });
-    await fs.writeFile(path.join(page.downloadRoot, DOWNLOAD_DIR, name), buffer);
+    signal?.throwIfAborted();
+    await fs.writeFile(path.join(page.downloadRoot, DOWNLOAD_DIR, name), buffer, signal ? { signal } : undefined);
+    signal?.throwIfAborted();
     page.downloads.push({ path: relative, url: target.toString(), bytes: buffer.length });
     return {
       ok: true,
@@ -608,7 +827,7 @@ class BackgroundBrowserService {
     };
   }
 
-  async click({ sessionId, input }) {
+  async click({ sessionId, input, signal }) {
     const page = this._page(sessionId, input.browserId);
     const selector = String(input.selector);
     const button = typeof input.button === 'string' ? input.button : 'left';
@@ -618,38 +837,43 @@ class BackgroundBrowserService {
     // of a navigation. When a download was armed by `background_browser_download`
     // (no url), the handler needs a pending entry to accept it — otherwise it
     // refuses the file as unsolicited and the click silently saves nothing.
-    let downloadPromise;
+    let downloadRequest;
     if (!page.pendingDownload && page.armedDownload) {
       const armed = page.armedDownload;
       page.armedDownload = null;
-      downloadPromise = new Promise((resolve) => {
-        page.pendingDownload = { resolve, maxBytes: armed.maxBytes, suggestedName: armed.suggestedName };
-        const timer = setTimeout(() => {
-          if (page.pendingDownload?.resolve !== resolve) return;
-          page.pendingDownload = null;
-          resolve({ ok: false, output: '点击后 30 秒内没有开始下载：该链接可能只是跳转到另一个网页。' });
-        }, NAVIGATION_TIMEOUT_MS);
-        timer.unref?.();
-      });
+      downloadRequest = createDownloadRequest(page, {
+        maxBytes: armed.maxBytes, suggestedName: armed.suggestedName, timeoutMs: NAVIGATION_TIMEOUT_MS, signal,
+        timeoutMessage: '点击下载超时：30 秒内没有完成下载。',
+      }).request;
     }
 
-    const result = await page.win.webContents.executeJavaScript(buildClickScript(selector, button, double), false);
+    let result;
+    try {
+      result = await withRenderer(page.win.webContents, () => clickRenderer(page.win, { selector, button, double }));
+    } catch (error) {
+      downloadRequest?.settle({ ok: false, output: '点击失败，下载已取消。' });
+      throw error;
+    }
     if (!result?.ok) {
       // Nothing was clicked, so no file is coming: release the armed download
       // rather than leaving its caller waiting out the deadline.
-      if (downloadPromise) releasePendingDownload(page, '点击失败，下载已取消。');
+      if (downloadRequest) releasePendingDownload(page, '点击失败，下载已取消。');
       return { ok: false, output: `点击失败：${result?.reason ?? '元素不存在'}` };
     }
 
-    if (downloadPromise) {
+    if (downloadRequest) {
       // Give the browser a moment to start the download; a plain link click
       // still resolves through the race's other branch below and reports as a
       // navigation instead.
       const outcome = await Promise.race([
-        downloadPromise,
+        downloadRequest.promise,
         new Promise((resolve) => setTimeout(() => resolve(null), 1500)),
       ]);
       if (outcome) return { ...outcome, data: { browserId: input.browserId, ...(outcome.data ?? {}) } };
+      if (downloadRequest.claimed) {
+        const downloaded = await downloadRequest.promise;
+        return { ...downloaded, data: { browserId: input.browserId, ...(downloaded.data ?? {}) } };
+      }
       releasePendingDownload(page, '该点击没有触发下载。');
     }
 
@@ -660,29 +884,25 @@ class BackgroundBrowserService {
     const page = this._page(sessionId, input.browserId);
     const selector = String(input.selector);
     const value = String(input.value);
-    const result = await page.win.webContents.executeJavaScript(buildFillScript(selector, value), false);
+    const result = await withRenderer(page.win.webContents, () => fillRenderer(page.win, { selector, value }));
     if (!result?.ok) return { ok: false, output: `填写失败：${result?.reason ?? '元素不存在或不可填写'}` };
-    return { ok: true, output: `已填写 ${selector}。`, data: { browserId: input.browserId, url: page.win.webContents.getURL() } };
+    return { ok: true, output: `已填写 ${selector}${result.native === false ? '（下拉框）' : ''}。`, data: { browserId: input.browserId, url: page.win.webContents.getURL() } };
   }
 
   async key({ sessionId, input }) {
     const page = this._page(sessionId, input.browserId);
     const key = String(input.key);
     const selector = typeof input.selector === 'string' && input.selector.trim() ? input.selector.trim() : null;
-    // Dispatched into the page's DOM, never to the OS: there is no native
-    // keyboard surface here, so a real shortcut cannot be triggered.
-    const result = await page.win.webContents.executeJavaScript(buildKeyScript(key, selector), false);
+    const result = await withRenderer(page.win.webContents, () => keyRenderer(page.win, { key, selector }));
     if (!result?.ok) return { ok: false, output: `按键失败：${result?.reason ?? '无法派发按键'}` };
     return { ok: true, output: `已向页面发送按键 ${key}。`, data: { browserId: input.browserId, url: page.win.webContents.getURL() } };
   }
 
-  async screenshot({ sessionId, input, workspaceRoot }) {
+  async screenshot({ sessionId, input, workspaceRoot, signal }) {
     const page = this._page(sessionId, input.browserId);
-    // capturePage() grabs this hidden window's own surface, never the user's screen.
-    const image = await page.win.webContents.capturePage();
-    if (image.isEmpty()) return { ok: false, output: '截图失败：隐藏页面没有可捕获的内容。' };
-    const png = image.toPNG();
-    if (!png || png.length === 0) return { ok: false, output: '截图失败：隐藏页面没有可捕获的内容。' };
+    this._presentations.get(page)?.cancelCapture();
+    // Capture this hidden window's own surface, never the user's screen.
+    const { png, size } = await captureOffscreenPage(page.win.webContents, { signal });
 
     // The CLI requires screenshots under workspace .aicode, so the model can be
     // shown the file later without a caller-chosen output path.
@@ -691,7 +911,6 @@ class BackgroundBrowserService {
     const name = `bg-${Date.now()}-${crypto.randomBytes(4).toString('hex')}.png`;
     await fs.writeFile(path.join(dir, name), png);
     const relative = path.posix.join(SCREENSHOT_DIR, name);
-    const size = image.getSize();
 
     return {
       ok: true,
@@ -710,15 +929,12 @@ class BackgroundBrowserService {
     const browserId = String(input.browserId);
     const page = owned?.get(browserId);
     if (!page) return { ok: true, output: '该后台浏览器已经关闭。' };
-    // A download waiting on a click would otherwise hold its caller for the
-    // full navigation deadline after its page is gone.
-    if (page.pendingDownload) {
-      const pending = page.pendingDownload;
-      page.pendingDownload = null;
-      pending.resolve({ ok: false, output: '随后台浏览器关闭，下载已取消。' });
-    }
     owned.delete(browserId);
     if (owned.size === 0) this._sessions.delete(sessionId);
+    this._operationState(page).controller.abort(new Error('后台浏览器页面已关闭，操作已取消。'));
+    // A download waiting on a click would otherwise hold its caller for the
+    // full navigation deadline after its page is gone.
+    releasePendingDownload(page, '随后台浏览器关闭，下载已取消。');
     page.close();
     return { ok: true, output: '已关闭此后台浏览器。', data: { browserId, hidden: true } };
   }
@@ -732,25 +948,68 @@ class BackgroundBrowserService {
   async execute({ sessionId, workspaceRoot, tool, input, signal }) {
     if (this._disposed) return { ok: false, output: '后台浏览器已随应用退出。' };
     const args = { sessionId: String(sessionId), workspaceRoot, input: input ?? {}, signal };
-    const abort = () => { if (tool !== 'background_browser_open' && args.input.browserId) void this.close({ sessionId: args.sessionId, input: { browserId: args.input.browserId } }); };
     try {
       signal?.throwIfAborted();
-      signal?.addEventListener('abort', abort, { once: true });
-      switch (tool) {
-        case 'background_browser_open': return await this.open(args);
-        case 'background_browser_navigate': return await this.navigate(args);
-        case 'background_browser_inspect': return await this.inspect(args);
-        case 'background_browser_click': return await this.click(args);
-        case 'background_browser_fill': return await this.fill(args);
-        case 'background_browser_key': return await this.key(args);
-        case 'background_browser_download': return await this.download(args);
-        case 'background_browser_screenshot': return await this.screenshot(args);
-        case 'background_browser_close': return await this.close(args);
-        default: return { ok: false, output: `后台浏览器不支持该操作：${tool}` };
+      const operations = { background_browser_navigate: 'navigate', background_browser_inspect: 'inspect', background_browser_click: 'click', background_browser_fill: 'fill', background_browser_key: 'key', background_browser_download: 'download', background_browser_screenshot: 'screenshot', background_browser_close: 'close' };
+      if (tool === 'background_browser_open') {
+        const result = await this.open(args);
+        this._page(args.sessionId, result.data.browserId);
+        return result;
+      }
+      if (!Object.hasOwn(operations, tool)) return { ok: false, output: `后台浏览器不支持该操作：${tool}` };
+      if (tool === 'background_browser_close' && !this._sessions.get(args.sessionId)?.has(String(args.input.browserId))) return await this.close(args);
+      const page = this._ownedPage({ ...args, browserId: args.input.browserId });
+      if (tool === 'background_browser_close') return await this.close(args);
+      const state = this._operationState(page);
+      const controller = new AbortController();
+      let started = false;
+      const cancelRequest = reason => {
+        controller.abort(reason);
+        if (started) void this.close({ sessionId: args.sessionId, input: { browserId: args.input.browserId } });
+      };
+      const abortRequest = () => cancelRequest(signal.reason || new Error('后台浏览器操作已取消。'));
+      const abortPage = () => controller.abort(state.controller.signal.reason || new Error('后台浏览器页面已关闭。'));
+      let aborted;
+      const cancellation = new Promise((_resolve, reject) => {
+        aborted = () => reject(controller.signal.reason || new Error('后台浏览器操作已取消。'));
+        controller.signal.addEventListener('abort', aborted, { once: true });
+      });
+      signal?.addEventListener('abort', abortRequest, { once: true });
+      state.controller.signal.addEventListener('abort', abortPage, { once: true });
+      const downloadTimeoutMs = Number.isSafeInteger(args.input.timeoutMs) && args.input.timeoutMs > 0 ? args.input.timeoutMs : DOWNLOAD_TIMEOUT_MS;
+      const timeoutMs = tool === 'background_browser_download' && args.input.url ? downloadTimeoutMs : this._operationTimeoutMs;
+      const deadline = setTimeout(() => cancelRequest(new Error(started ? '后台浏览器操作执行超时，页面已关闭，请重新打开。' : '后台浏览器请求等待超时，操作没有执行。')), timeoutMs);
+      const perform = async () => {
+        controller.signal.throwIfAborted();
+        if (this._sessions.get(args.sessionId)?.get(String(args.input.browserId)) !== page || this._disposed) throw new Error('后台浏览器页面已失效。');
+        started = true;
+        state.running = true;
+        this._presentations.get(page)?.cancelCapture(true);
+        try {
+          const result = await this[operations[tool]]({ ...args, signal: controller.signal });
+          controller.signal.throwIfAborted();
+          if (state.controller.signal.aborted) throw new Error('后台浏览器页面已关闭。');
+          return result;
+        } finally {
+          state.running = false;
+          this._presentations.get(page)?.resumeCapture();
+        }
+      };
+      const operation = state.tail.then(perform);
+      state.tail = operation.catch(() => undefined);
+      try {
+        if (signal?.aborted) abortRequest();
+        if (state.controller.signal.aborted) abortPage();
+        return await Promise.race([operation, cancellation]);
+      } finally {
+        clearTimeout(deadline);
+        signal?.removeEventListener('abort', abortRequest);
+        state.controller.signal.removeEventListener('abort', abortPage);
+        controller.signal.removeEventListener('abort', aborted);
       }
     } catch (error) {
       return { ok: false, output: `后台浏览器执行失败：${error instanceof Error ? error.message : String(error)}` };
-    } finally { signal?.removeEventListener('abort', abort); }
+    }
   }
 
   /** One conversation's pages, for the settings panel's status list. */
@@ -766,10 +1025,13 @@ class BackgroundBrowserService {
 
   /** Close one conversation's pages; used when that conversation is reset. */
   async closeSession(sessionId) {
-    const owned = this._sessions.get(String(sessionId));
+    const id = String(sessionId);
+    this._abortOpenings(id);
+    const owned = this._sessions.get(id);
     if (!owned) return;
     this._sessions.delete(String(sessionId));
     for (const page of owned.values()) {
+      this._operationState(page).controller.abort(new Error('后台浏览器会话已关闭。'));
       releasePendingDownload(page, '随后台浏览器关闭，下载已取消。');
       page.close();
     }
@@ -777,10 +1039,12 @@ class BackgroundBrowserService {
 
   /** Every page, for a workspace switch or app shutdown. */
   async disposeAll() {
+    this._abortOpenings();
     const all = [...this._sessions.values()];
     this._sessions.clear();
     for (const owned of all) {
       for (const page of owned.values()) {
+        this._operationState(page).controller.abort(new Error('后台浏览器已随工作区关闭。'));
         releasePendingDownload(page, '后台浏览器已随应用退出，下载已取消。');
         page.close();
       }
@@ -823,11 +1087,57 @@ function uniqueDownloadName(root, name) {
  * Settle a download that is still waiting, so its caller is not left holding
  * an open promise after its page and owner are gone.
  */
+function createDownloadRequest(page, { maxBytes, suggestedName, timeoutMs, timeoutMessage, signal }) {
+  const controller = new AbortController();
+  let resolveResult;
+  const promise = new Promise(resolve => { resolveResult = resolve; });
+  const pending = { maxBytes, suggestedName, resolve: result => request.settle(result) };
+  const abort = () => request.settle({ ok: false, output: `下载已取消：${signal.reason instanceof Error ? signal.reason.message : String(signal.reason || '请求已取消')}` });
+  const request = {
+    claimed: false, settled: false, item: null, promise, signal: controller.signal,
+    claim() {
+      if (this.settled || this.claimed || page.pendingDownload !== pending || page.downloadRequest !== this) return null;
+      this.claimed = true;
+      return pending;
+    },
+    settle(result) {
+      if (this.settled) return;
+      this.settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', abort);
+      if (page.downloadRequest === this) page.downloadRequest = null;
+      if (page.pendingDownload === pending) page.pendingDownload = null;
+      controller.abort(new Error('下载请求已结束。'));
+      const item = this.item;
+      this.item = null;
+      if (item) {
+        page.activeDownloads?.delete(item);
+        try { item.cancel(); } catch {}
+      }
+      resolveResult(result);
+    },
+  };
+  const timer = setTimeout(() => request.settle({ ok: false, output: timeoutMessage }), timeoutMs);
+  timer.unref?.();
+  page.pendingDownload = pending;
+  page.downloadRequest = request;
+  signal?.addEventListener('abort', abort, { once: true });
+  if (signal?.aborted) abort();
+  return { request, pending };
+}
+
 function releasePendingDownload(page, message) {
+  page.armedDownload = null;
+  if (page.downloadRequest?.settle) page.downloadRequest.settle({ ok: false, output: message });
   const pending = page.pendingDownload;
-  if (!pending) return;
-  page.pendingDownload = null;
-  pending.resolve({ ok: false, output: message });
+  if (pending) {
+    page.pendingDownload = null;
+    pending.resolve({ ok: false, output: message });
+  }
+  for (const item of page.activeDownloads ?? []) {
+    try { item.cancel(); } catch {}
+  }
+  page.activeDownloads?.clear();
 }
 
 /**
@@ -924,18 +1234,7 @@ function buildInspectScript(maxElements) {
   })()`;
 }
 
-function buildClickScript(selector, button, double) {
-  return `(() => {
-    const el = document.querySelector(${JSON.stringify(selector)});
-    if (!el) return { ok: false, reason: '未找到匹配元素' };
-    el.scrollIntoView({ block: 'center' });
-    const opts = { bubbles: true, cancelable: true, view: window, button: ${JSON.stringify(button)} };
-    if (${double ? 'true' : 'false'}) el.dispatchEvent(new MouseEvent('dblclick', opts));
-    else el.dispatchEvent(new MouseEvent('click', opts));
-    return { ok: true };
-  })()`;
-}
-
+/** Compatibility helper for the background-app runner's DOM fill operation. */
 function buildFillScript(selector, value) {
   return `(() => {
     const el = document.querySelector(${JSON.stringify(selector)});
@@ -954,24 +1253,6 @@ function buildFillScript(selector, value) {
   })()`;
 }
 
-function buildKeyScript(key, selector) {
-  const target = selector
-    ? `document.querySelector(${JSON.stringify(selector)}) || document.activeElement || document.body`
-    : 'document.activeElement || document.body';
-  return `(() => {
-    const target = ${target};
-    if (!target) return { ok: false, reason: '页面没有可接收按键的元素' };
-    const parts = ${JSON.stringify(key)}.split('+');
-    const base = parts.pop();
-    const init = { key: base === 'Space' ? ' ' : base, code: base, bubbles: true, cancelable: true,
-      ctrlKey: parts.includes('Control') || parts.includes('Ctrl'),
-      metaKey: parts.includes('Meta'), shiftKey: parts.includes('Shift'), altKey: parts.includes('Alt') };
-    target.dispatchEvent(new KeyboardEvent('keydown', init));
-    target.dispatchEvent(new KeyboardEvent('keyup', init));
-    return { ok: true };
-  })()`;
-}
-
 function createBackgroundBrowserService() {
   return new BackgroundBrowserService();
 }
@@ -982,9 +1263,7 @@ module.exports = {
   // Exported for the unit tests: the page-side scripts are built here, and the
   // guarantee that no caller string reaches executable code lives in them.
   buildInspectScript,
-  buildClickScript,
   buildFillScript,
-  buildKeyScript,
   buildLinksScript,
   sanitizeDownloadName,
 };

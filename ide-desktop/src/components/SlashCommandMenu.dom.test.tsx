@@ -1,8 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { act } from 'react-dom/test-utils';
 import { createRoot, type Root } from 'react-dom/client';
-import { createElement } from 'react';
+import { act, createElement } from 'react';
 import { SlashCommandMenu } from './SlashCommandMenu';
 
 /*
@@ -62,6 +61,44 @@ async function mount(onClose = () => {}) {
 }
 
 describe('SlashCommandMenu in a mounted dialog', () => {
+  it('keeps inline input focused, updates the filter, and fills with Tab without submitting', async () => {
+    const anchor = document.createElement('textarea');
+    document.body.append(anchor);
+    anchor.focus();
+    const onPick = vi.fn(), onClose = vi.fn();
+    const anchorRef = { current: anchor };
+    const renderInline = (query: string) => createElement(SlashCommandMenu, { inline: true, anchorRef, initialQuery: query, onPick, onClose });
+    try {
+      await act(async () => root.render(renderInline('')));
+      expect(document.activeElement).toBe(anchor);
+      expect(container.querySelector('.slash-menu-backdrop')).toBeNull();
+      expect(container.querySelector('[aria-modal="true"]')).toBeNull();
+      await act(async () => root.render(renderInline('git status')));
+      expect(container.querySelectorAll('.slash-menu-item')).toHaveLength(1);
+      expect(activeRow()).toBe('/git status');
+      key(anchor, 'Tab');
+      expect(onPick).toHaveBeenCalledWith('/git status');
+      expect(onClose).toHaveBeenCalledTimes(1);
+      expect(document.activeElement).toBe(anchor);
+    } finally { anchor.remove(); }
+  });
+
+  it('leaves IME, modified Enter, and Home/End editing to the inline composer', async () => {
+    const anchor = document.createElement('textarea');
+    document.body.append(anchor);
+    const onPick = vi.fn(), onClose = vi.fn();
+    try {
+      await act(async () => root.render(createElement(SlashCommandMenu, { inline: true, anchorRef: { current: anchor }, onPick, onClose })));
+      for (const [pressed, options] of [['Home', {}], ['End', {}], ['Enter', { shiftKey: true }], ['Enter', { isComposing: true }]] as const) {
+        const event = new KeyboardEvent('keydown', { key: pressed, bubbles: true, cancelable: true, ...options });
+        act(() => { anchor.dispatchEvent(event); });
+        expect(event.defaultPrevented).toBe(false);
+      }
+      expect(onPick).not.toHaveBeenCalled();
+      key(anchor, 'Escape');
+      expect(onClose).toHaveBeenCalledTimes(1);
+    } finally { anchor.remove(); }
+  });
   it('traps Tab inside the dialog instead of using it as page-down', async () => {
     await mount();
     const outside = document.createElement('button');

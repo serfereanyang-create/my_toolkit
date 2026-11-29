@@ -1,9 +1,10 @@
 import { useState, useRef, useEffect } from 'react';
-import { X, Send, MessageSquare, Plus, Loader2 } from 'lucide-react';
+import { AlertTriangle, X, Send, MessageSquare, Plus, Loader2 } from 'lucide-react';
 import type { AgentEvent, DesktopSettings } from '../types';
 import './ConversationStream';
 import { desktop } from '../lib/ipc';
 import { scrollBehavior } from '../lib/reduceMotion';
+import { userFacingAgentErrorText } from '../lib/runtimeDiagnostics';
 
 /*
  * SideChatPanel — 独立侧边聊天面板。
@@ -23,6 +24,7 @@ type SideMessage = {
   role: 'user' | 'assistant';
   text: string;
   ts: number;
+  error?: boolean;
 };
 
 type SideChat = {
@@ -110,7 +112,14 @@ export function SideChatPanel({
       }
 
       if (event.type === 'error') {
-        const errText = event.message ?? '发生错误';
+        const errText = userFacingAgentErrorText(event);
+        // Side chat has no reducer/history scrubber like the main transcript.
+        // Apply the same internal-diagnostic boundary here so a provider
+        // follow-up hiccup cannot become a persistent red chat bubble.
+        if (!errText) {
+          setAgentStatus('offline');
+          return;
+        }
         setChats((prev) =>
           prev.map((c) => {
             if (c.id !== activeId) return c;
@@ -118,7 +127,7 @@ export function SideChatPanel({
               ...c,
               messages: [
                 ...c.messages,
-                { id: `err-${Date.now()}`, role: 'assistant', text: `⚠ ${errText}`, ts: Date.now() },
+                { id: `err-${Date.now()}`, role: 'assistant', text: errText, ts: Date.now(), error: true },
               ],
             };
           })
@@ -178,11 +187,15 @@ export function SideChatPanel({
       // the main conversation agent.
       await desktop.sideChat.prompt(text);
     } catch (e) {
-      const errMsg = e instanceof Error ? e.message : String(e);
+      const errMsg = userFacingAgentErrorText({ type: 'error', message: e instanceof Error ? e.message : String(e) });
+      if (!errMsg) {
+        setAgentStatus('offline');
+        return;
+      }
       setChats((prev) =>
         prev.map((c) =>
           c.id === activeId
-            ? { ...c, messages: [...c.messages, { id: `err-${Date.now()}`, role: 'assistant', text: `⚠ ${errMsg}`, ts: Date.now() }] }
+            ? { ...c, messages: [...c.messages, { id: `err-${Date.now()}`, role: 'assistant', text: errMsg, ts: Date.now(), error: true }] }
             : c
         )
       );
@@ -274,8 +287,8 @@ export function SideChatPanel({
             <div className="side-chat-body">
               <div className="side-chat-messages">
                 {activeChat.messages.map((msg) => (
-                  <div key={msg.id} className={`side-msg side-msg-${msg.role}`}>
-                    <div className="side-msg-text">{msg.text}</div>
+                  <div key={msg.id} className={`side-msg side-msg-${msg.role}${msg.error ? ' side-msg-error' : ''}`}>
+                    <div className="side-msg-text">{msg.error && <AlertTriangle size={14} aria-hidden="true" />}{msg.text}</div>
                   </div>
                 ))}
                 {busy && (

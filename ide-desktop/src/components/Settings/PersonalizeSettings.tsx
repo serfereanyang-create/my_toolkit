@@ -1,10 +1,9 @@
 import { SettingsCard, SettingRow, Toggle, SelectPill, TextArea } from './controls';
 import { prefBool, prefStr, type Prefs, type SavePref } from './prefs';
 
-/* Personalize page. Persisted through the preferences record AND injected into
-   the agent's system prompt at prompt time (see main.cjs buildPersonaPreamble),
-   so nickname / role / tone / verbosity / custom instructions actually shape
-   the assistant's replies. */
+/* Personalize page. Persisted through the preferences record and materialized
+   into .aicode/persona.md, which the CLI reads into each turn's project
+   context. */
 export function PersonalizeSettings({ prefs, savePref }: { prefs: Prefs; savePref: SavePref }) {
   const nickname = prefStr(prefs, 'persona.nickname', '');
   const role = prefStr(prefs, 'persona.role', '');
@@ -86,9 +85,9 @@ export function PersonalizeSettings({ prefs, savePref }: { prefs: Prefs; savePre
 
       <SettingsCard heading="自定义指令">
         <SettingRow
-          title="启用自定义指令"
-          description="在每次对话中附带以下说明"
-          control={<Toggle checked={enabled} onChange={setEnabled} label="启用自定义指令" />}
+          title="启用个性化"
+          description="在每次对话中附带称呼、角色、语气、详细程度和自定义指令"
+          control={<Toggle checked={enabled} onChange={setEnabled} label="启用个性化" />}
         />
         <SettingRow
           title="指令内容"

@@ -47,6 +47,14 @@ function renderRail(overrides: {
 }
 
 describe('Rail status glyphs', () => {
+  it('renders a compact collapsible recent-session section', () => {
+    const html = renderRail({});
+    expect(html).toContain('class="rail-history-toggle"');
+    expect(html).toContain('aria-expanded="true"');
+    expect(html).toContain('最近');
+    expect(html).not.toContain('rail-section');
+  });
+
   it('renders a spinner for running sessions', () => {
     const html = renderRail({ runningIds: ['sess_run'] });
     expect(html).toContain('rail-status-spin');

@@ -1,11 +1,16 @@
-import { Chrome, AppWindow, Globe } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import { AppWindow, Chrome, RefreshCw } from 'lucide-react';
 import type { ReactNode } from 'react';
-import { Toggle, Segmented, SettingsCard, SettingRow } from './controls';
-import { prefBool, prefStr, type Prefs, type SavePref } from './prefs';
+import { EmptyState, SectionHeader } from './controls';
+import { desktop } from '../../lib/ipc';
 
-/* 浏览器 — manages the in-app browser and connected external browsers.
-   UI-only: local state, nothing is persisted yet. Follows the same app-row
-   layout as 电脑操控 for the connected-browser list. */
+type BrowserId = 'chrome' | 'edge';
+type ExtensionState = Awaited<ReturnType<typeof desktop.computer.detectBrowserExtension>>;
+
+const EXTENSION_URLS: Record<BrowserId, string> = {
+  chrome: 'https://chromewebstore.google.com/search/yoycode',
+  edge: 'https://microsoftedge.microsoft.com/addons/search/yoycode',
+};
 
 type BrowserRowProps = {
   icon: ReactNode;
@@ -27,78 +32,121 @@ function BrowserRow({ icon, name, status, control }: BrowserRowProps) {
   );
 }
 
-export function BrowserSettings({ prefs, savePref }: { prefs: Prefs; savePref: SavePref }) {
-  const builtIn = prefBool(prefs, 'browserBuiltIn', true);
-  const blockPopups = prefBool(prefs, 'browserBlockPopups', true);
-  const engine = prefStr(prefs, 'browserEngine', 'internal') as 'internal' | 'system';
-  const setBuiltIn = (next: boolean) => savePref({ browserBuiltIn: next });
-  const setBlockPopups = (next: boolean) => savePref({ browserBlockPopups: next });
-  const setEngine = (next: 'internal' | 'system') => savePref({ browserEngine: next });
+function messageOf(error: unknown): string {
+  return error instanceof Error ? error.message : String(error ?? '未知错误');
+}
+
+export function BrowserSettings() {
+  const [extensionState, setExtensionState] = useState<ExtensionState | null>(null);
+  const [probeError, setProbeError] = useState('');
+  const [storeError, setStoreError] = useState('');
+  const [probeTick, setProbeTick] = useState(0);
+  const [opening, setOpening] = useState<BrowserId | null>(null);
+  const mounted = useRef(false);
+  const probeRef = useRef(0);
+
+  useEffect(() => {
+    const probeId = ++probeRef.current;
+    mounted.current = true;
+    setExtensionState(null);
+    setProbeError('');
+    setStoreError('');
+    desktop.computer.detectBrowserExtension()
+      .then((result) => {
+        if (mounted.current && probeRef.current === probeId) setExtensionState(result);
+      })
+      .catch((error: unknown) => {
+        if (!mounted.current || probeRef.current !== probeId) return;
+        setExtensionState(null);
+        setProbeError(messageOf(error));
+      });
+    return () => {
+      if (probeRef.current === probeId) mounted.current = false;
+    };
+  }, [probeTick]);
+
+  async function openExtensionStore(browser: BrowserId) {
+    if (opening || extensionState === null) return;
+    setOpening(browser);
+    setStoreError('');
+    try {
+      const result = await desktop.preview.openExternal(EXTENSION_URLS[browser]);
+      if (!result.ok) throw new Error(result.error || '无法打开扩展商店');
+    } catch (error) {
+      if (mounted.current) setStoreError(`打开扩展商店失败：${messageOf(error)}`);
+    } finally {
+      if (mounted.current) setOpening(null);
+    }
+  }
+
+  function isInstalled(browser: BrowserId): boolean {
+    return extensionState?.extensions.some((item) => item.browser === browser) === true;
+  }
+
+  function extensionStatus(browser: BrowserId): ReactNode {
+    if (extensionState === null && !probeError) {
+      return <span role="status" aria-live="polite"><span className="status-dot status-dot-off" />检测中…</span>;
+    }
+    if (probeError) return <><span className="status-dot status-dot-off" />检测失败</>;
+    return isInstalled(browser)
+      ? <><span className="status-dot status-dot-on" />扩展已安装</>
+      : <><span className="status-dot status-dot-off" />未安装浏览器扩展程序</>;
+  }
+
+  function extensionControl(browser: BrowserId) {
+    const installed = isInstalled(browser);
+    const browserName = browser === 'chrome' ? 'Google Chrome' : 'Microsoft Edge';
+    return (
+      <button
+        type="button"
+        className="settings-action-btn"
+        aria-label={installed ? `${browserName} 扩展已安装` : `安装 ${browserName} 扩展`}
+        disabled={extensionState === null || !!probeError || installed || !!opening}
+        onClick={() => void openExtensionStore(browser)}
+      >
+        {opening === browser ? '打开中…' : installed ? '已安装' : '安装'}
+      </button>
+    );
+  }
 
   return (
     <div className="settings-page">
       <h1 className="settings-page-title">浏览器</h1>
-      <p className="settings-page-subtitle">管理 YOYcode 如何浏览网页并连接你的浏览器</p>
-
-      <SettingsCard heading="内置浏览器">
-        <SettingRow
-          title="启用内置浏览器"
-          description="允许 YOYcode 在应用内打开并浏览网页"
-          control={<Toggle checked={builtIn} onChange={setBuiltIn} label="启用内置浏览器" />}
-        />
-        <SettingRow
-          title="浏览引擎"
-          description="选择用于渲染网页的引擎"
-          control={
-            <Segmented
-              value={engine}
-              onChange={setEngine}
-              options={[
-                { value: 'internal', label: '内置' },
-                { value: 'system', label: '系统默认' },
-              ]}
-            />
-          }
-        />
-        <SettingRow
-          title="阻止弹出窗口"
-          description="拦截网页自动打开的弹出窗口"
-          control={<Toggle checked={blockPopups} onChange={setBlockPopups} label="阻止弹出窗口" />}
-        />
-      </SettingsCard>
+      <p className="settings-page-subtitle">查看真实的浏览器扩展状态，并打开对应的扩展商店。</p>
 
       <section className="settings-group">
-        <h3 className="settings-group-heading">已连接的浏览器</h3>
-        <div className="settings-card">
-          <BrowserRow
-            icon={<span className="app-icon app-icon-chrome"><Chrome size={20} /></span>}
-            name="Google Chrome"
-            status={<><span className="status-dot status-dot-off" />未安装浏览器扩展程序</>}
-            control={<button type="button" className="settings-action-btn" title="暂未接入：浏览器扩展安装还没有数据源" disabled>安装</button>}
-          />
-          <BrowserRow
-            icon={<span className="app-icon app-icon-edge"><AppWindow size={20} /></span>}
-            name="Microsoft Edge"
-            status={<><span className="status-dot status-dot-off" />未安装浏览器扩展程序</>}
-            control={<button type="button" className="settings-action-btn" title="暂未接入：浏览器扩展安装还没有数据源" disabled>安装</button>}
-          />
-        </div>
-      </section>
-
-      <section className="settings-group">
-        <h3 className="settings-group-heading">主页</h3>
-        <div className="settings-card">
-          <div className="setting-row">
-            <div className="setting-row-text">
-              <span className="setting-row-title"><Globe size={14} style={{ verticalAlign: '-2px', marginRight: 6 }} />默认主页</span>
-              <span className="setting-row-desc">新标签页打开时显示的地址</span>
-            </div>
-            <div className="setting-row-control">
-              <button type="button" className="settings-inline-edit" title="暂未接入：主页设置还没有数据源" disabled><span>about:blank</span></button>
-            </div>
+        <SectionHeader
+          title="浏览器扩展"
+          description="扩展检测读取本机 Chrome 和 Edge 配置目录；安装动作会交给系统浏览器打开商店。"
+          action={<button type="button" className="settings-icon-btn" aria-label="刷新浏览器扩展状态" title="刷新浏览器扩展状态" onClick={() => setProbeTick((tick) => tick + 1)} disabled={extensionState === null}><RefreshCw size={16} /></button>}
+        />
+        {(probeError || storeError) && (
+          <div className="settings-error-row" role="alert">
+            <span>{probeError ? `无法读取浏览器扩展状态：${probeError}` : storeError}</span>
+            {probeError
+              ? <button type="button" onClick={() => setProbeTick((tick) => tick + 1)}>重试</button>
+              : <button type="button" onClick={() => setStoreError('')}>关闭</button>}
           </div>
-        </div>
+        )}
+        {extensionState === null && !probeError && <EmptyState title="正在检测浏览器扩展…" loading />}
+        {extensionState !== null && (
+          <div className="settings-card">
+            <BrowserRow
+              icon={<span className="app-icon app-icon-chrome"><Chrome size={20} /></span>}
+              name="Google Chrome"
+              status={extensionStatus('chrome')}
+              control={extensionControl('chrome')}
+            />
+            <BrowserRow
+              icon={<span className="app-icon app-icon-edge"><AppWindow size={20} /></span>}
+              name="Microsoft Edge"
+              status={extensionStatus('edge')}
+              control={extensionControl('edge')}
+            />
+          </div>
+        )}
       </section>
+
     </div>
   );
 }

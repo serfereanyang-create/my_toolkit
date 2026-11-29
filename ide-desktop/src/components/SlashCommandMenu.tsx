@@ -124,10 +124,12 @@ const CATEGORIES = ['ai', 'dialogue', 'project', 'analysis', 'model', 'search', 
 const ORDERED_COMMANDS: SlashCommand[] = CATEGORIES.flatMap((category) =>
   SLASH_COMMANDS.filter((cmd) => cmd.category === category));
 
-export function SlashCommandMenu({ onPick, onClose, initialQuery = '' }: {
+export function SlashCommandMenu({ onPick, onClose, initialQuery = '', inline = false, anchorRef }: {
   onPick: (command: string) => void;
   onClose: () => void;
   initialQuery?: string;
+  inline?: boolean;
+  anchorRef?: React.RefObject<HTMLTextAreaElement>;
 }) {
   const [search, setSearch] = useState(initialQuery);
   const [activeIndex, setActiveIndex] = useState(0);
@@ -140,6 +142,7 @@ export function SlashCommandMenu({ onPick, onClose, initialQuery = '' }: {
   const filtered = search.trim() ? visibleItems : null;
 
   useEffect(() => { setActiveIndex(0); }, [search]);
+  useEffect(() => { if (inline) setSearch(initialQuery); }, [initialQuery, inline]);
 
   /* The dialog is `aria-modal`, so it has to trap Tab. Before this it did not:
      Tab was swallowed by the panel's own keydown handler and re-purposed as
@@ -151,7 +154,7 @@ export function SlashCommandMenu({ onPick, onClose, initialQuery = '' }: {
      "page down", so the only ways out were the mouse or Escape. The hook also
      owns Escape and puts focus back on the composer on unmount. `identity` is
      fixed because there is only ever one menu. */
-  const dialogRef = useModalFocus(true, searchRef, { identity: 'slash-menu', onEscape: onClose }) as React.RefObject<HTMLDivElement>;
+  const dialogRef = useModalFocus(!inline, searchRef, { identity: 'slash-menu', onEscape: onClose }) as React.RefObject<HTMLDivElement>;
 
   /* Page size from the list's real height and the measured row height, rather
      than the hardcoded 5 rows this used to jump. Both are 0 before the first
@@ -162,11 +165,18 @@ export function SlashCommandMenu({ onPick, onClose, initialQuery = '' }: {
     return pageStep(list?.clientHeight ?? 0, row?.offsetHeight ?? 0);
   }
 
-  function handleKeyDown(e: React.KeyboardEvent) {
+  function handleKeyDown(e: React.KeyboardEvent | KeyboardEvent) {
     // An IME candidate window owns the arrow/Enter keys while it is open.
     // Without this guard, composing a Chinese filter string jumped the
     // highlight on every keystroke.
-    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+    const native = 'nativeEvent' in e ? e.nativeEvent : e;
+    if (native.isComposing || e.keyCode === 229) return;
+    if (inline && (native.ctrlKey || native.metaKey || native.altKey || native.shiftKey
+      || e.key === 'Home' || e.key === 'End')) return;
+    if (inline && e.key === 'Tab' && !e.shiftKey && visibleItems[activeIndex]) {
+      e.preventDefault(); e.stopPropagation();
+      onPick(visibleItems[activeIndex].command); onClose(); return;
+    }
     const action = resolveKey({
       key: e.key,
       index: activeIndex,
@@ -175,11 +185,28 @@ export function SlashCommandMenu({ onPick, onClose, initialQuery = '' }: {
     });
     if (action.type === 'pass') return;
     e.preventDefault();
+    e.stopPropagation();
     if (action.type === 'close') { onClose(); return; }
     if (action.type === 'move') { setActiveIndex(action.index); return; }
     onPick(visibleItems[action.index].command);
     onClose();
   }
+
+  useEffect(() => {
+    if (!inline) return;
+    const anchor = anchorRef?.current;
+    const onKey = (event: KeyboardEvent) => handleKeyDown(event);
+    const onOutside = (event: MouseEvent) => {
+      const target = event.target as Node;
+      if (!dialogRef.current?.contains(target) && target !== anchor) onClose();
+    };
+    anchor?.addEventListener('keydown', onKey);
+    document.addEventListener('mousedown', onOutside);
+    return () => {
+      anchor?.removeEventListener('keydown', onKey);
+      document.removeEventListener('mousedown', onOutside);
+    };
+  }, [inline, anchorRef, activeIndex, search, onPick, onClose]);
 
   /* Hand focus back to whoever opened the menu (the composer textarea) when it
      closes. Without this, Escape dropped keyboard users on <body>, i.e. at the
@@ -235,18 +262,20 @@ export function SlashCommandMenu({ onPick, onClose, initialQuery = '' }: {
   }
 
   return (
-    <div className="slash-menu-backdrop" onClick={onClose}>
+    <div className={inline ? 'composer-command-slot' : 'slash-menu-backdrop'} onClick={inline ? undefined : onClose}>
       <div
         ref={dialogRef}
-        className="slash-menu slash-menu-resizable"
-        style={{ width: size.w, height: size.h }}
+        id={inline ? 'composer-command-pane' : undefined}
+        className={inline ? 'slash-menu composer-command-pane' : 'slash-menu slash-menu-resizable'}
+        style={inline ? undefined : { width: size.w, height: size.h }}
         role="dialog"
-        aria-modal="true"
+        aria-modal={inline ? undefined : true}
         aria-label="斜杠命令"
         onClick={(e) => e.stopPropagation()}
         onKeyDown={handleKeyDown}
       >
         {/* Resize handles — 8 directions */}
+        {!inline && <>
         <div className="slash-resize-handle slash-resize-n"   onMouseDown={(e) => startResize(e, 'n')} />
         <div className="slash-resize-handle slash-resize-s"   onMouseDown={(e) => startResize(e, 's')} />
         <div className="slash-resize-handle slash-resize-w"   onMouseDown={(e) => startResize(e, 'w')} />
@@ -255,14 +284,15 @@ export function SlashCommandMenu({ onPick, onClose, initialQuery = '' }: {
         <div className="slash-resize-handle slash-resize-ne"  onMouseDown={(e) => startResize(e, 'ne')} />
         <div className="slash-resize-handle slash-resize-sw"  onMouseDown={(e) => startResize(e, 'sw')} />
         <div className="slash-resize-handle slash-resize-se"  onMouseDown={(e) => startResize(e, 'se')} />
+        </>}
 
         <div className="slash-menu-header">
-          <h3>斜杠命令</h3>
+          <h3>{inline ? '命令' : '斜杠命令'}</h3>
           <button className="slash-menu-close" onClick={onClose} aria-label="关闭"><X size={16} /></button>
         </div>
 
         {/* Search bar */}
-        <div className="slash-menu-search">
+        {!inline && <div className="slash-menu-search">
           <Search size={13} className="slash-menu-search-icon" />
           <input
             autoFocus
@@ -278,13 +308,13 @@ export function SlashCommandMenu({ onPick, onClose, initialQuery = '' }: {
               <X size={11} />
             </button>
           )}
-        </div>
+        </div>}
 
         {/* Keyboard hint */}
         <div className="slash-menu-nav-hint">
           <span>↑↓ 移动</span>
           <span>PgUp/PgDn 翻页</span>
-          <span>Enter 确认</span>
+          <span>{inline ? 'Tab 填入 · Enter 确认' : 'Enter 确认'}</span>
           <span>Esc 关闭</span>
           <span className="slash-menu-nav-hint-drag">⤡ 拖动边缘调整大小</span>
         </div>

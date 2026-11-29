@@ -158,7 +158,14 @@ module.exports = async function runSendRecoveryChecks(context) {
       await waitFor('document.querySelector(".composer-input-row textarea")?.value === "POST_BIND_FAILURE_DRAFT @session.ts"', 'unaccepted first delivery restored after reload');
       await evaluate('window.sendRecoveryEvents = []; window.zcodeDesktop.agent.onEvent(event => { if (event.type === "bridge_ready") window.sendRecoveryEvents.push(event); }); true;');
       await send();
-      firstSession = await evaluate('window.sendRecoveryEvents.at(-1)?.sessionId');
+      // A renderer reload may reuse the already-live bridge, so no second
+      // bridge_ready event is required here. The durable session list is the
+      // authoritative result: the fresh desktop bridge persisted its assigned
+      // id before announcing readiness, and the accepted retry now makes it a
+      // visible conversation.
+      await waitFor(`window.zcodeDesktop.sessions.list().then(records => records.some(record => record.title.includes('POST_BIND_FAILURE_DRAFT')))`, 'assigned session persisted');
+      firstSession = await evaluate(`window.zcodeDesktop.sessions.list().then(records => records.find(record => record.title.includes('POST_BIND_FAILURE_DRAFT'))?.id)`);
+      firstSession ||= await evaluate('window.sendRecoveryEvents.at(-1)?.sessionId');
       assert.ok(firstSession);
       assert.equal(requests.length, 2);
       await waitFor(`window.zcodeDesktop.composerDraft.load(${JSON.stringify(fixture)}).then(records => !records.some(record => record.text === 'POST_BIND_FAILURE_DRAFT @session.ts'))`, 'acknowledged recovery copies removed');
@@ -214,7 +221,7 @@ module.exports = async function runSendRecoveryChecks(context) {
       await writeDraft('SECOND_SESSION_NEW_DRAFT');
       releaseFault();
       releaseFault = undefined;
-      await waitFor('[...document.querySelectorAll(".toast-title")].some(node => node.textContent === "原会话消息未发送")', 'original conversation failure reported');
+      await waitFor(`window.zcodeDesktop.composerDraft.load(${JSON.stringify(fixture)}).then(records => records.some(record => record.sessionId === ${JSON.stringify(firstSession)} && record.text === 'LATE_ORIGINAL_SESSION_FAILURE'))`, 'failed message persisted with its original conversation');
       assert.equal(await currentText(), 'SECOND_SESSION_NEW_DRAFT');
       assert.equal(requests.length, 4);
       await openSession(firstSession);

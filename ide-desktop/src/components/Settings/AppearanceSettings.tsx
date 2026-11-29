@@ -255,6 +255,14 @@ export function AppearanceSettings({ theme, onThemeChange, uiFontSize, codeFontS
 
       <SettingsCard heading="偏好设置">
         <SettingRow
+          title="界面密度"
+          description="调整控件和侧栏间距，保持当前字号"
+          control={<Segmented<'compact' | 'comfortable'> value={prefs.uiDensity === 'compact' ? 'compact' : 'comfortable'} onChange={(next) => savePref({ uiDensity: next })} options={[
+            { value: 'compact', label: '紧凑' },
+            { value: 'comfortable', label: '舒适' },
+          ]} />}
+        />
+        <SettingRow
           title="使用指针光标"
           description="悬停交互元素时切换为指针光标"
           control={<Toggle checked={pointerCursor} onChange={setPointerCursor} label="使用指针光标" />}

@@ -39,6 +39,11 @@ const REVIEW_LABELS = {
   separate: '启动单独的审查聊天',
 };
 
+const RESPONSE_LANGUAGE_LABELS = {
+  zh: '请使用简体中文回答用户；代码、命令和文件名保持原文。',
+  en: 'Respond to the user in English; keep code, commands, and file names in their original form.',
+};
+
 /** Read a string pref under either `dotted` or `camel` key. */
 function prefString(prefs, dotted, camel, fallback = '') {
   const a = prefs[dotted];
@@ -68,6 +73,7 @@ function buildPersonaMarkdown(preferences) {
   const toneKey = prefString(prefs, 'persona.tone', 'personaTone', 'default');
   const verbosityKey = prefString(prefs, 'persona.verbosity', 'personaVerbosity', 'medium');
   const instructions = prefString(prefs, 'persona.instructions', 'personaInstructions').trim();
+  const responseLanguage = prefString(prefs, 'gen.responseLanguage', 'responseLanguage', 'auto').trim().toLowerCase();
   const tone = TONE_LABELS[toneKey] || null;
   const verbosity = VERBOSITY_LABELS[verbosityKey] || null;
 
@@ -85,6 +91,9 @@ function buildPersonaMarkdown(preferences) {
 
   const gitSection = buildGitSection(prefs);
   if (gitSection) sections.push(gitSection);
+
+  const responseLanguageInstruction = RESPONSE_LANGUAGE_LABELS[responseLanguage];
+  if (responseLanguageInstruction) sections.push(`### 回答语言\n- ${responseLanguageInstruction}`);
 
   const computerSection = buildComputerSection(prefs);
   if (computerSection) sections.push(computerSection);

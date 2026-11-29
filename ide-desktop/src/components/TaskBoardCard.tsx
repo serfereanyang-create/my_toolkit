@@ -9,6 +9,8 @@ import { inspectTaskGraph } from '../lib/taskGraph';
 
 type Action = 'confirm' | 'pause' | 'continue' | 'skip' | 'reopen';
 
+const EMPTY_TASKS: TaskBoard['tasks'] = [];
+
 const STATUS_LABEL: Record<string, string> = {
   pending: '待处理', in_progress: '进行中', done: '已完成', blocked: '已阻塞', skipped: '已跳过', cancelled: '已取消',
 };
@@ -43,9 +45,12 @@ export function TaskBoardCard({ board, onAction }: { board: TaskBoard; onAction:
   const [copiedPlan, setCopiedPlan] = useState(false);
   const planContent = useRef<HTMLDivElement | null>(null);
   const [planMeasured, setPlanMeasured] = useState<boolean | null>(null);
-  const graph = useMemo(() => inspectTaskGraph(board.tasks), [board.tasks]);
+  const malformedTasks = !Array.isArray(board.tasks);
+  const sourceTasks = malformedTasks ? EMPTY_TASKS : board.tasks;
+  const graph = useMemo(() => inspectTaskGraph(sourceTasks), [sourceTasks]);
   const tasks = graph.tasks;
-  const invalidGraph = graph.issues.length > 0;
+  const graphIssues = malformedTasks ? ['任务列表格式无效，无法读取依赖关系。'] : graph.issues;
+  const invalidGraph = graphIssues.length > 0;
   const stages = useMemo(() => {
     if (graph.issues.length) return [];
     const grouped = new Map<number, typeof board.tasks>();
@@ -101,7 +106,7 @@ export function TaskBoardCard({ board, onAction }: { board: TaskBoard; onAction:
       {open && (
         <div className="task-board-body">
           <div className="task-board-goal">{board.goal}</div>
-          {invalidGraph ? <div className="task-board-graph-error" role="alert"><strong>任务依赖需要处理，暂不执行</strong><ul>{graph.issues.map((issue, index) => <li key={index}>{issue}</li>)}</ul><p>请修正依赖或重新提交计划。原任务与验证记录会保留。</p></div> : board.error && <div className="task-board-graph-error" role="alert">{board.error}</div>}
+          {invalidGraph ? <div className="task-board-graph-error" role="alert"><strong>任务依赖需要处理，暂不执行</strong><ul>{graphIssues.map((issue, index) => <li key={index}>{issue}</li>)}</ul><p>请修正依赖或重新提交计划。原任务与验证记录会保留。</p></div> : board.error && <div className="task-board-graph-error" role="alert">{board.error}</div>}
 
           {plan && (
             <section className="task-board-plan">

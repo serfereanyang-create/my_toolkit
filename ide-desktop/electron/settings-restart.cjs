@@ -17,6 +17,9 @@ function settingsNeedAgentRestart(previous, next) {
   const before = previous.preferences ?? {};
   const after = next.preferences ?? {};
   if (before.autoReview !== after.autoReview) return true;
+  if (before.delegation !== after.delegation) return true;
+  if (before.taskExecutionMode !== after.taskExecutionMode) return true;
+  if (before['gen.responseLanguage'] !== after['gen.responseLanguage']) return true;
   if ((before.requestTimeoutMs ?? 300_000) !== (after.requestTimeoutMs ?? 300_000)) return true;
   if (before.computerExecutionMode !== after.computerExecutionMode) return true;
   // Every computer-control preference is argv on the child, so flipping it in
@@ -26,6 +29,7 @@ function settingsNeedAgentRestart(previous, next) {
   if (before.computerAnyApp !== after.computerAnyApp) return true;
   if (before.computerExcel !== after.computerExcel) return true;
   if (JSON.stringify(before.computerAllowedApps ?? []) !== JSON.stringify(after.computerAllowedApps ?? [])) return true;
+  if (JSON.stringify(before.workspacePluginTools ?? null) !== JSON.stringify(after.workspacePluginTools ?? null)) return true;
   // Any provider edit can change what the child is launched with (model, base
   // URL, API format, the model catalog). Compare the list as a whole rather
   // than field by field: a new provider, a removed one and an edited one all

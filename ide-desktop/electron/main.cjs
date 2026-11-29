@@ -1,4 +1,6 @@
-const { app, BrowserWindow, Menu, Notification, safeStorage, protocol, nativeImage, shell } = require('electron');
+const { app, BrowserWindow, Menu, Notification, safeStorage, protocol, nativeImage, shell, dialog, nativeTheme, screen, ipcMain } = require('electron');
+const { resolveWindowMode, windowColors, fitWindowBounds } = require('./window-chrome.cjs');
+const { registerWindowMenu } = require('./window-menu.cjs');
 
 /**
  * 启动计时（只在 YOYCODE_STARTUP_FILE 指了文件时才写，生产路径一行日志都不多）。
@@ -24,8 +26,11 @@ if (process.platform === 'win32') app.setAppUserModelId('com.yoycode.desktop');
 // File/Edit/View/Window/Help application menu.
 Menu.setApplicationMenu(null);
 const { createWorkspaceService } = require('./workspace.cjs');
+const { createWorktreeService } = require('./worktree-service.cjs');
 const { BridgeRegistry } = require('./bridge-registry.cjs');
 const { createSettingsStore } = require('./settings-store.cjs');
+const { createSettingsIntegrationsStore } = require('./settings-integrations.cjs');
+const { createHooksStore } = require('./hooks-config.cjs');
 const { createSecretStore } = require('./secret-store.cjs');
 const { createSnippetsStore } = require('./snippets-store.cjs');
 const { createBookmarkStore } = require('./bookmarks-store.cjs');
@@ -40,6 +45,9 @@ const { classifyInvalidation, shouldRetireAfter } = require('./session-invalidat
 const { TerminalManager } = require('./terminal.cjs');
 const { syncPersonaFile } = require('./persona.cjs');
 const { cliProviderName, resolveBaseUrl } = require('./provider-map.cjs');
+const runtimeDiagnosticPatterns = require('./runtime-diagnostics.json');
+const NODE_EXPERIMENTAL_WARNING = new RegExp(runtimeDiagnosticPatterns.nodeExperimentalWarning);
+const NODE_WARNING_HINT = new RegExp(runtimeDiagnosticPatterns.nodeWarningHint);
 const { isExternalWebUrl } = require('./external-links.cjs');
 const { testProviderConnection } = require('./connectivity.cjs');
 const { createUsageStore } = require('./usage-store.cjs');
@@ -49,9 +57,11 @@ const { createAutomationService } = require('./automation.cjs');
 const { registerSchemePrivileges } = require('./preview-protocol.cjs');
 const { createPreviewService } = require('./preview-service.cjs');
 const { createPreviewRuntime } = require('./preview-runtime.cjs');
+const { createWorkAreaService } = require('./work-area.cjs');
 const { createBackgroundBrowserService } = require('./background-browser.cjs');
 const { BackgroundAppService } = require('./background-app.cjs');
 const { createGuiControlService } = require('./gui-control.cjs');
+const { createNativeBackgroundService } = require('./native-background.cjs');
 const { serveHostToolRequests } = require('./host-tool-service.cjs');
 const { createFimServer } = require('./fim-server.cjs');
 const { createLanguageServer } = require('./language-server.cjs');
@@ -94,6 +104,26 @@ function contextWindowForModel(providerConfig) {
   return Number.isFinite(tokens) && tokens > 0 ? Math.floor(tokens) : undefined;
 }
 
+// A completed tool round can lose only its optional model-summary request.
+// That transport hiccup is retained in internal diagnostics, but it must not
+// become a Windows error notification or a false "任务完成" banner.
+function isTransientModelFollowupFailure(text) {
+  const normalized = String(text || '').replace(/\s+/g, ' ').trim().toLowerCase();
+  if (!normalized) return false;
+  const followupFailure = /模型后续请求失败|模型总结时连接中断|模型(?:最终)?总结失败|model follow[- ]?up(?: request)? failed|summary request failed/.test(normalized);
+  const taskUnconfirmed = /整体任务尚未确认完成|任务尚未确认完成|task (?:is )?not confirmed complete/.test(normalized);
+  const temporaryTransport = /\b503\b|service temporarily unavailable|temporarily unavailable|连接中断|连接断开|connection (?:reset|interrupted|closed)|gateway timeout|timed out|暂时不可用/.test(normalized);
+  const actionableFailure = /api key|unauthorized|forbidden|permission denied|access denied|密钥|权限拒绝|认证失败|鉴权失败|写入失败|保存失败|文件不存在|not found|validation failed/.test(normalized);
+  if (actionableFailure) return false;
+  return (followupFailure && (taskUnconfirmed || temporaryTransport))
+    || (taskUnconfirmed && temporaryTransport && /模型|model|summary|follow-up|总结/.test(normalized));
+}
+
+function isRuntimeDiagnostic(text) {
+  const lines = String(text || '').trim().split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  return lines.length > 0 && lines.every((line) => NODE_EXPERIMENTAL_WARNING.test(line) || NODE_WARNING_HINT.test(line));
+}
+
 /*
  * OS-level notification for key task states (approval needed / turn done /
  * error / agent offline). Honors the 常规→通知 preferences:
@@ -103,12 +133,20 @@ function contextWindowForModel(providerConfig) {
  * Clicking the notification focuses the window.
  */
 async function notifyKeyState(event, window, settingsStore) {
-  if ((event.type === 'turn_done' && event.status === 'cancelled') || (event.type === 'agent_offline' && event.expected === true)) return;
+  // A bridge is a local execution child, not a network presence indicator.
+  // Its normal idle/exit lifecycle should stay silent; actionable failures
+  // already surface through the transcript and the error toast.
+  if (event.suppressUserError === true || event.userVisible === false) return;
+  if (event.type === 'agent_offline') return;
+  if (event.type === 'turn_done' && event.status === 'cancelled') return;
+  if (event.type === 'turn_done' && event.status === 'error' && isTransientModelFollowupFailure(event.reason)) return;
+  if (event.type === 'turn_done' && event.status === 'error' && isRuntimeDiagnostic(event.reason)) return;
+  if (event.type === 'error' && isTransientModelFollowupFailure(event.message)) return;
+  if (event.type === 'error' && isRuntimeDiagnostic(event.message)) return;
   const rules = {
     approval_needed: { title: '需要确认执行', body: `工具 ${String(event.tool || '')} 等待你的批准`, pref: 'permission' },
     turn_done: { title: '任务完成', body: '智能体已完成本轮工作', pref: 'turn' },
     error: { title: '执行出错', body: String(event.message || '智能体报告了一个错误'), pref: 'turn' },
-    agent_offline: { title: '连接断开', body: '智能体已离线，下次提问时会自动重连', pref: 'turn' },
   };
   const rule = rules[event.type];
   if (!rule) return;
@@ -159,6 +197,9 @@ async function notifyKeyState(event, window, settingsStore) {
       if (window && !window.isDestroyed()) {
         if (window.isMinimized()) window.restore();
         window.focus();
+        window.webContents.send('agent.notificationClick', {
+          sessionId: typeof event.sessionId === 'string' && event.sessionId ? event.sessionId : undefined,
+        });
       }
     });
     notification.show();
@@ -167,7 +208,7 @@ async function notifyKeyState(event, window, settingsStore) {
   }
 }
 
-function createAgentManager({ mainWindow, workspace, settings, secrets, subagentRuns, backgroundBrowser, backgroundApp, backgroundNative }) {
+function createAgentManager({ mainWindow, workspace, settings, secrets, subagentRuns, backgroundBrowser, backgroundApp, backgroundNative, onAgentEvent }) {
   /**
    * One CLI child per session, not one for the whole app.
    *
@@ -313,6 +354,7 @@ function createAgentManager({ mainWindow, workspace, settings, secrets, subagent
       // reaches the renderer under its session id; the child is disposed right
       // after this listener returns.
       const outgoing = background ? { ...stamped, background: true } : stamped;
+      if (!background && onAgentEvent) void onAgentEvent({ ...outgoing, workspaceRoot: bridgeInstance.workspaceRoot });
       // A bridge marked by invalidate() retires as soon as its turn is over.
       retireIfIdle(bridgeInstance, outgoing);
       // The window may be closing while the child is still draining events.
@@ -384,6 +426,7 @@ function createAgentManager({ mainWindow, workspace, settings, secrets, subagent
       // computer control on its own even in 完全访问 mode.
       computerAnyApp: config.preferences?.computerAnyApp !== false,
       allowedApps: Array.isArray(config.preferences?.computerAllowedApps) ? config.preferences.computerAllowedApps : [],
+      enabledPluginTools: Array.isArray(config.preferences?.workspacePluginTools) ? config.preferences.workspacePluginTools : undefined,
       excelAutomation: config.preferences?.computerExcel === true,
       approval: config.approval,
       reasoningEffort,
@@ -417,7 +460,31 @@ function createAgentManager({ mainWindow, workspace, settings, secrets, subagent
     // The renderer binds the returned id before its first prompt; returning
     // without one left `agent/bind` undefined and every later event unattributable.
     const sessionId = ready?.sessionId || capturedBridge.sessionId || resumeSessionId || undefined;
-    return { ok: true, ...(sessionId ? { sessionId } : {}), taskBoard: capturedBridge.taskBoard };
+    // The CLI normally emits the board before bridge_ready. A resumed session
+    // can still reach this return before that event is observed, so use the
+    // persisted session/task board as a deterministic renderer fallback.
+    const taskBoard = capturedBridge.taskBoard ?? (sessionId ? await loadPersistedTaskBoard(sessionId) : null);
+    return { ok: true, ...(sessionId ? { sessionId } : {}), taskBoard };
+  }
+
+  async function loadPersistedTaskBoard(sessionId) {
+    try {
+      const session = await workspace.loadSession(sessionId);
+      const runtime = session?.taskRuntime;
+      const boardId = typeof runtime?.boardId === 'string' ? runtime.boardId : '';
+      if (!boardId) return null;
+      const file = workspace.resolveInside(path.join('.aicode', 'tasks', `${boardId}.json`));
+      const board = JSON.parse(await fs.promises.readFile(file, 'utf8'));
+      if (!board || typeof board !== 'object') return null;
+      return {
+        ...board,
+        id: typeof board.id === 'string' ? board.id : boardId,
+        runtimeMode: runtime.mode === 'paused' ? 'paused' : runtime.mode === 'executing' ? 'executing' : 'idle',
+        ...(typeof runtime.activeTaskId === 'string' ? { activeTaskId: runtime.activeTaskId } : {}),
+      };
+    } catch {
+      return null;
+    }
   }
 
   function start(resumeSessionId) {
@@ -460,6 +527,7 @@ function createAgentManager({ mainWindow, workspace, settings, secrets, subagent
       provider: cliProviderName(providerConfig),
       model: providerConfig.model,
       requestTimeoutMs: config.preferences?.requestTimeoutMs,
+      enabledPluginTools: Array.isArray(config.preferences?.workspacePluginTools) ? config.preferences.workspacePluginTools : undefined,
       baseUrl: resolveBaseUrl(providerConfig),
       apiKey,
       approval: 'deny',
@@ -500,6 +568,7 @@ function createAgentManager({ mainWindow, workspace, settings, secrets, subagent
       provider: cliProviderName(providerConfig),
       model: providerConfig.model,
       requestTimeoutMs: config.preferences?.requestTimeoutMs,
+      enabledPluginTools: Array.isArray(config.preferences?.workspacePluginTools) ? config.preferences.workspacePluginTools : undefined,
       baseUrl: resolveBaseUrl(providerConfig),
       apiKey,
       customProvider: providerConfig.type === 'custom',
@@ -536,6 +605,21 @@ function createAgentManager({ mainWindow, workspace, settings, secrets, subagent
     automationBridge = undefined;
     await stopping.dispose();
     return { ok: true };
+  }
+
+  async function invalidateNow() {
+    const children = registry.all().map((bridgeInstance) => ({
+      bridgeInstance,
+      turnActive: bridgeInstance.isRunning(),
+    }));
+    const { disposeNow, defer } = classifyInvalidation(children);
+    for (const child of defer) pendingRetire.add(child.bridgeInstance);
+    const dispose = disposeNow.map((child) => child.bridgeInstance);
+    await Promise.all(dispose.map((bridgeInstance) => {
+      registry.removeBridge(bridgeInstance);
+      return bridgeInstance.dispose().catch(() => undefined);
+    }));
+    return { ok: true, disposed: disposeNow.length, deferred: defer.length };
   }
 
   return {
@@ -725,18 +809,10 @@ function createAgentManager({ mainWindow, workspace, settings, secrets, subagent
      * reads the new settings. Idle children are disposed immediately.
      */
     async invalidate() {
-      const children = registry.all().map((bridgeInstance) => ({
-        bridgeInstance,
-        turnActive: bridgeInstance.isRunning(),
-      }));
-      const { disposeNow, defer } = classifyInvalidation(children);
-      for (const child of defer) pendingRetire.add(child.bridgeInstance);
-      const dispose = disposeNow.map((child) => child.bridgeInstance);
-      await Promise.all(dispose.map((bridgeInstance) => {
-        registry.removeBridge(bridgeInstance);
-        return bridgeInstance.dispose().catch(() => undefined);
-      }));
-      return { ok: true, disposed: disposeNow.length, deferred: defer.length };
+      // Start/restart and settings invalidation must share one lifecycle queue.
+      // Otherwise settings.set can dispose a pending bridge while startNow()
+      // is still waiting for bridge_ready, producing "Agent bridge disposed".
+      return enqueueLifecycle(() => invalidateNow());
     },
     /**
      * A new workspace root: every child was spawned against the old one, so it
@@ -799,20 +875,34 @@ function loadWindowIcon() {
   return nativeImage.createFromBitmap(Buffer.alloc(16 * 16 * 4), { width: 16, height: 16 });
 }
 
-function createWindow() {
+async function createWindow() {
   startupMark('create-window:start');
+  const settings = createSettingsStore(app.getPath('userData'));
+  const initialSettings = await settings.get();
+  let appearancePreferences = initialSettings.preferences ?? {};
+  const appearanceSnapshot = () => ({
+    platform: process.platform,
+    theme: ['dark', 'light', 'system'].includes(appearancePreferences.theme) ? appearancePreferences.theme : 'dark',
+    resolvedTheme: resolveWindowMode(appearancePreferences.theme, nativeTheme.shouldUseDarkColors),
+    sidebarWidth: typeof appearancePreferences.sidebarWidth === 'number' && Number.isFinite(appearancePreferences.sidebarWidth)
+      ? Math.max(200, Math.min(480, appearancePreferences.sidebarWidth)) : 232,
+    uiDensity: appearancePreferences.uiDensity === 'compact' ? 'compact' : 'comfortable',
+    uiFontSize: typeof appearancePreferences.uiFontSize === 'number' && Number.isFinite(appearancePreferences.uiFontSize)
+      ? Math.max(12, Math.min(20, appearancePreferences.uiFontSize)) : 14,
+  });
+  nativeTheme.themeSource = appearanceSnapshot().theme;
   mainWindow = new BrowserWindow({
-    width: 1440,
-    height: 920,
-    minWidth: 1100,
-    minHeight: 720,
+    ...fitWindowBounds(screen.getAllDisplays()),
     show: false,
     title: 'YOYcode Desktop IDE',
-    backgroundColor: '#f8fafc',
-    // Windows falls back to the exe's default (Electron atom) icon when the
-    // window icon is EMPTY. Point at the built app icon so the title bar and
-    // taskbar show the YOYcode mark; keep a valid transparent bitmap as the
-    // fallback for a stripped package where resources/ is absent.
+    titleBarStyle: 'hidden',
+    titleBarOverlay: process.platform === 'darwin' ? undefined : {
+      color: windowColors(appearanceSnapshot().resolvedTheme).window,
+      symbolColor: windowColors(appearanceSnapshot().resolvedTheme).symbolColor,
+      height: 38,
+    },
+    backgroundColor: windowColors(appearanceSnapshot().resolvedTheme).window,
+    // Keep the taskbar icon; the toolbar itself has no app name or app icon.
     icon: loadWindowIcon(),
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
@@ -824,7 +914,44 @@ function createWindow() {
       // confined to Chromium's OS sandbox. preload.cjs only needs contextBridge
       // and ipcRenderer, which sandboxed preloads support.
       sandbox: true,
+      additionalArguments: ['--yoycode-desktop-shell'],
     },
+  });
+
+  const window = mainWindow;
+  // Closing the window is a presentation action, not a task cancellation.
+  // Keep the BrowserWindow alive in the background so Agent bridges, tool
+  // calls and their session context can finish while the UI is hidden. The
+  // only path that permits destruction is an explicit application quit.
+  let allowWindowClose = false;
+  window.on('close', event => {
+    if (allowWindowClose) return;
+    event.preventDefault();
+    window.hide();
+  });
+  const disposeWindowMenu = registerWindowMenu({ ipcMain, Menu, window });
+  const updateWindowAppearance = () => {
+    if (window.isDestroyed()) return;
+    const colors = windowColors(appearanceSnapshot().resolvedTheme);
+    window.setBackgroundColor(colors.window);
+    if (process.platform !== 'darwin') window.setTitleBarOverlay({ color: colors.window, symbolColor: colors.symbolColor, height: 38 });
+  };
+  const readBootAppearance = (event) => {
+    // Only the app renderer receives this small, in-memory appearance snapshot.
+    if (event.sender === window.webContents) event.returnValue = appearanceSnapshot();
+    else event.returnValue = null;
+  };
+  ipcMain.on('window.appearance', readBootAppearance);
+  nativeTheme.on('updated', updateWindowAppearance);
+  window.on('appearance-preferences', (preferences) => {
+    appearancePreferences = preferences ?? {};
+    nativeTheme.themeSource = appearanceSnapshot().theme;
+    updateWindowAppearance();
+  });
+  window.once('closed', () => {
+    disposeWindowMenu();
+    nativeTheme.removeListener('updated', updateWindowAppearance);
+    ipcMain.removeListener('window.appearance', readBootAppearance);
   });
 
   mainWindow.once('ready-to-show', () => {
@@ -869,7 +996,20 @@ function createWindow() {
   mainWindow.webContents.on('will-attach-webview', (event) => event.preventDefault());
 
   const workspace = createWorkspaceService();
-  const settings = createSettingsStore(app.getPath('userData'));
+  const settingsIntegrations = createSettingsIntegrationsStore({
+    userDataDir: app.getPath('userData'),
+    getWorkspaceRoot: () => workspace.getRoot(),
+  });
+  const hooks = createHooksStore({
+    getWorkspaceRoot: () => workspace.getRoot(),
+    invalidateAgent: () => agentManager?.invalidate(),
+  });
+  const worktrees = createWorktreeService({
+    userDataDir: app.getPath('userData'),
+    getRoot: () => workspace.getRoot(),
+    getSettings: () => settings.get(),
+    openPath: target => { shell.showItemInFolder(target); return null; },
+  });
   const secrets = createSecretStore({ userDataDir: app.getPath('userData'), safeStorage });
   const snippets = createSnippetsStore(app.getPath('userData'));
   const bookmarks = createBookmarkStore(() => workspace.getRoot());
@@ -884,6 +1024,10 @@ function createWindow() {
   const composerDrafts = new ComposerDraftStore(path.join(app.getPath('userData'), 'composer-drafts'));
   let queueShutdown = 'idle';
   app.on('before-quit', event => {
+    // Electron will emit the BrowserWindow `close` event as part of quit.
+    // Mark this before any early return so repeated app.quit() calls still
+    // reach the real teardown path instead of being hidden.
+    allowWindowClose = true;
     if (queueShutdown === 'done') return;
     event.preventDefault();
     if (queueShutdown === 'flushing') return;
@@ -892,13 +1036,14 @@ function createWindow() {
   });
   const backgroundBrowser = createBackgroundBrowserService();
   const backgroundApp = new BackgroundAppService();
-  const guiControl = createGuiControlService({ cliRoot: path.resolve(__dirname, '..', '..', 'cli') });
-  const backgroundNative = { execute: ({ tool, input, signal }) => guiControl.invoke('computer_window_shot', input, signal) };
-  const agentManager = createAgentManager({ mainWindow, workspace, settings, secrets, subagentRuns, backgroundBrowser, backgroundApp, backgroundNative });
+  const guiControl = createGuiControlService({ cliRoot: path.resolve(__dirname, '..', '..', 'cli'), getWorkspaceRoot: () => workspace.getRoot() });
+  const backgroundNative = createNativeBackgroundService(guiControl);
+  const previewRuntime = createPreviewRuntime();
+  const previewService = createPreviewService(mainWindow, { serverStatusForUrl: url => previewRuntime.statusForUrl(url) });
+  const workArea = createWorkAreaService({ workspaceRoot: () => workspace.getRoot(), loadSession: id => workspace.loadSession(id), previewService, backgroundBrowser, showOpenDialog: options => dialog.showOpenDialog(mainWindow, options), openPath: target => shell.openPath(target), openExternal: target => shell.openExternal(target), onPresentation: payload => { if (!mainWindow.isDestroyed()) mainWindow.webContents.send('preview.presentation', payload); } });
+  const agentManager = createAgentManager({ mainWindow, workspace, settings, secrets, subagentRuns, backgroundBrowser, backgroundApp, backgroundNative, onAgentEvent: event => workArea.observe(event) });
   const automation = createAutomationService({ workspace, agentManager, mainWindow });
   const terminalManager = new TerminalManager();
-  const previewService = createPreviewService(mainWindow);
-  const previewRuntime = createPreviewRuntime();
   const cliRoot = path.resolve(__dirname, '..', '..', 'cli');
 
   // Completion service: lazy init on first request
@@ -955,21 +1100,23 @@ function createWindow() {
   });
 
   mainWindow.on('closed', () => {
+    workArea.dispose();
     terminalManager.disposeAll();
     void automation.disposeAll();
     previewService.dispose();
     void previewRuntime.stopAll();
     if (fimServer) { fimServer.stop(); fimServer = null; }
     if (languageServer) { languageServer.stop(); languageServer = null; }
-    // The agent children must not outlive the window: they would keep running
-    // turns (and writing to the workspace) with nowhere to send their events.
+    // This callback runs only after an explicit application quit. A normal
+    // title-bar close is intercepted above and leaves the BrowserWindow and
+    // its Agent bridges alive in the background.
     agentManager.dispose();
     // Hidden pages are renderer-backed; a surviving one would hold a live
     // offscreen window (and its memory session) after the UI is gone.
     backgroundBrowser.dispose();
     void backgroundApp.dispose();
   });
-  registerIpc({ mainWindow, workspace, settings, secrets, connectivity, usage, messageQueues, composerDrafts, automation, agentManager, terminalManager, previewService, previewRuntime, backgroundBrowser, backgroundApp, guiControl, ensureFimServer, ensureCompletionService, ensureLanguageServer, snippets, bookmarks, fileHistory, notes, sessionTags, keybindings, subagentRuns });
+  registerIpc({ mainWindow, workspace, settings, settingsIntegrations, hooks, worktrees, secrets, connectivity, usage, messageQueues, composerDrafts, automation, agentManager, terminalManager, previewService, previewRuntime, backgroundBrowser, backgroundApp, guiControl, workArea, ensureFimServer, ensureCompletionService, ensureLanguageServer, snippets, bookmarks, fileHistory, notes, sessionTags, keybindings, subagentRuns });
 
   startupMark('services-ready');
   mainWindow.webContents.once('did-finish-load', () => startupMark('renderer-loaded'));
@@ -993,14 +1140,14 @@ if (!app.requestSingleInstanceLock()) {
     mainWindow.focus();
   });
 
-  app.whenReady().then(createWindow);
+  app.whenReady().then(createWindow).catch(error => { console.error('Failed to create the YOYcode window:', error); app.quit(); });
 
   app.on('window-all-closed', () => {
     if (process.platform !== 'darwin') app.quit();
   });
 
   app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0) createWindow();
+    if (BrowserWindow.getAllWindows().length === 0) void createWindow().catch(error => console.error('Failed to create the YOYcode window:', error));
     else {
       mainWindow.show();
       mainWindow.focus();

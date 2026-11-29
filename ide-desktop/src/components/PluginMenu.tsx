@@ -67,6 +67,7 @@ export function PluginMenu({ prefs, onClose, onPick }: {
     const enabledIds = prefs ? prefStrArray(prefs, 'pluginsEnabled', DEFAULT_ENABLED_IDS) : null;
     const availability = statusMap(status);
     const usable = defs.filter((d) => {
+      if (d.internal) return false;
       const entry = availability.get(d.id);
       if (entry && !entry.available) return false;
       if (enabledIds && !enabledIds.includes(d.id)) return false;

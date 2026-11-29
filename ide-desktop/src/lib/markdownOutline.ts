@@ -17,6 +17,8 @@
  * flattens it in document order for the jump picker.
  */
 
+import { closesFence, openingFence } from './markdownSyntax';
+
 export type OutlineEntry = {
   level: number;      // 1..6
   text: string;       // cleaned heading text (inline markup stripped for display)
@@ -47,16 +49,6 @@ function firstNonSpace(text: string): number {
 
 function isBlank(text: string): boolean {
   return firstNonSpace(text) >= text.length;
-}
-
-/** A fence line: >=3 identical ` or ~ after optional <=3 spaces of indent. */
-function fenceToken(line: string): string | null {
-  const i = firstNonSpace(line);
-  if (i > 3 || i >= line.length) return null;
-  const ch = line[i];
-  if (ch !== '`' && ch !== '~') return null;
-  const run = countCharRun(line, i, ch);
-  return run >= 3 ? ch.repeat(run) : null;
 }
 
 /** An ATX heading line -> { level, rest }; null when it isn't one. */
@@ -146,14 +138,11 @@ export function extractOutline(markdown: string): Outline {
 
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i];
-    const fence = fenceToken(line);
-    if (fence) {
-      const ch = fence[0];
-      if (!fenceMarker) {
-        fenceMarker = fence;
-      } else if (ch === fenceMarker[0] && fence.length >= fenceMarker.length) {
-        fenceMarker = null;
-      }
+    const fence = openingFence(line);
+    if (fenceMarker || fence) {
+      if (fenceMarker) {
+        if (closesFence(line, fenceMarker)) fenceMarker = null;
+      } else if (fence) fenceMarker = fence.marker;
       pendingSetext = '';
       continue;
     }

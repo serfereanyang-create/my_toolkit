@@ -3,7 +3,7 @@ import type { PreviewKind, PreviewTab } from '../types';
 export { nextRovingTabId as nextPreviewTabId } from './rovingTabs';
 
 export function isNativePreviewKind(kind: PreviewKind): boolean {
-  return kind === 'pdf' || kind === 'html' || kind === 'web';
+  return kind === 'pdf' || kind === 'html' || kind === 'web' || kind === 'browser';
 }
 
 export function chooseNativePreviewTabId(

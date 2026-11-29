@@ -369,9 +369,48 @@ app.whenReady().then(async () => {
     await assertClosed([]);
   });
 
+  await check('a failed confirmation offers stop and keeps the modal if backend cancellation fails', async () => {
+    const request = await reset('stop-after-failure');
+    await evaluate('window.guardResponseReview.enableStop()');
+    await click();
+    await finish(0, { ok: false, resolved: false, reason: '确认已失效' });
+    await evaluate('[...document.querySelectorAll(".approval-modal button")].find(button => button.textContent.trim() === "停止当前任务").click()');
+    await settle();
+    assert.deepEqual((await snapshot()).stops, [{ requestId: request.requestId, sessionId: request.sessionId }]);
+    assert.equal(await evaluate('[...document.querySelectorAll(".approval-modal button")].every(button => button.disabled)'), true);
+    await finish(10000, { ok: false, reason: '停止任务被拒绝' });
+    assert.equal((await snapshot()).request.requestId, request.requestId);
+    assert.equal(await evaluate('document.querySelector("[role=alert]").textContent'), '停止任务被拒绝');
+  });
+  await check('stopping an expired guard waits for one backend cancellation and then closes it', async () => {
+    await reset('stop-acknowledged');
+    await evaluate('window.guardResponseReview.enableStop()');
+    await click();
+    await finish(0, { ok: false, reason: '确认已失效' });
+    await evaluate('(() => { const button = [...document.querySelectorAll(".approval-modal button")].find(item => item.textContent.trim() === "停止当前任务"); button.click(); button.click(); })()');
+    await settle();
+    assert.equal((await snapshot()).stops.length, 1);
+    assert.equal(await evaluate('!!document.querySelector(".guard-options")'), true);
+    await finish(10000, { ok: true });
+    await assertClosed([]);
+  });
+  await check('a late stop rejection cannot contaminate a replacement session with the same request ID', async () => {
+    const original = await reset('same-stop-id', 'session-before-stop');
+    await evaluate('window.guardResponseReview.enableStop()');
+    await click();
+    await finish(0, { ok: false, reason: '确认失效' });
+    await evaluate('[...document.querySelectorAll(".approval-modal button")].find(button => button.textContent.trim() === "停止当前任务").click()');
+    await settle();
+    const next = { ...original, sessionId: 'session-after-stop' };
+    await replace(next);
+    await reject(10000, 'OLD_STOP_REJECTED');
+    await assertOpen(next);
+    assert.equal((await snapshot()).stops.length, 1);
+  });
+
   assert.equal(reviewWindow.isVisible(), false, 'the window was never shown');
   assert.equal(reviewWindow.isFocused(), false, 'the window was never activated');
-  assert.equal(reports.length, 19, 'the complete controlled-response matrix ran');
+  assert.equal(reports.length, 22, 'the complete controlled-response matrix ran');
   assert.equal(errors.length, 0, JSON.stringify(errors));
   assert.equal(reports.filter(report => !report.ok).length, 0, 'all controlled guard response checks pass');
 }).catch(error => {

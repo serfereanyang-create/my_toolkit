@@ -243,13 +243,13 @@
 .gui-element-action {
   flex: 0 0 auto;
   padding: 1px 6px;
-  border: 1px solid var(--border-subtle);
+  border: 1px solid color-mix(in srgb, var(--fg) 58%, var(--bg-elevated));
   border-radius: 999px;
   color: var(--fg-muted);
   font-size: var(--fs-2, 11px);
 }
-.gui-element-action.text { opacity: .55; }
-.gui-element:hover:not(:disabled) .gui-element-action { color: var(--fg); border-color: var(--border); }
+.gui-element-action.text { opacity: .85; }
+.gui-element:hover:not(:disabled) .gui-element-action { color: var(--fg); border-color: color-mix(in srgb, var(--fg) 70%, var(--bg-elevated)); }
 
 .gui-type-row, .gui-key-row {
   display: flex;
@@ -257,7 +257,7 @@
   align-items: center;
   gap: 6px;
   padding-top: 8px;
-  border-top: 1px solid var(--border-subtle);
+  border-top: 1px solid color-mix(in srgb, var(--fg) 58%, var(--bg-elevated));
   color: var(--fg-dim);
 }
 .gui-key-row { flex-wrap: wrap; padding-top: 0; border-top: 0; }
@@ -284,7 +284,7 @@
   align-items: flex-start;
   gap: 8px;
   padding: 8px 16px;
-  border-top: 1px solid var(--border-subtle);
+  border-top: 1px solid color-mix(in srgb, var(--fg) 58%, var(--bg-elevated));
   color: var(--fg-muted);
   font-size: var(--fs-3);
   line-height: 1.5;
@@ -301,7 +301,7 @@
   gap: 10px;
   flex-wrap: wrap;
   padding: 8px 16px;
-  border-top: 1px solid var(--border-subtle);
+  border-top: 1px solid color-mix(in srgb, var(--fg) 58%, var(--bg-elevated));
   background: color-mix(in srgb, var(--accent) 8%, transparent);
   color: var(--fg);
   font-size: var(--fs-3);
@@ -327,14 +327,14 @@
   flex-direction: column;
   gap: 6px;
   padding: 8px 16px 16px;
-  border-top: 1px solid var(--border-subtle);
+  border-top: 1px solid color-mix(in srgb, var(--fg) 58%, var(--bg-elevated));
 }
 .gui-shot-image {
   display: block;
   max-width: 100%;
   max-height: 46vh;
   object-fit: contain;
-  border: 1px solid var(--border-subtle);
+  border: 1px solid #6b6b6b;
   border-radius: var(--r-lg);
   background: #fff;
 }
@@ -345,7 +345,7 @@
 /* The window changed after the capture, so the pixels no longer show what is
    there. Dimmed, not hidden — the shape is still useful for orientation. */
 .gui-shot-image.stale { opacity: .55; }
-.gui-shot-image.stale:hover { border-color: var(--border-subtle); }
+.gui-shot-image.stale:hover { border-color: #6b6b6b; }
 /* A minimized window's capture: real pixels, but no place on screen to click.
    It is not a control, so it keeps the image's own size instead of stretching
    to the panel — a small window should look small. */

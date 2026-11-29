@@ -198,13 +198,23 @@ export const PREVIEW_STATES: PreviewStateDef[] = [
     note: '添加供应商不是弹层：新条目直接插入列表并选中，详情区以内联表单出现。',
   },
   {
-    id: 'provider-remove-immediate',
-    title: '模型：删除供应商（无确认，立即生效）',
+    id: 'provider-remove-confirm',
+    title: '模型：删除供应商（先确认再生效）',
     page: 'model',
-    steps: [{ click: 'button[aria-label="删除供应商"]' }, { wait: 60 }],
+    needsShellCss: true,
+    steps: [
+      { click: 'button[aria-label="删除供应商"]' },
+      { waitFor: '[role="alertdialog"]' },
+      { click: '.confirm-dialog-cancel' },
+      { wait: 60 },
+      { click: 'button[aria-label="删除供应商"]' },
+      { waitFor: '[role="alertdialog"]' },
+      { click: '.confirm-dialog-confirm.danger' },
+      { wait: 60 },
+    ],
     expect: ['.model-provider-item'],
-    forbid: ['.model-provider-item:nth-of-type(2)'],
-    note: '删除供应商没有确认框：一次点击即丢掉该供应商及其模型目录。',
+    forbid: ['.model-provider-item:nth-of-type(2)', '[role="alertdialog"]'],
+    note: '删除供应商先显示可取消的危险操作确认框，确认后才移除供应商和模型目录。',
   },
   {
     id: 'provider-longtext',
@@ -344,6 +354,16 @@ export const PREVIEW_STATES: PreviewStateDef[] = [
   },
 
   /* 快捷键 — capture / conflict / reset error -------------------------------- */
+  {
+    id: 'shortcut-load-error',
+    title: '快捷键：读取失败时显示可重试错误',
+    page: 'shortcuts',
+    patches: [{ path: 'keybindings.get', kind: 'reject', message: '预览注入：快捷键读取失败' }],
+    steps: [{ waitFor: '.settings-error-row[role="alert"]' }],
+    expect: ['.settings-error-row[role="alert"]', '.settings-error-row button'],
+    expectText: [{ selector: '.settings-error-row', text: '快捷键读取失败' }],
+    note: '快捷键读取失败不能静默回落到默认值；页面必须说明当前配置未读到并提供重试。',
+  },
   {
     id: 'shortcut-capturing',
     title: '快捷键：正在录制新组合键',
@@ -569,12 +589,13 @@ export const PREVIEW_STATES: PreviewStateDef[] = [
   },
   {
     id: 'archived-delete-busy',
-    title: '归档：永久删除进行中（无确认框）',
+    title: '归档：永久删除进行中（先确认）',
     page: 'archived',
     patches: [{ path: 'sessions.delete', kind: 'delay', ms: 6000 }],
-    steps: [{ waitFor: '.app-row' }, { click: '.app-row button[aria-label="永久删除"]' }, { wait: 120 }],
-    expect: ['.app-row button[aria-label="永久删除"][disabled]'],
-    note: '永久删除一次点击即执行，没有确认；这是归档页最危险的缺口。归入组件负责人。',
+    needsShellCss: true,
+    steps: [{ waitFor: '.app-row' }, { click: '.app-row button[aria-label="永久删除"]' }, { waitFor: '[role="alertdialog"]' }, { click: '.confirm-dialog-confirm.danger' }, { wait: 120 }],
+    expect: ['.confirm-dialog-confirm.danger[disabled]'],
+    note: '永久删除先显示危险操作确认框，确认后才调用删除 IPC；延迟期间确认按钮保持禁用。',
   },
   {
     id: 'archived-action-error',
@@ -600,7 +621,8 @@ export const PREVIEW_STATES: PreviewStateDef[] = [
     title: '归档：永久删除失败的 alert 行',
     page: 'archived',
     patches: [{ path: 'sessions.delete', kind: 'reject', message: '预览注入：删除失败' }],
-    steps: [{ waitFor: '.app-row' }, { click: '.app-row button[aria-label="永久删除"]' }, { waitFor: '.settings-error-row[role="alert"]' }],
+    needsShellCss: true,
+    steps: [{ waitFor: '.app-row' }, { click: '.app-row button[aria-label="永久删除"]' }, { waitFor: '[role="alertdialog"]' }, { click: '.confirm-dialog-confirm.danger' }, { waitFor: '.settings-error-row[role="alert"]' }],
     expect: ['.settings-error-row[role="alert"]'],
     expectText: [{ selector: '.settings-error-row', text: '删除失败' }],
   },
@@ -674,13 +696,16 @@ export const PREVIEW_STATES: PreviewStateDef[] = [
     expect: ['.app-row-title'],
   },
 
-  /* 浏览器 — 只有禁用控件，没有数据源 -------------------------------------- */
+  /* 浏览器 — 真实扩展检测和商店入口 ---------------------------------------- */
   {
-    id: 'browser-disabled-controls',
-    title: '浏览器：尚未接入的控件（禁用，原因只在 title 里）',
+    id: 'browser-extension-state',
+    title: '浏览器：检测扩展并提供商店入口',
     page: 'browser',
-    expect: ['.app-row .settings-action-btn[disabled]', '.setting-row-control .settings-inline-edit[disabled]'],
-    note: '扩展“安装”和“默认主页”都因没有数据源而禁用，原因写在 title（tooltip）里；键盘/触屏用户看不到为什么。',
+    steps: [{ waitFor: '.settings-card .app-row' }],
+    expect: ['.settings-card .app-row', '.settings-card .app-row .settings-action-btn[disabled]', '.settings-card .app-row .settings-action-btn:not([disabled])'],
+    forbid: ['.settings-inline-edit[disabled]'],
+    expectText: [{ selector: '.settings-card .app-row', text: '扩展已安装' }],
+    note: '扩展状态来自本机 Chrome/Edge 配置目录；已安装项不可重复安装，未安装项可打开对应商店。',
   },
 
   /* 插件 — unavailable / disabled / loading / error / empty ----------------- */
@@ -741,6 +766,16 @@ export const PREVIEW_STATES: PreviewStateDef[] = [
     expect: ['.confirm-dialog[role="alertdialog"]', '.confirm-dialog-confirm'],
     expectText: [{ selector: '.confirm-dialog h2', text: '允许桌面操控' }],
     note: '设置页里唯一的 modal：aria-modal + aria-labelledby + aria-describedby 齐全，测量它的对比度与 1100×720 下的溢出。',
+  },
+  {
+    id: 'computer-extension-error',
+    title: '电脑操控：浏览器扩展检测失败时显示错误',
+    page: 'computer',
+    patches: [{ path: 'computer.detectBrowserExtension', kind: 'reject', message: '预览注入：扩展目录不可读' }],
+    steps: [{ waitFor: '.settings-error-row[role="alert"]' }],
+    expect: ['.settings-error-row[role="alert"]', '.settings-error-row button'],
+    expectText: [{ selector: '.settings-error-row', text: '无法读取浏览器扩展状态' }],
+    note: '探测失败不能伪装成未安装，否则用户会误以为需要重复安装扩展。',
   },
   {
     id: 'computer-extension-checking',

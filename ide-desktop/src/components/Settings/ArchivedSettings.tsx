@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { ArchiveRestore, Trash2 } from 'lucide-react';
 import { EmptyState } from './controls';
 import { desktop } from '../../lib/ipc';
+import { ConfirmDialog } from '../ConfirmDialog';
 import type { SessionCleanupAnalysis } from '../../lib/ipc';
 import type { SessionMeta } from '../../types';
 
@@ -14,6 +15,7 @@ export function ArchivedSettings() {
   const [loadError, setLoadError] = useState('');
   const [actionError, setActionError] = useState<{ kind: 'restore' | 'delete'; id: string; message: string } | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<SessionMeta | null>(null);
 
   const refresh = useCallback(() => {
     setLoading(true);
@@ -55,6 +57,16 @@ export function ArchivedSettings() {
       setActionError({ kind: 'delete', id, message: messageOf(error) });
     } finally {
       setBusyId(null);
+    }
+  }
+
+  async function confirmRemove() {
+    const target = deleteTarget;
+    if (!target) return;
+    try {
+      await remove(target.id);
+    } finally {
+      setDeleteTarget(null);
     }
   }
 
@@ -105,7 +117,7 @@ export function ArchivedSettings() {
                 <button type="button" className="settings-action-btn" disabled={busyId === item.id} onClick={() => void restore(item.id)}>
                   <ArchiveRestore size={14} /><span>恢复</span>
                 </button>
-                <button type="button" className="settings-icon-btn" aria-label="永久删除" disabled={busyId === item.id} onClick={() => void remove(item.id)}>
+                <button type="button" className="settings-icon-btn" aria-label="永久删除" disabled={busyId === item.id} onClick={() => setDeleteTarget(item)}>
                   <Trash2 size={16} />
                 </button>
               </div>
@@ -113,6 +125,16 @@ export function ArchivedSettings() {
           ))}
         </div>
       )}
+      <ConfirmDialog
+        open={deleteTarget !== null}
+        title="永久删除归档聊天？"
+        message={deleteTarget ? `将永久删除“${deleteTarget.title}”及其消息记录，此操作无法撤销。` : ''}
+        confirmLabel="永久删除"
+        danger
+        busy={deleteTarget !== null && busyId === deleteTarget.id}
+        onCancel={() => { if (!busyId) setDeleteTarget(null); }}
+        onConfirm={() => void confirmRemove()}
+      />
     </div>
   );
 }

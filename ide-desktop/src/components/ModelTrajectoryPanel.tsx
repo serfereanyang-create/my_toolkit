@@ -1,7 +1,8 @@
-import { useEffect, useMemo, useState } from 'react';
-import { ChevronRight, Clock, Search, Wrench } from 'lucide-react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { ChevronRight, Clock, RefreshCw, Search, Wrench } from 'lucide-react';
 import { desktop } from '../lib/ipc';
 import type { TrajectoryRecord } from '../lib/ipc';
+import { panelFailureText } from '../lib/runtimeDiagnostics';
 
 export function formatDuration(ms: number): string {
   if (ms < 1000) return `${ms}ms`;
@@ -74,26 +75,50 @@ function TrajectoryRow({ record }: { record: TrajectoryRecord }) {
  * the CLI (it owns what was actually sent), so this panel only reads.
  */
 export function ModelTrajectoryPanel({ sessionId }: { sessionId?: string }) {
+  return <SessionTrajectoryPanel key={sessionId ?? ''} sessionId={sessionId} />;
+}
+
+function SessionTrajectoryPanel({ sessionId }: { sessionId?: string }) {
   const [records, setRecords] = useState<TrajectoryRecord[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [query, setQuery] = useState('');
   const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
+  const refresh = useRef<() => void>(() => {});
 
   useEffect(() => {
-    if (!sessionId) { setRecords([]); setLoading(false); return; }
+    if (!sessionId) { setLoading(false); return; }
     let alive = true;
-    setLoading(true);
-    void desktop.sessions.trajectory(sessionId).then((next) => {
-      if (!alive) return;
-      if (next.ok) {
-        setRecords(next.records ?? []);
-        setError(null);
-      } else {
-        setError(next.error ?? '读取失败');
+    let running = false;
+    let timer: number | undefined;
+    const load = async () => {
+      if (!alive || running) return;
+      window.clearTimeout(timer);
+      running = true;
+      setRefreshing(true);
+      try {
+        const next = await desktop.sessions.trajectory(sessionId);
+        if (!alive) return;
+        if (next.ok) {
+          setRecords(next.records ?? []);
+          setError(null);
+        } else {
+          setError(panelFailureText(next.error, '模型轨迹暂时无法读取，请点击刷新重试。'));
+        }
+      } catch (failure) {
+        if (alive) setError(panelFailureText(failure, '模型轨迹暂时无法读取，请点击刷新重试。'));
+      } finally {
+        running = false;
+        if (alive) {
+          setLoading(false);
+          setRefreshing(false);
+          timer = window.setTimeout(() => { void load(); }, 3000);
+        }
       }
-      setLoading(false);
-    });
-    return () => { alive = false; };
+    };
+    refresh.current = () => { void load(); };
+    void load();
+    return () => { alive = false; refresh.current = () => {}; window.clearTimeout(timer); };
   }, [sessionId]);
 
   const visible = useMemo(() => {
@@ -117,14 +142,27 @@ export function ModelTrajectoryPanel({ sessionId }: { sessionId?: string }) {
   return (
     <div className="trajectory-panel">
       <div className="trajectory-toolbar">
-        <span className="trajectory-search">
-          <Search size={14} />
-          <input
-            value={query}
-            onChange={(event) => setQuery(event.target.value)}
-            placeholder="搜索模型、工具或回复内容…"
-          />
-        </span>
+        <div className="trajectory-toolbar-row">
+          <span className="trajectory-search">
+            <Search size={14} />
+            <input
+              value={query}
+              onChange={(event) => setQuery(event.target.value)}
+              placeholder="搜索模型、工具或回复内容…"
+            />
+          </span>
+          <button
+            className="trajectory-refresh"
+            type="button"
+            aria-label="刷新模型轨迹"
+            title="刷新模型轨迹"
+            aria-busy={refreshing}
+            disabled={!sessionId || refreshing}
+            onClick={() => refresh.current()}
+          >
+            <RefreshCw size={14} className={refreshing ? 'spin' : undefined} />
+          </button>
+        </div>
       </div>
 
       <div className="trajectory-summary">
@@ -138,10 +176,17 @@ export function ModelTrajectoryPanel({ sessionId }: { sessionId?: string }) {
       </div>
 
       {loading && <div className="trajectory-empty" role="status" aria-busy="true">正在读取轨迹…</div>}
-      {!loading && error && <div className="trajectory-empty trajectory-error" role="alert">{error}</div>}
+      {!loading && error && (
+        <div className="trajectory-empty trajectory-status" role="status">
+          <span>{records.length > 0 ? `刷新暂时不可用，已保留上次成功读取的 ${records.length} 条记录。` : error}</span>
+          <button type="button" className="trajectory-retry" onClick={() => refresh.current()} disabled={refreshing}>
+            <RefreshCw size={13} className={refreshing ? 'spin' : undefined} />刷新
+          </button>
+        </div>
+      )}
       {!loading && !error && records.length === 0 && (
         <div className="trajectory-empty" role="status">
-          这个会话还没有模型调用记录。轨迹从启用后新建的调用开始记录。
+          {sessionId ? '这个会话还没有模型调用记录。轨迹从启用后新建的调用开始记录。' : '请选择会话以查看模型轨迹。'}
         </div>
       )}
 

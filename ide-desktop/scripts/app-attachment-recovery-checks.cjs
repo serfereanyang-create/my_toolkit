@@ -64,7 +64,13 @@ module.exports = async function runAttachmentRecoveryChecks(context) {
     await reload();
     await waitFor('!!document.querySelector(".rail")', 'attachment recovery workspace');
     await click('.rail-primary-new');
-    await waitFor('!!document.querySelector(".composer-input-row textarea")', 'attachment recovery composer');
+    // Startup may still be reopening the last visible conversation when the
+    // new-chat button is clicked. The product queues that intent; wait for the
+    // resulting genuinely unbound composer before writing the fixture draft.
+    await waitFor(
+      `!!document.querySelector('.composer-input-row textarea') && !document.querySelector('.rail-session.active[data-session-id]') && document.querySelectorAll('.msg-user-group').length === 0`,
+      'attachment recovery fresh composer',
+    );
     await evaluate(`window.zcodeDesktop.composerDraft.load(${JSON.stringify(fixture)})`);
     await settle();
     while (await evaluate('!!document.querySelector(".file-attachment-card .file-remove")')) {
@@ -77,6 +83,10 @@ module.exports = async function runAttachmentRecoveryChecks(context) {
     }
     await writeDraft('ATTACHMENT_RECOVERY_REQUEST');
     await addFile();
+    // The composer persists on a debounce. Flush the real renderer store before
+    // asserting the disk snapshot so a cold Electron run cannot race the IPC
+    // write even though the attachment card is already visible.
+    await evaluate('window.zcodeDesktop.composerDraft.flush()');
     await waitFor(`window.zcodeDesktop.composerDraft.load(${JSON.stringify(fixture)}).then(records => records.some(record => record.sessionId === null && record.text === 'ATTACHMENT_RECOVERY_REQUEST' && record.files.some(file => file.path === ${JSON.stringify(sourcePath)})))`, 'attachment draft persisted');
     fs.renameSync(sourcePath, movedPath);
 
@@ -88,7 +98,7 @@ module.exports = async function runAttachmentRecoveryChecks(context) {
       assert.match(await evaluate('document.querySelector(".file-attachment-error").textContent'), /移动或删除/);
       assert.equal(await text(), 'ATTACHMENT_RECOVERY_REQUEST');
       await click('button[aria-label="发送消息"]');
-      await waitFor('[...document.querySelectorAll(".toast-title")].some(node => node.textContent === "附件无法发送")', 'blocked attachment send');
+      await waitFor('document.querySelector(".inline-notice strong")?.textContent === "附件无法发送"', 'blocked attachment send');
       assert.equal(requests.length, 0);
       assert.equal(await text(), 'ATTACHMENT_RECOVERY_REQUEST');
       assert.equal(await evaluate('document.querySelectorAll(".file-attachment-card").length'), 1);
@@ -146,7 +156,7 @@ module.exports = async function runAttachmentRecoveryChecks(context) {
       await writeDraft('DRAFT_EDITED_DURING_ATTACHMENT_CHECK');
       releaseInspection();
       releaseInspection = undefined;
-      await waitFor('[...document.querySelectorAll(".toast-title")].some(node => node.textContent === "草稿已变更")', 'new edits retained');
+      await waitFor('document.querySelector(".inline-notice strong")?.textContent === "草稿已变更"', 'new edits retained');
       fsPromises.stat = originalStat;
       assert.equal(await text(), 'DRAFT_EDITED_DURING_ATTACHMENT_CHECK');
       assert.equal(requests.length, 1);

@@ -22,6 +22,8 @@ const STATUS_VIEW: Record<SubagentRunStatus, { label: string; className: string 
   done: { label: '已完成', className: 'subagent-status-done' },
   failed: { label: '失败', className: 'subagent-status-failed' },
   interrupted: { label: '已中断', className: 'subagent-status-interrupted' },
+  cancelled: { label: '已取消', className: 'subagent-status-interrupted' },
+  timed_out: { label: '已超时', className: 'subagent-status-failed' },
 };
 
 function StatusIcon({ status }: { status: SubagentRunStatus }) {
@@ -44,18 +46,24 @@ export function SubagentDirectory({ sessionId }: { sessionId?: string }) {
   const [running, setRunning] = useState<SubagentRun[]>([]);
   const [finished, setFinished] = useState<SubagentRun[]>([]);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  const [unavailable, setUnavailable] = useState(false);
   const [expanded, setExpanded] = useState<string | null>(null);
 
   const refresh = useCallback(async () => {
     setLoading(true);
-    setError(null);
+    setUnavailable(false);
     try {
       const result = await desktop.subagents.list(sessionId);
       setRunning(Array.isArray(result.running) ? result.running : []);
       setFinished(Array.isArray(result.finished) ? result.finished : []);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+    } catch {
+      // This is a background directory refresh. Raw IPC/bridge text here is
+      // an internal diagnostic, not a task failure, and used to become the
+      // red box the user reported. Keep the panel usable and offer a quiet
+      // retry instead of leaking implementation details into the workspace.
+      setRunning([]);
+      setFinished([]);
+      setUnavailable(true);
     } finally {
       setLoading(false);
     }
@@ -93,15 +101,14 @@ export function SubagentDirectory({ sessionId }: { sessionId?: string }) {
         </button>
       </header>
 
-      {error && (
-        <div className="subagent-error" role="alert">
-          <AlertTriangle size={14} />
-          <span>{error}</span>
-          <button type="button" className="subagent-retry" onClick={() => void refresh()} disabled={loading}>重试</button>
+      {unavailable && !loading && (
+        <div className="subagent-empty" role="status">
+          <span>子智能体状态暂时无法读取</span>
+          <button type="button" className="subagent-retry" onClick={() => void refresh()} disabled={loading}>刷新</button>
         </div>
       )}
 
-      {loading && !error && running.length === 0 && finished.length === 0 && (
+      {loading && !unavailable && running.length === 0 && finished.length === 0 && (
         <div className="subagent-loading" role="status" aria-busy="true">
           <Loader2 size={14} className="subagent-spin" />正在读取子智能体…
         </div>
@@ -169,6 +176,7 @@ export function SubagentDirectory({ sessionId }: { sessionId?: string }) {
                         <div className="subagent-item-meta">
                           <code>{run.expert}</code>
                           {run.steps ? <span>{run.steps} 步</span> : null}
+                          {run.segments && run.segments > 1 ? <span>续跑 {run.segments} 段</span> : null}
                           {run.durationMs ? <span>{formatDuration(run.durationMs)}</span> : null}
                           <span className="subagent-item-ago">
                             {run.finishedAt ? formatAgo(new Date(run.finishedAt).getTime()) : ''}

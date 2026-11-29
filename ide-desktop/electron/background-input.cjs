@@ -6,10 +6,17 @@ const KEYS = {
   ArrowLeft: ['ArrowLeft', 37], ArrowUp: ['ArrowUp', 38], ArrowRight: ['ArrowRight', 39], ArrowDown: ['ArrowDown', 40],
   Home: ['Home', 36], End: ['End', 35], PageUp: ['PageUp', 33], PageDown: ['PageDown', 34], Space: ['Space', 32, ' '],
 };
+const PRINTABLE_KEYS = [
+  ['`', '~', 'Backquote', 192], ['-', '_', 'Minus', 189], ['=', '+', 'Equal', 187],
+  ['[', '{', 'BracketLeft', 219], [']', '}', 'BracketRight', 221], ['\\', '|', 'Backslash', 220],
+  [';', ':', 'Semicolon', 186], ["'", '"', 'Quote', 222], [',', '<', 'Comma', 188],
+  ['.', '>', 'Period', 190], ['/', '?', 'Slash', 191], [' ', ' ', 'Space', 32],
+  ...Array.from('0123456789', (digit, index) => [digit, ')!@#$%^&*('[index], `Digit${digit}`, digit.charCodeAt(0)]),
+];
 
 function parseKeyChord(chord) {
   if (typeof chord !== 'string' || !chord || chord.length > 128) throw new Error('无效的后台按键。');
-  const parts = chord.split('+');
+  const parts = chord === '+' ? ['+'] : chord.endsWith('++') ? [...chord.slice(0, -2).split('+'), '+'] : chord.split('+');
   const base = parts.pop();
   let modifiers = 0;
   for (const part of parts) {
@@ -30,14 +37,20 @@ function parseKeyChord(chord) {
     virtualKey = base.toUpperCase().charCodeAt(0);
     key = modifiers & 8 ? base.toUpperCase() : modifiers & 7 ? base.toLowerCase() : base;
     text = key;
-  } else if (/^[0-9]$/.test(base)) {
-    code = `Digit${base}`;
-    virtualKey = base.charCodeAt(0);
-    text = base;
+  } else if (PRINTABLE_KEYS.some(([plain, shifted]) => base === plain || base === shifted)) {
+    const [plain, shifted, physicalCode, physicalKey] = PRINTABLE_KEYS.find(([plain, shifted]) => base === plain || base === shifted);
+    if (base !== plain && base === shifted) modifiers |= 8;
+    code = physicalCode;
+    virtualKey = physicalKey;
+    key = modifiers & 8 ? shifted : plain;
+    text = key;
   } else if (/^F(?:[1-9]|1[0-2])$/.test(base)) {
     code = base;
     virtualKey = 111 + Number(base.slice(1));
-  } else throw new Error('不支持的按键；文字、中文与标点请使用 background_app_type。');
+  } else if (Array.from(base).length === 1 && !/[\p{Cc}\p{Cs}]/u.test(base)) {
+    if (modifiers) throw new Error('该 Unicode 字符没有物理按键映射，不能组合修饰键；请直接发送单字符文本。');
+    return { key: base, modifiers: 0, text: base, unmodifiedText: base };
+  } else throw new Error('不支持的按键；请使用命名键、单个 Unicode 字符或可映射的修饰键组合。');
   return { key, code, modifiers, windowsVirtualKeyCode: virtualKey, nativeVirtualKeyCode: virtualKey, ...(text && !(modifiers & 7) ? { text, unmodifiedText: text } : {}) };
 }
 
@@ -129,25 +142,38 @@ async function keyRenderer(win, input) {
   const key = parseKeyChord(input.key);
   if (input.selector) await focusSelector(contents, input.selector, false);
   await withDebugger(contents, async send => {
+    if (!key.code) {
+      await send('Input.insertText', { text: key.text });
+      return;
+    }
     const held = [];
     let modifiers = 0;
+    let failed = false;
     try {
       for (const modifier of [{ bit: 1, key: 'Alt', code: 'AltLeft', windowsVirtualKeyCode: 18 }, { bit: 2, key: 'Control', code: 'ControlLeft', windowsVirtualKeyCode: 17 }, { bit: 4, key: 'Meta', code: 'MetaLeft', windowsVirtualKeyCode: 91 }, { bit: 8, key: 'Shift', code: 'ShiftLeft', windowsVirtualKeyCode: 16 }]) {
         if (!(key.modifiers & modifier.bit)) continue;
         modifiers |= modifier.bit;
         const { bit: _bit, ...event } = modifier;
-        await send('Input.dispatchKeyEvent', { type: 'rawKeyDown', ...event, modifiers });
         held.push(modifier);
+        await send('Input.dispatchKeyEvent', { type: 'rawKeyDown', ...event, modifiers });
       }
       await send('Input.dispatchKeyEvent', { type: key.text ? 'keyDown' : 'rawKeyDown', ...key });
       const { text: _text, unmodifiedText: _unmodifiedText, ...released } = key;
       await send('Input.dispatchKeyEvent', { type: 'keyUp', ...released });
+    } catch (error) {
+      failed = true;
+      throw error;
     } finally {
+      let releaseError;
       for (const modifier of held.reverse()) {
         modifiers &= ~modifier.bit;
         const { bit: _bit, ...event } = modifier;
-        if (!contents.isDestroyed()) await send('Input.dispatchKeyEvent', { type: 'keyUp', ...event, modifiers });
+        if (!contents.isDestroyed()) {
+          try { await send('Input.dispatchKeyEvent', { type: 'keyUp', ...event, modifiers }); }
+          catch (error) { releaseError ??= error; }
+        }
       }
+      if (!failed && releaseError) throw releaseError;
     }
   });
   await settle(contents);
@@ -162,4 +188,39 @@ async function typeRenderer(win, input) {
   return { ok: true, characters: Array.from(input.text).length };
 }
 
-module.exports = { parseKeyChord, clickRenderer, keyRenderer, typeRenderer, withRenderer };
+async function fillRenderer(win, input) {
+  const contents = win.webContents;
+  const target = await contents.executeJavaScript(`(() => {
+    const selector = ${JSON.stringify(input.selector)};
+    const element = document.querySelector(selector);
+    if (!element) return { error: '未找到匹配元素' };
+    element.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    element.focus({ preventScroll: true });
+    if (document.activeElement !== element && !element.contains(document.activeElement)) return { error: '目标元素无法获得页面焦点' };
+    const editable = element.isContentEditable || element.tagName === 'TEXTAREA'
+      || (element.tagName === 'INPUT' && ['text', 'search', 'email', 'tel', 'url', 'password', 'number'].includes(element.type));
+    return { tagName: element.tagName, editable, disabled: Boolean(element.disabled), readOnly: Boolean(element.readOnly) };
+  })()`);
+  if (target?.error) throw new Error(target.error);
+  if (target?.disabled || target?.readOnly) throw new Error('当前输入框不可编辑');
+  if (target?.tagName === 'SELECT') {
+    const result = await contents.executeJavaScript(`(() => {
+      const element = document.querySelector(${JSON.stringify(input.selector)});
+      if (!element) return { ok: false, reason: '未找到匹配元素' };
+      element.value = ${JSON.stringify(input.value)};
+      element.dispatchEvent(new Event('change', { bubbles: true }));
+      return { ok: true };
+    })()`);
+    if (!result?.ok) throw new Error(result?.reason || '下拉框填写失败');
+    await settle(contents);
+    return { ok: true, characters: Array.from(input.value).length, native: false };
+  }
+  if (!target?.editable) throw new Error('元素不是可填写的输入框');
+  await keyRenderer(win, { key: 'Control+A' });
+  if (input.value) await withDebugger(contents, send => send('Input.insertText', { text: input.value }));
+  else await keyRenderer(win, { key: 'Backspace' });
+  await settle(contents);
+  return { ok: true, characters: Array.from(input.value).length, native: true };
+}
+
+module.exports = { parseKeyChord, clickRenderer, keyRenderer, typeRenderer, fillRenderer, withRenderer };

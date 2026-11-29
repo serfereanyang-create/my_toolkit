@@ -1,0 +1,48 @@
+.tool-output {
+  min-width: 0;
+  max-width: 100%;
+  color: var(--fg-muted);
+}
+
+.tool-output .tool-output-body { min-width: 0; }
+
+/* Override legacy card pre-wrap rules without changing global styles. */
+.tool-output pre.tool-output-text {
+  max-width: 100%;
+  max-height: 360px;
+  overflow: auto;
+  margin: 0;
+  white-space: pre;
+  overflow-wrap: normal;
+  word-break: normal;
+  color: inherit;
+  font: var(--fs-code)/1.55 var(--font-mono);
+}
+
+.tool-output-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 4px;
+  font-size: var(--fs-2);
+}
+
+.tool-output-actions button {
+  display: inline-flex;
+  align-items: center;
+  min-height: 24px;
+  padding: 2px 4px;
+  border: 0;
+  background: transparent;
+  color: var(--fg-muted);
+  font: inherit;
+  cursor: pointer;
+}
+
+.tool-output-actions button:hover { color: var(--fg); }
+.tool-output-actions button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.step-row .tool-output--compact { margin: 0 8px 8px 30px; }
+.step-row .step-state { gap: 4px; white-space: nowrap; font-size: var(--fs-2); }
+.step-row.incomplete .step-state,.tool-incomplete-label { color:var(--fg-muted); }
+.step-row .step-output-pending { margin: 0 8px 8px 30px; color: var(--fg-muted); font-size: var(--fs-2); }

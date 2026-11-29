@@ -1,8 +1,37 @@
 import { describe, expect, it, vi } from 'vitest';
-import { appReducer, initialState, sessionChangeTotals, sessionChangedFiles, activeTurnProgress, sessionToChat } from './state';
+import { appReducer, clampSidebarWidth, initialState, MAX_SIDEBAR_WIDTH, MIN_SIDEBAR_WIDTH, sessionChangeTotals, sessionChangedFiles, activeTurnProgress, sessionToChat } from './state';
 import type { PreviewTab } from '../types';
 
 describe('appReducer', () => {
+  it('keeps real errors containing pipe keywords visible and ignores classified bridge diagnostics', () => {
+    for (const message of ['API failed with status 0xE9', 'TransactNamedPipe permission denied', 'registration_protocol_win unexpected crash']) {
+      const result = appReducer(initialState, { type: 'agent/event', event: { type: 'error', message } });
+      expect(result.chat.some(item => item.kind === 'error' && item.text === message)).toBe(true);
+    }
+    const diagnostic = appReducer(initialState, { type: 'agent/event', event: { type: 'bridge_warning', message: 'native teardown diagnostic' } });
+    expect(diagnostic.chat).toEqual(initialState.chat);
+    expect(diagnostic.workLog).toEqual(initialState.workLog);
+  });
+  it('clamps and persists the left sidebar width through settings', () => {
+    expect(clampSidebarWidth(180)).toBe(MIN_SIDEBAR_WIDTH);
+    expect(clampSidebarWidth(999)).toBe(MAX_SIDEBAR_WIDTH);
+    expect(clampSidebarWidth('bad')).toBe(initialState.sidebarWidth);
+
+    const resized = appReducer(initialState, { type: 'sidebar/setWidth', width: 388 });
+    expect(resized.sidebarWidth).toBe(388);
+    const restored = appReducer(resized, {
+      type: 'settings/loaded',
+      settings: {
+        activeProviderId: 'mock',
+        approval: 'ask',
+        providers: [],
+        recentWorkspaces: [],
+        preferences: { sidebarWidth: 420 },
+      },
+    });
+    expect(restored.sidebarWidth).toBe(420);
+  });
+
   it('opens a workspace', () => {
     const state = appReducer(initialState, { type: 'workspace/opened', root: 'C:/work/app' });
     expect(state.workspaceRoot).toBe('C:/work/app');
@@ -99,6 +128,133 @@ describe('appReducer', () => {
     expect(turn.removed).toBe(3);
     expect(turn.endedAt).toBeGreaterThanOrEqual(turn.startedAt);
     expect(turn.steps.every((step) => step.status === 'done')).toBe(true);
+  });
+
+  it('keeps live status messages in the work stream and merges tool start/result rows', () => {
+    let s = emit(initialState, { type: 'turn_start' });
+    s = emit(s, { type: 'info', message: '运行了命令' });
+    s = emit(s, { type: 'tool_start', tool: 'run_command', input: { command: 'npm test' } });
+    expect(s.workLog.filter((entry) => entry.type === 'tool')).toHaveLength(1);
+    expect(s.workLog.find((entry) => entry.type === 'info')?.title).toBe('运行了命令');
+    s = emit(s, { type: 'tool_result', tool: 'run_command', ok: true, output: 'passed', durationMs: 120 });
+    const toolEntries = s.workLog.filter((entry) => entry.type === 'tool');
+    expect(toolEntries).toHaveLength(1);
+    expect(toolEntries[0]).toMatchObject({ phase: 'done', detail: 'passed', durationMs: 120 });
+  });
+
+  it('updates the running tool row when an external agent reports progress', () => {
+    let s = emit(initialState, { type: 'turn_start' });
+    s = emit(s, { type: 'tool_start', tool: 'Bash', input: { command: 'npm test' } });
+    s = emit(s, { type: 'tool_progress', tool: 'Bash', detail: 'running tests', elapsedMs: 1500 });
+    const turn = s.chat.find((item) => item.kind === 'turn');
+    if (!turn || turn.kind !== 'turn') throw new Error('expected a turn');
+    expect(turn.steps[0]).toMatchObject({ tool: 'Bash', status: 'running', output: 'running tests', durationMs: 1500 });
+    expect(s.workLog.find((entry) => entry.type === 'tool' && entry.tool === 'Bash')).toMatchObject({ phase: 'running', detail: 'running tests' });
+  });
+
+  it('keeps structured recovery decisions visible after a tool failure', () => {
+    let s = emit(initialState, { type: 'turn_start' });
+    s = emit(s, { type: 'tool_start', tool: 'run_command', input: { command: 'npm test' }, toolCallId: 'failed-call' });
+    s = emit(s, { type: 'tool_result', tool: 'run_command', toolCallId: 'failed-call', ok: false, output: 'exit code 1' });
+    s = emit(s, {
+      type: 'tool_recovery',
+      tool: 'run_command',
+      toolCallId: 'failed-call',
+      phase: 'failure',
+      action: 'switch_route',
+      attempt: 1,
+      totalFailures: 1,
+      reason: 'exit code 1',
+      hint: '改用 read_file',
+      stage: 'execute',
+    });
+    s = emit(s, {
+      type: 'tool_recovery',
+      tool: 'read_file',
+      phase: 'route',
+      action: 'switch_route',
+      attempt: 1,
+      reason: 'exit code 1',
+      previousTool: 'run_command',
+      nextTool: 'read_file',
+      stage: 'discover',
+    });
+    const recovery = s.workLog.filter((entry) => entry.type === 'recovery');
+    expect(recovery).toHaveLength(2);
+    expect(recovery[0]).toMatchObject({ title: '工具失败：run_command', phase: 'info', stage: 'execute' });
+    expect(recovery[0]?.detail).toContain('改用 read_file');
+    expect(recovery[1]).toMatchObject({ title: '恢复：切换到 read_file', stage: 'discover' });
+  });
+
+  it('tracks the active workflow stage through progress and clears it when the turn ends', () => {
+    let s = emit(initialState, { type: 'turn_start' });
+    expect(s.activeWorkStage).toBeNull();
+    s = emit(s, { type: 'tool_start', tool: 'discover_application', input: { target: 'word' } });
+    expect(s.activeWorkStage).toBe('discover');
+    s = emit(s, { type: 'tool_progress', tool: 'discover_application', stage: 'research', detail: '正在读取参考资料' });
+    expect(s.activeWorkStage).toBe('research');
+    const progressStep = s.chat.find((item) => item.kind === 'turn');
+    if (!progressStep || progressStep.kind !== 'turn') throw new Error('expected a turn');
+    expect(progressStep.steps[0]).toMatchObject({ stage: 'research', output: '正在读取参考资料' });
+    s = emit(s, { type: 'tool_result', tool: 'discover_application', ok: true, output: 'done' });
+    expect(s.activeWorkStage).toBe('discover');
+    s = emit(s, { type: 'turn_done' });
+    expect(s.activeWorkStage).toBeNull();
+    expect(s.workPhase).toBe('done');
+  });
+
+  it('clears the active workflow stage after a failed or offline turn', () => {
+    let s = emit(initialState, { type: 'turn_start' });
+    s = emit(s, { type: 'tool_start', tool: 'run_command', input: { command: 'npm test' } });
+    expect(s.activeWorkStage).toBe('verify');
+    s = emit(s, { type: 'turn_done', status: 'error', reason: 'test failed' });
+    expect(s.activeWorkStage).toBeNull();
+    expect(s.workPhase).toBe('failed');
+    s = emit(s, { type: 'turn_start' });
+    expect(s.activeWorkStage).toBeNull();
+    s = emit(s, { type: 'tool_start', tool: 'web_search', input: { query: 'x' } });
+    expect(s.activeWorkStage).toBe('research');
+    s = emit(s, { type: 'agent_offline' });
+    expect(s.activeWorkStage).toBeNull();
+  });
+
+  it('clears the active workflow stage when the bridge status is set offline directly', () => {
+    let s = emit(initialState, { type: 'turn_start' });
+    s = emit(s, { type: 'tool_start', tool: 'web_search', input: { query: 'x' } });
+    expect(s.activeWorkStage).toBe('research');
+    s = appReducer(s, { type: 'agent/status', status: 'offline' });
+    expect(s.activeWorkStage).toBeNull();
+  });
+
+  it('updates streamed tool input without creating duplicate cards', () => {
+    let s = emit(initialState, { type: 'turn_start' });
+    s = emit(s, { type: 'tool_start', tool: 'Read', toolCallId: 'call-a', input: {} });
+    s = emit(s, { type: 'tool_update', tool: 'Read', toolCallId: 'call-a', input: { file_path: 'a.ts' }, partial: true });
+    const turn = s.chat.find((item) => item.kind === 'turn');
+    if (!turn || turn.kind !== 'turn') throw new Error('expected a turn');
+    expect(turn.steps).toHaveLength(1);
+    expect(turn.steps[0]).toMatchObject({ tool: 'Read', toolCallId: 'call-a', status: 'running', input: { file_path: 'a.ts' } });
+    expect(s.workLog.find((entry) => entry.type === 'tool' && entry.toolCallId === 'call-a')).toMatchObject({ detail: '{"file_path":"a.ts"}' });
+  });
+
+  it('matches same-name tool results by tool-call id', () => {
+    let s = emit(initialState, { type: 'turn_start' });
+    s = emit(s, { type: 'tool_start', tool: 'Read', toolCallId: 'call-a', input: { path: 'a.ts' } });
+    s = emit(s, { type: 'tool_start', tool: 'Read', toolCallId: 'call-b', input: { path: 'b.ts' } });
+    s = emit(s, { type: 'tool_result', tool: 'Read', toolCallId: 'call-a', ok: true, output: 'first' });
+    s = emit(s, { type: 'tool_result', tool: 'Read', toolCallId: 'call-b', ok: true, output: 'second' });
+    const turn = s.chat.find((item) => item.kind === 'turn');
+    if (!turn || turn.kind !== 'turn') throw new Error('expected a turn');
+    expect(turn.steps.map((step) => [step.toolCallId, step.output])).toEqual([['call-a', 'first'], ['call-b', 'second']]);
+  });
+
+  it('shows sub-agent lifecycle in the same work stream', () => {
+    let s = emit(initialState, { type: 'turn_start' });
+    s = emit(s, { type: 'subagent_started', id: 'gibbs', expert: 'Gibbs', goal: '审计工具调用' });
+    expect(s.workLog.at(-1)).toMatchObject({ phase: 'running', title: 'Gibbs开始工作' });
+    s = emit(s, { type: 'subagent_done', id: 'gibbs', expert: 'Gibbs', ok: true, answer: '完成', durationMs: 800 });
+    expect(s.workLog.filter((entry) => entry.data && typeof entry.data === 'object' && (entry.data as { subagentId?: string }).subagentId === 'gibbs')).toHaveLength(1);
+    expect(s.workLog.at(-1)).toMatchObject({ phase: 'done', title: 'Gibbs已完成', durationMs: 800 });
   });
 
   it('drops an empty turn that ran no tools (pure chat reply)', () => {
@@ -263,6 +419,24 @@ describe('appReducer', () => {
     if (!turn || turn.kind !== 'turn') throw new Error('expected a turn');
     expect(turn.ctxTokens).toBe(1900);
     expect(s.contextStats?.inputTokens).toBe(9999);
+  });
+
+  it('restores a persisted context snapshot when loading a session', () => {
+    const persisted = statsEvent(82000, 64000);
+    const s = appReducer(initialState, { type: 'chat/load', sessionId: 'persisted', chat: [], contextStats: persisted as never });
+    expect(s.contextStats?.inputTokens).toBe(82000);
+    expect(s.contextStats?.cacheReadTokens).toBe(64000);
+  });
+
+  it('ignores incomplete context snapshots instead of converting them to zero', () => {
+    let s = emit(initialState, statsEvent(82000, 64000));
+    s = emit(s, {
+      type: 'context_stats', provider: 'p', model: 'm',
+      categories: { messages: 1, systemTools: 1, mcpTools: 0, skills: 0, systemPrompt: 1, other: 0 },
+      localCache: { totalHits: 0, totalMisses: 0, totalLookups: 0, hitRate: null, buckets: [] },
+    });
+    expect(s.contextStats?.inputTokens).toBe(82000);
+    expect(s.contextStats?.cacheReadTokens).toBe(64000);
   });
 
   it('sums session-wide change totals across turns for the topbar badge', () => {
@@ -462,6 +636,11 @@ describe('agent event lifecycle (P0)', () => {
     expect(s.agentStatus).toBe('offline');
   });
 
+  it('leaves the native pipe diagnostic classified by the bridge out of the conversation', () => {
+    const before = appReducer(initialState, { type: 'agent/event', event: { type: 'bridge_warning', message: '[1115/220454.373:ERROR:registration_protocol_win.cc(136)] TransactNamedPipe: 管道的另一端上无任何进程。 (0xE9)' } });
+    expect(before.chat).toHaveLength(0);
+  });
+
   it('undo_done flips the requesting turn card by undoId', () => {
     let s = appReducer(initialState, { type: 'agent/event', event: { type: 'turn_start' } });
     s = appReducer(s, { type: 'agent/event', event: { type: 'tool_result', tool: 'write_file', ok: true, data: { path: 'a.ts', added: 3, removed: 0, checkpointId: 'cp-1' } } });
@@ -578,6 +757,20 @@ describe('agent event lifecycle (P0)', () => {
       }
     });
 
+    it('normalizes a corrupt task list before other panels read it', () => {
+      const next = appReducer(initialState, { type: 'agent/event', event: {
+        type: 'task_board_updated',
+        id: 'board_bad',
+        title: '坏任务板',
+        goal: '恢复',
+        status: 'active',
+        runtimeMode: 'paused',
+        tasks: null,
+      } as any });
+      expect(next.taskBoard?.tasks).toEqual([]);
+      expect(next.taskBoard?.error).toContain('任务列表格式无效');
+    });
+
     it('restarts the timer for a different board', () => {
       const now = vi.spyOn(Date, 'now').mockReturnValue(1_000);
       try {
@@ -651,6 +844,12 @@ describe('agent event lifecycle (P0)', () => {
   describe('error display', () => {
     const errorEvent = (message: string) => appReducer(initialState, { type: 'agent/event', event: { type: 'error', message } });
 
+    it('does not add a red error row for a transient model follow-up failure', () => {
+      const message = '模型后续请求失败，整体任务尚未确认完成。模型总结时连接中断（503 Service temporarily unavailable）。';
+      const state = errorEvent(message);
+      expect(state.chat.some((item) => item.kind === 'error')).toBe(false);
+    });
+
     it('shows the error message when the CLI provides one', () => {
       const errors = errorEvent('API key missing for provider deepseek').chat.filter((item) => item.kind === 'error');
       expect(errors).toHaveLength(1);
@@ -669,6 +868,26 @@ describe('agent event lifecycle (P0)', () => {
     it('treats a whitespace-only message as missing', () => {
       const errors = errorEvent('   ').chat.filter((item) => item.kind === 'error');
       expect(String((errors[0] as { text?: string }).text)).toContain('没有提供原因');
+    });
+
+    it('does not append a red row when turn_done only reports the transient follow-up failure', () => {
+      let state = appReducer(initialState, { type: 'agent/event', event: { type: 'turn_start' } });
+      state = appReducer(state, { type: 'agent/event', event: {
+        type: 'turn_done', status: 'error',
+        reason: '模型后续请求失败，整体任务尚未确认完成。模型总结时连接中断（503 Service temporarily unavailable）。',
+      } });
+      expect(state.chat.some((item) => item.kind === 'error')).toBe(false);
+      expect(state.agentStatus).toBe('ready');
+    });
+
+    it('does not append a red row when the CLI marks a recoverable failure as internal', () => {
+      let state = appReducer(initialState, { type: 'agent/event', event: { type: 'turn_start' } });
+      state = appReducer(state, { type: 'agent/event', event: {
+        type: 'turn_done', status: 'error', suppressUserError: true,
+        reason: 'Completion fixture rejected the follow-up request',
+      } });
+      expect(state.chat.some((item) => item.kind === 'error')).toBe(false);
+      expect(state.agentStatus).toBe('ready');
     });
   });
 
@@ -705,6 +924,16 @@ describe('agent event lifecycle (P0)', () => {
       const byId = Object.fromEntries(s.preview.tabs.map((t) => [t.id, t.revision ?? 0]));
       expect(byId.a).toBe(before[0] + 1);
       expect(byId.b).toBe(before[1]);
+    });
+
+    it('clears session result tabs when starting a fresh conversation', () => {
+      const result = tab({ id: 'app-frame-old', sessionId: 'old-session' });
+      let s = appReducer({ ...initialState, activeSessionId: 'old-session' }, { type: 'preview/open', tab: result });
+      s = appReducer(s, { type: 'chat/clear' });
+      expect(s.activeSessionId).toBeNull();
+      expect(s.preview.tabs).toEqual([]);
+      expect(s.preview.activeTabId).toBeNull();
+      expect(s.preview.open).toBe(false);
     });
 
     it('matches the path regardless of separators and case', () => {

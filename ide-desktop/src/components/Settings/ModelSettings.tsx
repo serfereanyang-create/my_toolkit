@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Boxes, Eye, EyeOff, Pencil, Plus, Trash2, Check, X, Plug, Loader2 } from 'lucide-react';
-import type { ApiFormat, CustomModel, DesktopSettings, ProviderConfig, ProviderVendor } from '../../types';
+import { Boxes, Eye, EyeOff, Pencil, Plus, Trash2, Check, X, Plug, Loader2, ChevronDown, ChevronRight } from 'lucide-react';
+import type { ApiFormat, CustomModel, CustomModelCapability, CustomModelInputType, DesktopSettings, ProviderConfig, ProviderVendor, ReasoningEffort } from '../../types';
 import { desktop } from '../../lib/ipc';
 import type { ConnectivityResult } from '../../lib/ipc';
+import { ConfirmDialog } from '../ConfirmDialog';
 import { SelectPill, TextField, EmptyState } from './controls';
 
 /*
@@ -35,7 +36,7 @@ const VENDOR_OPTIONS: { value: ProviderVendor; label: string }[] = [
  * CLI 侧会按端点/模型自动识别厂商并应用推理参数适配。
  */
 const VENDOR_PRESETS: Record<string, { baseUrl: string; apiFormat: ApiFormat; models: string[] }> = {
-  openai: { baseUrl: 'https://api.openai.com/v1', apiFormat: 'openai-chat', models: ['gpt-5.5', 'gpt-5-mini', 'o4-mini'] },
+  openai: { baseUrl: 'https://api.openai.com/v1', apiFormat: 'openai-chat', models: ['gpt-5.6-sol', 'gpt-5.5', 'gpt-5-mini', 'o4-mini'] },
   anthropic: { baseUrl: 'https://api.anthropic.com/v1', apiFormat: 'anthropic-messages', models: ['claude-sonnet-4-5', 'claude-opus-4-1', 'claude-haiku-4-5'] },
   google: { baseUrl: 'https://generativelanguage.googleapis.com/v1beta', apiFormat: 'gemini-generative', models: ['gemini-2.5-pro', 'gemini-2.5-flash'] },
   xai: { baseUrl: 'https://api.x.ai/v1', apiFormat: 'openai-chat', models: ['grok-4-fast', 'grok-4', 'grok-3-mini'] },
@@ -201,6 +202,7 @@ function ProviderDetail({ provider, isActiveForChat, onChange, onSaveKey, onRemo
   const [keyError, setKeyError] = useState('');
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<ConnectivityResult | null>(null);
+  const [removeConfirmOpen, setRemoveConfirmOpen] = useState(false);
   const models = provider.models ?? [];
 
   async function saveKey() {
@@ -268,7 +270,7 @@ function ProviderDetail({ provider, isActiveForChat, onChange, onSaveKey, onRemo
           {isActiveForChat
             ? <span className="provider-active-badge"><Check size={13} /> 当前使用</span>
             : <button className="settings-action-btn" onClick={onUseForChat}>用于聊天</button>}
-          <button className="settings-icon-btn" aria-label="删除供应商" onClick={onRemove}><Trash2 size={16} /></button>
+          <button className="settings-icon-btn" aria-label="删除供应商" onClick={() => setRemoveConfirmOpen(true)}><Trash2 size={16} /></button>
         </div>
       </div>
 
@@ -363,8 +365,127 @@ function ProviderDetail({ provider, isActiveForChat, onChange, onSaveKey, onRemo
         )}
         <AddModelButton onAdd={addModel} />
       </div>
+
+      <ConfirmDialog
+        open={removeConfirmOpen}
+        title={`删除供应商“${provider.label || '未命名'}”？`}
+        message={<>这会删除该供应商、模型目录和聊天配置引用。当前已保存的 API Key 不会通过此操作清理。</>}
+        confirmLabel="删除供应商"
+        danger
+        onCancel={() => setRemoveConfirmOpen(false)}
+        onConfirm={() => {
+          setRemoveConfirmOpen(false);
+          onRemove();
+        }}
+      />
     </div>
   );
+}
+
+const MODEL_INPUT_TYPES: Array<{ value: CustomModelInputType; label: string }> = [
+  { value: 'text', label: '文本' },
+  { value: 'image', label: '图片' },
+  { value: 'video', label: '视频' },
+  { value: 'pdf', label: 'PDF' },
+];
+
+const MODEL_CAPABILITIES: Array<{ value: CustomModelCapability; label: string }> = [
+  { value: 'structuredOutput', label: '结构化输出' },
+  { value: 'nativeWebSearch', label: '原生联网搜索' },
+  { value: 'systemMessages', label: '对话中系统消息' },
+];
+
+const MODEL_REASONING_EFFORTS: Array<{ value: ReasoningEffort; label: string }> = [
+  { value: 'off', label: 'disabled' },
+  { value: 'low', label: 'low' },
+  { value: 'medium', label: 'medium' },
+  { value: 'high', label: 'high' },
+  { value: 'max', label: 'max' },
+];
+
+function AdvancedModelFields({ value, onChange }: { value: CustomModel; onChange: (patch: Partial<CustomModel>) => void }) {
+  const [open, setOpen] = useState(true);
+  const defaultInputs = value.inputTypes ?? ['text'];
+  const defaultEfforts = value.reasoningEfforts ?? ['off', 'low', 'high', 'max'];
+  const [mappingText, setMappingText] = useState(() => JSON.stringify(value.reasoningParameterMapping ?? { thinking: { type: 'enabled' } }, null, 2));
+  const [mappingError, setMappingError] = useState('');
+
+  useEffect(() => {
+    setMappingText(JSON.stringify(value.reasoningParameterMapping ?? { thinking: { type: 'enabled' } }, null, 2));
+  }, [value.reasoningParameterMapping]);
+
+  function toggleInput(input: CustomModelInputType) {
+    const next = defaultInputs.includes(input) ? defaultInputs.filter((item) => item !== input) : [...defaultInputs, input];
+    onChange({ inputTypes: next });
+  }
+
+  function toggleCapability(capability: CustomModelCapability) {
+    onChange({ capabilities: { ...(value.capabilities ?? {}), [capability]: value.capabilities?.[capability] !== true } });
+  }
+
+  function toggleEffort(effort: ReasoningEffort) {
+    const next = defaultEfforts.includes(effort) ? defaultEfforts.filter((item) => item !== effort) : [...defaultEfforts, effort];
+    onChange({ reasoningEfforts: next });
+  }
+
+  function commitMapping() {
+    try {
+      const parsed = JSON.parse(mappingText);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('必须是 JSON 对象');
+      setMappingError('');
+      onChange({ reasoningParameterMapping: parsed as Record<string, unknown> });
+    } catch (error) {
+      setMappingError(error instanceof Error ? error.message : 'JSON 格式无效');
+    }
+  }
+
+  return (
+    <div className="model-advanced-config">
+      <button type="button" className="model-advanced-toggle" onClick={() => setOpen((current) => !current)}>
+        {open ? <ChevronDown size={15} /> : <ChevronRight size={15} />}<span>高级配置</span>
+      </button>
+      {open && (
+        <div className="model-advanced-body">
+          <label className="model-field model-advanced-number">
+            <span className="model-field-label">最大输出 Token</span>
+            <input className="settings-text-field" type="number" min="1" value={value.maxOutputTokens ?? ''} placeholder="未限制" onChange={(event) => onChange({ maxOutputTokens: event.target.value ? Number(event.target.value) : undefined })} />
+          </label>
+          <div className="model-advanced-group">
+            <span className="model-field-label">输入类型</span>
+            <div className="model-option-row">
+              {MODEL_INPUT_TYPES.map((option) => <button key={option.value} type="button" className={`model-option-chip ${defaultInputs.includes(option.value) ? 'active' : ''}`} onClick={() => toggleInput(option.value)}><span className="model-option-check">{defaultInputs.includes(option.value) ? '✓' : ''}</span>{option.label}</button>)}
+            </div>
+          </div>
+          <div className="model-advanced-group">
+            <span className="model-field-label">模型能力</span>
+            <div className="model-option-row">
+              {MODEL_CAPABILITIES.map((option) => { const active = value.capabilities?.[option.value] === true; return <button key={option.value} type="button" className={`model-option-chip ${active ? 'active' : ''}`} onClick={() => toggleCapability(option.value)}><span className="model-option-check">{active ? '✓' : ''}</span>{option.label}</button>; })}
+            </div>
+          </div>
+          <div className="model-advanced-group">
+            <span className="model-field-label">推理等级（从低到高）</span>
+            <div className="model-option-row">
+              {MODEL_REASONING_EFFORTS.map((option) => <button key={option.value} type="button" className={`model-option-chip ${defaultEfforts.includes(option.value) ? 'active' : ''}`} onClick={() => toggleEffort(option.value)}>{option.label}</button>)}
+            </div>
+          </div>
+          <label className="model-field model-reasoning-map">
+            <span className="model-field-label">推理参数映射</span>
+            <textarea className="settings-textarea model-json-editor" value={mappingText} onChange={(event) => setMappingText(event.target.value)} onBlur={commitMapping} spellCheck={false} />
+            {mappingError && <span className="settings-error">{mappingError}</span>}
+          </label>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function parseContextWindow(value: string): number | undefined {
+  if (!value.trim()) return undefined;
+  const tokens = Number(value);
+  if (!Number.isSafeInteger(tokens) || tokens <= 0) {
+    throw new Error('上下文长度必须为正整数（Token），留空使用默认值');
+  }
+  return tokens;
 }
 
 function ModelRow({ model, isDefault, takenIds, onSetDefault, onEdit, onDelete }: {
@@ -381,18 +502,12 @@ function ModelRow({ model, isDefault, takenIds, onSetDefault, onEdit, onDelete }
   const [id, setId] = useState(model.id);
   const [error, setError] = useState('');
   const [ctx, setCtx] = useState(model.contextWindow ? String(model.contextWindow) : '');
-  const [inputPrice, setInputPrice] = useState(model.inputPricePerM ? String(model.inputPricePerM) : '');
-  const [outputPrice, setOutputPrice] = useState(model.outputPricePerM ? String(model.outputPricePerM) : '');
-  const [cacheReadPrice, setCacheReadPrice] = useState(model.cacheReadPricePerM ? String(model.cacheReadPricePerM) : '');
-  const [cacheWritePrice, setCacheWritePrice] = useState(model.cacheWritePricePerM ? String(model.cacheWritePricePerM) : '');
+  const [advanced, setAdvanced] = useState<CustomModel>(() => ({ ...model }));
 
   function resetDraft() {
     setId(model.id);
     setCtx(model.contextWindow ? String(model.contextWindow) : '');
-    setInputPrice(model.inputPricePerM ? String(model.inputPricePerM) : '');
-    setOutputPrice(model.outputPricePerM ? String(model.outputPricePerM) : '');
-    setCacheReadPrice(model.cacheReadPricePerM ? String(model.cacheReadPricePerM) : '');
-    setCacheWritePrice(model.cacheWritePricePerM ? String(model.cacheWritePricePerM) : '');
+    setAdvanced({ ...model });
     setError('');
   }
 
@@ -400,34 +515,24 @@ function ModelRow({ model, isDefault, takenIds, onSetDefault, onEdit, onDelete }
     const nextId = id.trim();
     if (!nextId) { setError('模型 ID 不能为空'); return; }
     if (nextId !== model.id && takenIds.includes(nextId)) { setError('该模型 ID 已存在'); return; }
-    onEdit({
-      id: nextId,
-      contextWindow: ctx.trim() ? Number(ctx) : undefined,
-      inputPricePerM: inputPrice.trim() ? Number(inputPrice) : undefined,
-      outputPricePerM: outputPrice.trim() ? Number(outputPrice) : undefined,
-      cacheReadPricePerM: cacheReadPrice.trim() ? Number(cacheReadPrice) : undefined,
-      cacheWritePricePerM: cacheWritePrice.trim() ? Number(cacheWritePrice) : undefined,
-    });
+    let contextWindow: number | undefined;
+    try { contextWindow = parseContextWindow(ctx); }
+    catch (error) { setError((error as Error).message); return; }
+    onEdit({ ...advanced, id: nextId, contextWindow });
     setError('');
     setEditing(false);
   }
 
-  const hasPrice = typeof model.inputPricePerM === 'number' || typeof model.outputPricePerM === 'number'
-    || typeof model.cacheReadPricePerM === 'number' || typeof model.cacheWritePricePerM === 'number';
-
   if (editing) {
     return (
       <>
-        <div className="model-row editing model-row-priced">
+        <div className="model-row editing">
           <div className="model-edit-wrapper">
             <div className="model-edit-grid-simple">
-              <input className="settings-text-field" value={id} onChange={(e) => setId(e.target.value)} placeholder="模型 ID" />
-              <input className="settings-text-field" value={ctx} onChange={(e) => setCtx(e.target.value)} placeholder="上下文 (如 128000)" />
-              <input className="settings-text-field" value={inputPrice} onChange={(e) => setInputPrice(e.target.value)} placeholder="输入 $/1M" type="number" min="0" step="0.01" />
-              <input className="settings-text-field" value={outputPrice} onChange={(e) => setOutputPrice(e.target.value)} placeholder="输出 $/1M" type="number" min="0" step="0.01" />
-              <input className="settings-text-field" value={cacheReadPrice} onChange={(e) => setCacheReadPrice(e.target.value)} placeholder="缓存读 $/1M" type="number" min="0" step="0.01" />
-              <input className="settings-text-field" value={cacheWritePrice} onChange={(e) => setCacheWritePrice(e.target.value)} placeholder="缓存写 $/1M" type="number" min="0" step="0.01" />
+              <label className="model-field"><span className="model-field-label">模型 ID</span><input className="settings-text-field" value={id} onChange={(e) => setId(e.target.value)} placeholder="模型 ID" /></label>
+              <label className="model-field"><span className="model-field-label">上下文长度（Token）</span><input className="settings-text-field" value={ctx} onChange={(e) => setCtx(e.target.value)} placeholder="上下文 (如 128000)" type="number" min="1" step="1" /></label>
             </div>
+            <AdvancedModelFields value={advanced} onChange={(patch) => setAdvanced((current) => ({ ...current, ...patch }))} />
             <div className="model-edit-actions">
               <button className="settings-icon-btn" aria-label="确认" onClick={commit} disabled={!id.trim()}><Check size={16} /></button>
               <button className="settings-icon-btn" aria-label="取消" onClick={() => { setEditing(false); resetDraft(); }}><X size={16} /></button>
@@ -443,14 +548,6 @@ function ModelRow({ model, isDefault, takenIds, onSetDefault, onEdit, onDelete }
     <div className={`model-row ${isDefault ? 'is-default' : ''}`}>
       <code className="model-row-name">{model.id}</code>
       {model.contextWindow ? <span className="model-row-badge">{formatContext(model.contextWindow)}</span> : <span />}
-      {hasPrice && (
-        <span className="model-row-badge model-price-badge">
-          {model.inputPricePerM ? `$in ${model.inputPricePerM}` : ''}
-          {model.outputPricePerM ? ` · $out ${model.outputPricePerM}` : ''}
-          {model.cacheReadPricePerM ? ` · $cr ${model.cacheReadPricePerM}` : ''}
-          {model.cacheWritePricePerM ? ` · $cw ${model.cacheWritePricePerM}` : ''}
-        </span>
-      )}
       <button
         className={`settings-icon-btn ${isDefault ? 'active' : ''}`}
         aria-label="设为默认"
@@ -470,32 +567,22 @@ function AddModelButton({ onAdd }: { onAdd: (model: CustomModel) => boolean }) {
   const [id, setId] = useState('');
   const [error, setError] = useState('');
   const [ctx, setCtx] = useState('');
-  const [inputPrice, setInputPrice] = useState('');
-  const [outputPrice, setOutputPrice] = useState('');
-  const [cacheReadPrice, setCacheReadPrice] = useState('');
-  const [cacheWritePrice, setCacheWritePrice] = useState('');
+  const [advanced, setAdvanced] = useState<CustomModel>({ id: '' });
 
   function clear() {
     setId('');
     setCtx('');
-    setInputPrice('');
-    setOutputPrice('');
-    setCacheReadPrice('');
-    setCacheWritePrice('');
+    setAdvanced({ id: '' });
     setError('');
   }
 
   function commit() {
     // A rejected add keeps the form and its values: closing it on a duplicate
     // id made the entry disappear with no explanation at all.
-    const accepted = onAdd({
-      id: id.trim(),
-      contextWindow: ctx.trim() ? Number(ctx) : undefined,
-      inputPricePerM: inputPrice.trim() ? Number(inputPrice) : undefined,
-      outputPricePerM: outputPrice.trim() ? Number(outputPrice) : undefined,
-      cacheReadPricePerM: cacheReadPrice.trim() ? Number(cacheReadPrice) : undefined,
-      cacheWritePricePerM: cacheWritePrice.trim() ? Number(cacheWritePrice) : undefined,
-    });
+    let contextWindow: number | undefined;
+    try { contextWindow = parseContextWindow(ctx); }
+    catch (error) { setError((error as Error).message); return; }
+    const accepted = onAdd({ ...advanced, id: id.trim(), contextWindow });
     if (!accepted) {
       setError(id.trim() ? '该模型 ID 已存在' : '模型 ID 不能为空');
       return;
@@ -514,16 +601,13 @@ function AddModelButton({ onAdd }: { onAdd: (model: CustomModel) => boolean }) {
 
   return (
     <>
-      <div className="model-row editing model-row-priced">
+      <div className="model-row editing">
         <div className="model-edit-wrapper">
           <div className="model-edit-grid-simple">
-            <input className="settings-text-field" autoFocus value={id} onChange={(e) => setId(e.target.value)} placeholder="模型 ID (如 gpt-4o)" onKeyDown={(e) => { if (e.key === 'Enter') commit(); }} />
-            <input className="settings-text-field" value={ctx} onChange={(e) => setCtx(e.target.value)} placeholder="上下文 (如 128000)" onKeyDown={(e) => { if (e.key === 'Enter') commit(); }} />
-            <input className="settings-text-field" value={inputPrice} onChange={(e) => setInputPrice(e.target.value)} placeholder="输入 $/1M" type="number" min="0" step="0.01" onKeyDown={(e) => { if (e.key === 'Enter') commit(); }} />
-            <input className="settings-text-field" value={outputPrice} onChange={(e) => setOutputPrice(e.target.value)} placeholder="输出 $/1M" type="number" min="0" step="0.01" onKeyDown={(e) => { if (e.key === 'Enter') commit(); }} />
-            <input className="settings-text-field" value={cacheReadPrice} onChange={(e) => setCacheReadPrice(e.target.value)} placeholder="缓存读 $/1M" type="number" min="0" step="0.01" onKeyDown={(e) => { if (e.key === 'Enter') commit(); }} />
-            <input className="settings-text-field" value={cacheWritePrice} onChange={(e) => setCacheWritePrice(e.target.value)} placeholder="缓存写 $/1M" type="number" min="0" step="0.01" onKeyDown={(e) => { if (e.key === 'Enter') commit(); }} />
+            <label className="model-field"><span className="model-field-label">模型 ID</span><input className="settings-text-field" autoFocus value={id} onChange={(e) => setId(e.target.value)} placeholder="模型 ID (如 gpt-4o)" onKeyDown={(e) => { if (e.key === 'Enter') commit(); }} /></label>
+            <label className="model-field"><span className="model-field-label">上下文长度（Token）</span><input className="settings-text-field" value={ctx} onChange={(e) => setCtx(e.target.value)} placeholder="上下文 (如 128000)" type="number" min="1" step="1" onKeyDown={(e) => { if (e.key === 'Enter') commit(); }} /></label>
           </div>
+            <AdvancedModelFields value={advanced} onChange={(patch) => setAdvanced((current) => ({ ...current, ...patch }))} />
           <div className="model-edit-actions">
             <button className="settings-icon-btn" aria-label="确认" onClick={commit} disabled={!id.trim()}><Check size={16} /></button>
             <button className="settings-icon-btn" aria-label="取消" onClick={() => { setAdding(false); clear(); }}><X size={16} /></button>

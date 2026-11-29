@@ -507,7 +507,7 @@ export const RefactorPanel: React.FC<RefactorPanelProps> = ({
           min-height: 180px;
           margin-bottom: 20px;
           padding: 24px;
-          border: 1px dashed var(--border);
+          border: 1px dashed color-mix(in srgb, var(--fg) 58%, transparent);
           border-radius: 8px;
           color: var(--fg-muted);
           text-align: center;

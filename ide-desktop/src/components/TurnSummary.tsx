@@ -1,12 +1,16 @@
 import { useEffect, useState } from 'react';
 import {
   Brain, ChevronRight, Clock, FileEdit, FileText, FolderTree, ListTree,
-  Search, Settings2, Square, SquareTerminal, Undo2, Wrench, Check, LoaderCircle, CircleAlert,
+  Search, Settings2, Square, SquareTerminal, Undo2, Wrench, Check, LoaderCircle, CircleAlert, RefreshCw,
 } from 'lucide-react';
 import type { ChatItem, ToolChatItem } from '../types';
+import type { WorkLogEntry } from '../types';
+import type { WorkStage } from '../types';
 import { ToolCard } from './ToolCard';
-import { formatWorkDuration, turnStatusLabel } from '../lib/workProgress';
+import { ToolOutput } from './ToolOutput';
+import { elapsedTurnMs, formatWorkDuration, turnStatusLabel } from '../lib/workProgress';
 import { baseName, summarizePath } from '../lib/paths';
+import { WORK_STAGE_META, WORK_STAGE_ORDER } from '../lib/workStage';
 
 // ZCode renders one quiet outline icon per tool lane (terminal / read /
 // think ...). Map our tool ids onto the same vocabulary; unknown tools get a
@@ -28,6 +32,49 @@ function formatDuration(ms?: number): string {
   if (!ms) return '';
   if (ms < 1000) return `${ms}ms`;
   return `${(ms / 1000).toFixed(1)}s`;
+}
+
+function ActivityRow({ entry }: { entry: WorkLogEntry }) {
+  const [expanded, setExpanded] = useState(false);
+  const expandable = Boolean(entry.detail || entry.data);
+  const icon = entry.type === 'error'
+    ? <CircleAlert size={14} />
+    : entry.type === 'thinking' || entry.type === 'model'
+      ? <Brain size={14} />
+      : entry.type === 'recovery'
+        ? <RefreshCw size={14} />
+      : entry.type === 'approval'
+        ? <Settings2 size={14} />
+        : <Wrench size={14} />;
+  const stateIcon = entry.phase === 'running'
+    ? <LoaderCircle size={13} className="turn-spin" />
+    : entry.phase === 'failed'
+      ? <CircleAlert size={13} />
+      : <Check size={13} />;
+  return (
+    <div className={`activity-row activity-${entry.phase} activity-type-${entry.type}`}>
+      <button
+        type="button"
+        className="activity-row-head"
+        onClick={() => expandable && setExpanded((value) => !value)}
+        disabled={!expandable}
+        aria-expanded={expandable ? expanded : undefined}
+      >
+        <span className="activity-icon">{icon}</span>
+        {entry.stage && <span className={`activity-stage activity-stage-${entry.stage}`}>{WORK_STAGE_META[entry.stage].shortLabel}</span>}
+        <span className="activity-title">{entry.title}</span>
+        {entry.durationMs != null && <span className="activity-duration">{formatDuration(entry.durationMs)}</span>}
+        <span className="activity-state">{stateIcon}</span>
+        {expandable && <ChevronRight size={12} className={`activity-caret ${expanded ? 'open' : ''}`} />}
+      </button>
+      {expanded && (
+        <div className="activity-detail">
+          {entry.detail && <pre>{entry.detail}</pre>}
+          {entry.data !== undefined && <pre>{JSON.stringify(entry.data, null, 2)}</pre>}
+        </div>
+      )}
+    </div>
+  );
 }
 
 function dirName(path: string): string {
@@ -56,9 +103,7 @@ function stepSummary(step: ToolChatItem): string {
   const cat = categorize(step.tool);
 
   if (cat === 'think') {
-    if (step.status === 'running') return '思考中…';
-    const text = (step.output || '').trim();
-    return text ? text.slice(0, 42) : '思考完成';
+    return step.status === 'running' ? '思考中…' : '思考完成';
   }
   if (cat === 'search') {
     const query = input.query ?? input.pattern ?? input.text ?? input.name ?? '';
@@ -114,11 +159,6 @@ function formatTokensCompact(tokens: number): string {
   return String(tokens);
 }
 
-// How much of the live reasoning to keep on screen. A tail — not the whole
-// trace — so a long chain-of-thought cannot push the answer off screen while
-// it is still being written.
-const THINK_PREVIEW_CHARS = 320;
-
 // Single collapsible step row — codex exec_cell/render.rs language:
 // `[•] Running|Ran <title>` with a blinking bullet while active, green/red
 // bullets on completion, dim summary, no per-category icons.
@@ -135,20 +175,14 @@ function StepRow({ step, onApprove, expandAll }: {
   }, [expandAll]);
   const summary = stepSummary(step);
   const dur = formatDuration(step.durationMs);
-  const hasDetail = step.input !== undefined || Boolean(step.output);
+  const hasDetail = step.input !== undefined || Boolean(step.output || step.screenshot);
   const lane = toolLane(step.tool ?? '');
-  // Thinking is the one step whose value IS its text: collapsing it to a
-  // fixed 「思考中…」 hid the reasoning while the model produced it, so the
-  // whole turn looked like a frozen row followed by a finished answer. Show
-  // the live tail (it grows with every delta) and let the caret pulse at the
-  // end so the stream is visibly alive.
-  const liveThinking = step.tool === 'think' && step.status === 'running' ? (step.output ?? '') : '';
-  const thinkingTail = liveThinking.length > THINK_PREVIEW_CHARS
-    ? `…${liveThinking.slice(-THINK_PREVIEW_CHARS)}`
-    : liveThinking;
+  const category = categorize(step.tool);
+  const stateLabel = step.cancelled ? '停止' : step.incomplete ? '未返回结果' : step.status === 'running' ? '运行中'
+    : step.status === 'failed' ? '失败' : category === 'read' || category === 'search' ? '已查看' : '已执行';
 
   return (
-    <div className={`step-row ${step.cancelled ? 'cancelled' : step.status} ${liveThinking ? 'streaming' : ''}`}>
+    <div className={`step-row ${step.cancelled ? 'cancelled' : step.incomplete ? 'incomplete' : step.status}`}>
       <button
         type="button"
         className="step-row-head"
@@ -159,11 +193,13 @@ function StepRow({ step, onApprove, expandAll }: {
         disabled={!hasDetail}
       >
         {/* ZCode lane row: icon + Chinese lane label + muted detail. */}
-        <lane.icon size={14} className={`step-icon ${step.status === 'running' ? 'blink' : step.status === 'failed' ? 'failed' : 'ok'}`} />
+        <lane.icon size={14} className={`step-icon ${step.cancelled || step.incomplete ? '' : step.status === 'running' ? 'blink' : step.status === 'failed' ? 'failed' : 'ok'}`} />
         <span className="step-label">{lane.label}</span>
+        {step.stage && <span className={`step-stage step-stage-${step.stage}`}>{WORK_STAGE_META[step.stage].shortLabel}</span>}
         {summary && <span className="step-summary">{summary}</span>}
-        <span className={`step-state ${step.cancelled ? 'cancelled' : step.status}`} aria-label={step.cancelled ? '已停止' : step.status === 'running' ? '运行中' : step.status === 'failed' ? '失败' : '已完成'}>
-          {step.cancelled ? <Square size={12} /> : step.status === 'running' ? <LoaderCircle size={12} className="turn-spin" /> : step.status === 'failed' ? <CircleAlert size={12} /> : <Check size={12} />}
+        <span className={`step-state ${step.cancelled ? 'cancelled' : step.incomplete ? 'incomplete' : step.status}`} aria-label={stateLabel}>
+          {step.cancelled ? <Square size={12} /> : step.incomplete ? <CircleAlert size={12} /> : step.status === 'running' ? <LoaderCircle size={12} className="turn-spin" /> : step.status === 'failed' ? <CircleAlert size={12} /> : <Check size={12} />}
+          {stateLabel}
         </span>
         {dur && step.status !== 'running' && <span className="step-dur">{dur}</span>}
         {(step.added || step.removed) && step.status !== 'running' && (
@@ -176,13 +212,9 @@ function StepRow({ step, onApprove, expandAll }: {
           <ChevronRight size={12} className={`step-caret ${expanded ? 'open' : ''}`} />
         )}
       </button>
-      {liveThinking && (
-        <div className="think-live" aria-live="polite">
-          <span className="think-live-body">
-            <span className="think-live-text">{thinkingTail}</span>
-            <span className="think-live-caret" aria-hidden="true" />
-          </span>
-        </div>
+      {!expanded && category !== 'think' && step.output && <ToolOutput text={step.output} compact />}
+      {!expanded && category !== 'think' && !step.output && step.status === 'running' && !step.cancelled && (
+        <div className="step-output-pending">└ 正在运行，等待输出…</div>
       )}
       {expanded && (
         <div className="step-detail">
@@ -193,30 +225,42 @@ function StepRow({ step, onApprove, expandAll }: {
   );
 }
 
-export function TurnSummary({ item, onApprove, onUndo, now, onOpenFile, expandAll }: {
+export function TurnSummary({ item, onApprove, onUndo, now, onOpenFile, expandAll, activity = [] }: {
   item: Extract<ChatItem, { kind: 'turn' }>;
   onApprove: (requestId: string, decision: 'allow_once' | 'allow_session' | 'deny') => void;
   onUndo: (turnId: string) => void;
   now: number;
   onOpenFile?: (path: string) => void;
   expandAll?: boolean;
+  activity?: WorkLogEntry[];
 }) {
   const running = item.endedAt === undefined;
   const [collapsed, setCollapsed] = useState(false);
   const [filesOpen, setFilesOpen] = useState(false);
-  const elapsed = formatWorkDuration((item.endedAt ?? now) - item.startedAt);
+  const elapsed = formatWorkDuration(elapsedTurnMs(item, now));
   const statusLabel = turnStatusLabel(item.steps, running, item.cancelled);
   const failed = !running && !item.cancelled && item.steps.some((step) => step.status === 'failed');
   const files = item.files ?? [];
   const hasFiles = files.length > 0;
+  const activityItems = activity
+    .filter((entry) => entry.type === 'approval' || (entry.type !== 'tool' && entry.type !== 'model' && entry.type !== 'thinking' && !entry.title.includes('上下文')))
+    .map((entry) => ({ kind: 'activity' as const, ts: entry.ts, entry }));
+  const stepItems = item.steps.map((step, index) => ({ kind: 'step' as const, ts: step.startedAt ?? item.startedAt + index, step }));
+  const timeline = [...activityItems, ...stepItems].sort((left, right) => left.ts - right.ts);
   const hasSteps = item.steps.length > 0;
+  const hasTimeline = timeline.length > 0;
+  const hasWork = hasSteps || hasTimeline;
   const undoable = files.some((f) => f.checkpointIds.length > 0);
   const undoState = item.undo ?? 'idle';
+  const stages = [...new Set([
+    ...activity.flatMap((entry) => entry.stage ? [entry.stage] : []),
+    ...item.steps.flatMap((step) => step.stage ? [step.stage] : []),
+  ])].sort((left, right) => WORK_STAGE_ORDER.indexOf(left as WorkStage) - WORK_STAGE_ORDER.indexOf(right as WorkStage)) as WorkStage[];
 
   return (
     <section className={`turn-summary ${item.cancelled ? 'cancelled' : running ? 'running' : failed ? 'failed' : 'done'}`} aria-label="执行记录">
-      <button type="button" className="turn-head" onClick={() => setCollapsed((value) => !value)} disabled={!hasSteps}
-        aria-expanded={hasSteps ? !collapsed : undefined} aria-label={hasSteps ? (collapsed ? '展开步骤' : '折叠步骤') : statusLabel}>
+      <button type="button" className="turn-head" onClick={() => setCollapsed((value) => !value)} disabled={!hasWork}
+        aria-expanded={hasWork ? !collapsed : undefined} aria-label={hasWork ? (collapsed ? '展开执行流程' : '折叠执行流程') : statusLabel}>
         {item.cancelled ? <Square size={14} /> : running ? <LoaderCircle size={14} className="turn-spin" /> : failed ? <CircleAlert size={14} /> : <Check size={14} />}
         <span className="turn-state-label">{statusLabel}</span>
         {/* A restored turn has no recorded duration — its timestamps are only
@@ -227,18 +271,30 @@ export function TurnSummary({ item, onApprove, onUndo, now, onOpenFile, expandAl
             <Clock size={12} />{elapsed}
           </span>
         )}
-        {hasSteps && <ChevronRight className={`turn-caret ${!collapsed ? 'open' : ''}`} size={14} />}
+        {hasWork && <ChevronRight className={`turn-caret ${!collapsed ? 'open' : ''}`} size={14} />}
       </button>
+      {stages.length > 0 && (
+        <div className="turn-stage-strip" aria-label="任务流程阶段">
+          <span className="turn-stage-caption">流程</span>
+          {stages.map((stage, index) => (
+            <span key={stage} className={`turn-stage turn-stage-${stage}`} title={WORK_STAGE_META[stage].description}>
+              {index > 0 && <span className="turn-stage-arrow" aria-hidden="true">›</span>}
+              <span className="turn-stage-dot" aria-hidden="true" />
+              {WORK_STAGE_META[stage].shortLabel}
+            </span>
+          ))}
+        </div>
+      )}
       {/* Step list — default expanded, collapsible. A running turn with no
           steps yet still shows a "thinking" placeholder so the row is never
           an empty dead zone; a finished zero-step turn (transient, endTurn
           drops these) renders nothing and the header is not a toggle. */}
-      {!collapsed && (hasSteps || running) && (
+      {!collapsed && (hasWork || running) && (
         <div className="turn-steps-inline">
-          {hasSteps
-            ? item.steps.map((step) => (
-                <StepRow key={step.id} step={step} onApprove={onApprove} expandAll={expandAll} />
-              ))
+          {hasWork
+            ? timeline.map((entry) => entry.kind === 'activity'
+              ? <ActivityRow key={entry.entry.id} entry={entry.entry} />
+              : <StepRow key={entry.step.id} step={entry.step} onApprove={onApprove} expandAll={expandAll} />)
             : (
               <div className="step-row running">
                 <Brain size={14} className="step-icon blink" />
@@ -257,7 +313,7 @@ export function TurnSummary({ item, onApprove, onUndo, now, onOpenFile, expandAl
         ) : null}
 
       {/* Changed-files bar */}
-      {hasFiles && !running && (
+      {hasFiles && (
         <div className={`turn-changes-bar ${undoState === 'undone' ? 'undone' : ''}`}>
           <button className="turn-changes-head" onClick={() => setFilesOpen((v) => !v)} aria-expanded={filesOpen}>
             <ChevronRight className={`turn-caret ${filesOpen ? 'open' : ''}`} size={14} />

@@ -50,3 +50,25 @@ test('host service routes native background screenshots to the native service', 
   assert.equal(calls[0].tool, 'background_native_window_screenshot');
   assert.deepEqual(calls[0].input, { window: 'Notepad' });
 });
+
+test('native failures are normalized to the strict host-tool result contract', async () => {
+  const instance = bridge();
+  serveHostToolRequests(instance, {
+    backgroundNative: {
+      async execute() { return { ok: false, output: '', error: '截图助手启动失败' }; },
+    },
+    backgroundBrowser: undefined,
+    backgroundApp: undefined,
+    workspaceRoot: () => 'C:/workspace',
+    sessionOf: () => 'native-announced',
+  });
+
+  const reply = await instance.ask({
+    type: 'host_tool_request',
+    requestId: 'native-failure',
+    tool: 'background_native_window_screenshot',
+    input: { window: 'Notepad' },
+  });
+
+  assert.deepEqual(reply.result, { ok: false, output: '截图助手启动失败' });
+});

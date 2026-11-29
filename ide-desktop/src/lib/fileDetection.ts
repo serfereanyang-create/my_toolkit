@@ -28,7 +28,7 @@ export const MAX_FILE_SIZE = 50 * 1024 * 1024; // 50MB
 
 const IMAGE_EXTS = ['.jpg', '.jpeg', '.png', '.gif', '.webp', '.svg', '.bmp', '.ico'];
 const DOCUMENT_EXTS = ['.pdf', '.doc', '.docx', '.txt', '.md', '.rtf', '.odt'];
-const CODE_EXTS = ['.js', '.ts', '.jsx', '.tsx', '.py', '.java', '.cpp', '.c', '.go', '.rs', '.rb', '.php', '.html', '.css', '.json', '.xml', '.yaml', '.yml'];
+const CODE_EXTS = ['.js', '.ts', '.jsx', '.tsx', '.py', '.java', '.cpp', '.c', '.go', '.rs', '.rb', '.php', '.html', '.htm', '.css', '.json', '.xml', '.yaml', '.yml'];
 const DATA_EXTS = ['.csv', '.tsv', '.jsonl', '.parquet', '.db', '.sqlite'];
 const ARCHIVE_EXTS = ['.zip', '.tar', '.gz', '.7z', '.rar'];
 

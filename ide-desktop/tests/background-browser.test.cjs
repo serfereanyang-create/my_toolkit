@@ -8,9 +8,6 @@ const path = require('node:path');
 const {
   createBackgroundBrowserService,
   buildInspectScript,
-  buildClickScript,
-  buildFillScript,
-  buildKeyScript,
   buildLinksScript,
   sanitizeDownloadName,
 } = require('../electron/background-browser.cjs');
@@ -179,33 +176,11 @@ test('an error is reported as output, never thrown across the bridge', async () 
   }
 });
 
-test('page-side scripts embed caller strings as JSON, never as code', () => {
-  // A selector that would break out of a naive quoted interpolation.
-  const hostile = "'; require('child_process').execSync('calc'); //";
-  const scripts = [
-    buildClickScript(hostile, 'left', false),
-    buildFillScript(hostile, hostile),
-    buildKeyScript('Enter', hostile),
-  ];
-  for (const script of scripts) {
-    // The value appears JSON-encoded, so its quotes are escaped rather than
-    // terminating the string literal.
-    assert.ok(script.includes(JSON.stringify(hostile)), 'selector must be JSON-encoded');
-    assert.ok(!script.includes(`'${hostile}'`), 'selector must not be raw-quoted');
-  }
-});
-
 test('the inspect script clamps its element limit to a safe integer', () => {
   assert.ok(buildInspectScript(5).includes('const limit = 5;'));
   // A non-integer falls back to the default rather than being interpolated.
   assert.ok(!buildInspectScript(Number.NaN).includes('NaN'));
   assert.ok(!buildInspectScript('999').includes('999;'));
-});
-
-test('the key script only describes a DOM event, never a native shortcut', () => {
-  const script = buildKeyScript('Control+A', '#field');
-  assert.ok(script.includes('KeyboardEvent'));
-  assert.ok(!/sendInputEvent|robotjs|child_process/.test(script));
 });
 
 /*

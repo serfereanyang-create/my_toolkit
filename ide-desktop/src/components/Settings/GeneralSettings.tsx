@@ -1,6 +1,6 @@
 import { Volume2 } from 'lucide-react';
 import { Toggle, Segmented, SelectPill, SettingsCard, SettingRow } from './controls';
-import { prefBool, prefNum, prefStr, type Prefs, type SavePref } from './prefs';
+import { normalizeInterfaceLanguage, prefBool, prefNum, prefStr, type Prefs, type SavePref } from './prefs';
 import { playCue } from '../../lib/notifySounds';
 import type { ApprovalMode, DelegationLevel } from '../../types';
 
@@ -12,8 +12,9 @@ import type { ApprovalMode, DelegationLevel } from '../../types';
  *    只在主进程里自动回答审批、从不传给 CLI，会和审批模式互相矛盾。
  *  - 确认弹窗：gen.approvalModal 控制 ApprovalModal 是否弹出（App.tsx）。
  *  - 提示音：gen.sounds / gen.soundVolume 由 App.tsx 的 notifySounds 消费。
- *  - 发送快捷键 / 上下文用量 / 插件 / 底部面板：App/Composer 读取对应 pref。
+ *  - 发送快捷键 / 上下文用量 / 插件：App/Composer 读取对应 pref。
  *  - 通知：main.cjs 的 notifyKeyState 读取 gen.turnNotify / gen.permissionNotify。
+ *  - 任务执行方式：taskExecutionMode 由 main.cjs 转成 CLI --confirm-plan。
  *没有后端支撑的开关一律不展示（诚实 UI）：不再有"只存不用"的假控件。
  */
 export function GeneralSettings({ prefs, savePref, approval, onApprovalChange }: {
@@ -23,15 +24,15 @@ export function GeneralSettings({ prefs, savePref, approval, onApprovalChange }:
   onApprovalChange: (next: ApprovalMode) => void;
 }) {
   // 常规
-  const language = prefStr(prefs, 'gen.language', 'auto');
-  const bottomPanel = prefBool(prefs, 'gen.bottomPanel', true);
+  const language = normalizeInterfaceLanguage(prefStr(prefs, 'gen.language', 'auto'));
+  const responseLanguage = normalizeInterfaceLanguage(prefStr(prefs, 'gen.responseLanguage', prefStr(prefs, 'gen.language', 'auto')));
   const plugins = prefBool(prefs, 'gen.plugins', true);
   const storedTimeout = prefNum(prefs, 'requestTimeoutMs', 300_000);
   const requestTimeoutMs = Number.isSafeInteger(storedTimeout) && storedTimeout > 0 && storedTimeout <= 2_147_483_647 ? storedTimeout : 300_000;
   const timeoutOptions = [5, 15, 30, 60].map(minutes => ({ value: String(minutes * 60_000), label: `${minutes} 分钟` }));
   if (!timeoutOptions.some(option => Number(option.value) === requestTimeoutMs)) timeoutOptions.push({ value: String(requestTimeoutMs), label: `${Math.round(requestTimeoutMs / 1000)} 秒（自定义）` });
   const setLanguage = (v: string) => savePref({ 'gen.language': v });
-  const setBottomPanel = (v: boolean) => savePref({ 'gen.bottomPanel': v });
+  const setResponseLanguage = (v: string) => savePref({ 'gen.responseLanguage': normalizeInterfaceLanguage(v) });
   const setPlugins = (v: boolean) => savePref({ 'gen.plugins': v });
 
   // 编辑器
@@ -61,6 +62,12 @@ export function GeneralSettings({ prefs, savePref, approval, onApprovalChange }:
   // 里明确要求把改文件/提交的工作留给主智能体走审批，只把调研派出去。
   const delegation = prefStr(prefs, 'delegation', 'eager') as DelegationLevel;
   const setDelegation = (v: DelegationLevel) => savePref({ delegation: v });
+
+  // 复杂任务的计划是否自动确认。默认先展示计划，避免设置文件缺少该键时
+  // 意外扩大执行范围；选择“自动执行”会让主进程在下一次桥接进程启动时
+  // 传入 --confirm-plan。
+  const taskExecutionMode = prefStr(prefs, 'taskExecutionMode', 'plan') as 'auto' | 'plan';
+  const setTaskExecutionMode = (v: 'auto' | 'plan') => savePref({ taskExecutionMode: v });
 
   // 提示音（App.tsx notifySounds 消费；音量 0 = 静音）
   const sounds = prefBool(prefs, 'gen.sounds', true);
@@ -97,6 +104,14 @@ export function GeneralSettings({ prefs, savePref, approval, onApprovalChange }:
             { value: 'off', label: '关闭' },
           ]} />}
         />
+        <SettingRow
+          title="任务执行方式"
+          description="复杂任务先展示计划；选择自动执行后，计划生成会直接进入执行阶段。"
+          control={<Segmented value={taskExecutionMode} onChange={setTaskExecutionMode} options={[
+            { value: 'plan', label: '先确认计划' },
+            { value: 'auto', label: '自动执行' },
+          ]} />}
+        />
       </SettingsCard>
 
       <SettingsCard heading="常规">
@@ -107,7 +122,7 @@ export function GeneralSettings({ prefs, savePref, approval, onApprovalChange }:
         />
         <SettingRow
           title="语言"
-          description="应用 UI 语言（影响界面字体与语言标记）"
+          description="应用界面语言偏好（影响字体与语言标记）"
           control={<SelectPill value={language} onChange={setLanguage} options={[
             { value: 'auto', label: '自动检测' },
             { value: 'zh', label: '简体中文' },
@@ -115,9 +130,13 @@ export function GeneralSettings({ prefs, savePref, approval, onApprovalChange }:
           ]} />}
         />
         <SettingRow
-          title="底部面板"
-          description="在应用标题栏中显示底部面板控件"
-          control={<Toggle checked={bottomPanel} onChange={setBottomPanel} label="底部面板" />}
+          title="助手回答语言"
+          description="将偏好写入当前工作区的助手指令；保存后下一轮对话使用新语言。"
+          control={<SelectPill value={responseLanguage} onChange={setResponseLanguage} options={[
+            { value: 'auto', label: '跟随对话' },
+            { value: 'zh', label: '简体中文' },
+            { value: 'en', label: 'English' },
+          ]} />}
         />
         <SettingRow
           title="插件"

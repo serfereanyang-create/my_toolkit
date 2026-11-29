@@ -1,3 +1,5 @@
+import { isHiddenAgentError } from './runtimeDiagnostics';
+
 /*
  * notifySounds — WebAudio notification cues for key task states.
  *
@@ -49,7 +51,6 @@ function ensureContext(): AudioContext | null {
     return null;
   }
 }
-
 /**
  * Clamp an untrusted stored preference into 0..1. Anything non-numeric or
  * out of range falls back to the default 0.5 (sounds on, moderate).
@@ -96,7 +97,6 @@ export function playCue(cue: Cue, volume: number): void {
     // Audio subsystem hiccup — notifications are best-effort by design.
   }
 }
-
 /** Test-only hook to reset the repeat guard between rapid plays. */
 export function _resetCueGuardForTests(): void {
   lastCueAt = {};
@@ -118,18 +118,18 @@ export function soundVolume(prefs: Record<string, unknown> | undefined | null): 
  * `error`, not `done`: the CLI reports this via turn_done.status, and playing
  * the success chime on a failed turn tells the user the opposite of the truth.
  */
-export function cueForEvent(event: { type?: unknown; autoDecision?: unknown; status?: unknown; producedActivity?: unknown }): Cue | null {
+export function cueForEvent(event: { type?: unknown; autoDecision?: unknown; status?: unknown; producedActivity?: unknown; reason?: unknown; message?: unknown; suppressUserError?: unknown; userVisible?: unknown }): Cue | null {
   switch (event.type) {
     case 'approval_needed':
       return event.autoDecision === 'allow_once' || event.autoDecision === 'deny' ? null : 'approval';
     case 'turn_done':
       if (event.status === 'cancelled') return null;
-      if (event.status === 'error') return 'error';
+      if (event.status === 'error') return isHiddenAgentError({ ...event, message: event.reason }) ? null : 'error';
       // No chime for a turn that ran no tools: the success cue would announce
       // work that did not happen.
       return event.producedActivity === false ? null : 'done';
     case 'error':
-      return 'error';
+      return isHiddenAgentError(event) ? null : 'error';
     default:
       return null;
   }

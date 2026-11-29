@@ -6,6 +6,7 @@ const { spawn } = require('node:child_process');
 const { assertInsideRoot, resolveWorkspacePath } = require('./preview-policy.cjs');
 const { createBackgroundProcessJob } = require('./background-process-job.cjs');
 const { parseKeyChord } = require('./background-input.cjs');
+const { renameWithRetry } = require('./atomic-file.cjs');
 
 const TOOLS = new Set(['open', 'windows', 'inspect', 'click', 'fill', 'type', 'key', 'screenshot', 'close'].map(name => `background_app_${name}`));
 const TIMEOUT_MS = 30_000;
@@ -148,15 +149,15 @@ class BackgroundAppService {
     finally { signal?.removeEventListener('abort', abort); }
   }
 
-  request(instance, operation, input) {
+  request(instance, operation, input, { terminateOnTimeout = true, timeoutMs = this.timeoutMs } = {}) {
     if (instance.closed || !instance.child.connected) return Promise.reject(new Error('后台应用已断开。'));
     const id = String(++instance.sequence);
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         instance.pending.delete(id);
-        reject(new Error('后台应用操作超时，已结束该后台进程。'));
-        void this.stop(instance);
-      }, this.timeoutMs);
+        reject(new Error(terminateOnTimeout ? '后台应用操作超时，已结束该后台进程。' : '后台应用画面刷新超时，应用保持运行。'));
+        if (terminateOnTimeout) void this.stop(instance);
+      }, timeoutMs);
       instance.pending.set(id, { resolve, reject, timer });
       instance.child.send({ id, operation, input }, error => {
         if (!error) return;
@@ -207,23 +208,55 @@ class BackgroundAppService {
         try {
         const result = await this.request(instance, operation, input);
         signal?.throwIfAborted();
-        if (operation !== 'screenshot') return { ok: true, output: JSON.stringify(result), data: { ...result, appId: input.appId, hidden: true } };
-        if (typeof result.png !== 'string' || result.png.length > 64 * 1024 * 1024) throw new Error('截图数据无效或过大。');
-        const png = Buffer.from(result.png, 'base64');
-        if (png.length < 24 || !png.subarray(0, 8).equals(Buffer.from('89504e470d0a1a0a', 'hex'))) throw new Error('后台应用未返回有效 PNG。');
-        const directory = await storageDirectory(root, ['.aicode', 'screenshots']);
-        const name = `app-${crypto.randomUUID()}.png`;
-        signal?.throwIfAborted();
-        await fs.writeFile(path.join(directory, name), png, { flag: 'wx' });
-        const relative = `.aicode/screenshots/${name}`;
-        const { png: _png, ...metadata } = result;
-        return { ok: true, output: `已截取后台应用真实画面（${result.width}×${result.height}）：${relative}`, data: { ...metadata, appId: input.appId, hidden: true, computerImage: { mediaType: 'image/png', data: result.png, path: relative } } };
+        if (operation === 'screenshot') {
+          const computerImage = await this.persistScreenshot(root, result, signal);
+          const { png: _png, ...metadata } = result;
+          return { ok: true, output: `已截取后台应用真实画面（${result.width}×${result.height}）：${computerImage.path}`, data: { ...metadata, appId: input.appId, hidden: true, computerImage } };
+        }
+        const base = { ...result, appId: input.appId, hidden: true };
+        if (['click', 'fill', 'type', 'key'].includes(operation)) {
+          try {
+            const windowId = result.windowId ?? input.windowId;
+            const screenshot = await this.request(instance, 'screenshot', { appId: input.appId, ...(windowId === undefined ? {} : { windowId }) }, { terminateOnTimeout: false, timeoutMs: Math.min(this.timeoutMs, 7000) });
+            signal?.throwIfAborted();
+            if (instance.closed || this.disposed || generation !== this.generation || sessionGeneration !== this.sessionGenerations.get(sessionId)) throw new Error('后台应用操作已取消。');
+            const computerImage = await this.persistScreenshot(root, screenshot, signal, { appId: input.appId, windowId: screenshot.windowId });
+            const { png: _png, ...metadata } = screenshot;
+            return { ok: true, output: JSON.stringify(result), data: { ...base, ...metadata, computerImage } };
+          } catch (error) {
+            signal?.throwIfAborted();
+            if (instance.closed || this.disposed || generation !== this.generation || sessionGeneration !== this.sessionGenerations.get(sessionId)) throw error;
+            return { ok: true, output: JSON.stringify({ ...result, screenshotError: error.message }), data: { ...base, screenshotError: error.message } };
+          }
+        }
+        return { ok: true, output: JSON.stringify(result), data: base };
         } finally { signal?.removeEventListener('abort', abort); }
       };
       const result = instance.queue.then(perform);
       instance.queue = result.catch(() => {});
       return await result;
     } catch (error) { return { ok: false, output: `后台应用：${error.message}` }; }
+  }
+
+  async persistScreenshot(root, result, signal, target) {
+    signal?.throwIfAborted();
+    if (typeof result?.png !== 'string' || result.png.length > 64 * 1024 * 1024) throw new Error('截图数据无效或过大。');
+    const png = Buffer.from(result.png, 'base64');
+    if (png.length < 24 || !png.subarray(0, 8).equals(Buffer.from('89504e470d0a1a0a', 'hex'))) throw new Error('后台应用未返回有效 PNG。');
+    if (target && (!/^[a-f0-9-]{36}$/.test(target.appId) || !Number.isSafeInteger(target.windowId) || target.windowId < 1)) throw new Error('后台应用截图窗口编号无效。');
+    const directory = await storageDirectory(root, ['.aicode', 'screenshots']);
+    const name = target ? `app-view-${target.appId}-${target.windowId}.png` : `app-${crypto.randomUUID()}.png`;
+    signal?.throwIfAborted();
+    if (target) {
+      const temporary = path.join(directory, `${name}.${crypto.randomUUID()}.tmp`);
+      try {
+        await fs.writeFile(temporary, png, { flag: 'wx' });
+        signal?.throwIfAborted();
+        await renameWithRetry(temporary, path.join(directory, name));
+      } finally { await fs.rm(temporary, { force: true }); }
+    } else await fs.writeFile(path.join(directory, name), png, { flag: 'wx' });
+    signal?.throwIfAborted();
+    return { mediaType: 'image/png', data: result.png, path: `.aicode/screenshots/${name}` };
   }
 
   async closeSession(sessionId) { this.sessionGenerations.set(sessionId, (this.sessionGenerations.get(sessionId) ?? 0) + 1); await Promise.all([...this.apps.values()].filter(instance => instance.sessionId === sessionId).map(instance => this.stop(instance))); }

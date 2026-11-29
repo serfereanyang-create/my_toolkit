@@ -6,6 +6,7 @@
 const path = require('node:path');
 const fs = require('node:fs/promises');
 const crypto = require('node:crypto');
+const { getMediaPreviewFormat } = require('./media-preview.cjs');
 
 // Mapping from preview kind → file extensions (lowercase, no leading dot)
 //
@@ -36,6 +37,8 @@ const BLOCKED_NAMES = new Set(['.env', '.env.local', '.env.production', '.env.de
   '.env.staging', '.netrc', 'id_rsa', 'id_ed25519', 'credentials']);
 
 function kindForPath(filePath) {
+  const media = getMediaPreviewFormat(filePath);
+  if (media) return media.kind;
   const ext = path.extname(filePath).toLowerCase().replace(/^\./, '');
   return EXT_TO_KIND[ext] || 'text';
 }

@@ -65,8 +65,8 @@ type Site = { file: string; line: number };
 function mainRegistrations(): { literal: Map<string, Site>; dynamic: Site[] } {
   const literal = new Map<string, Site>();
   const dynamic: Site[] = [];
-  const callRe = /ipcMain\.(handle|handleOnce|on|removeHandler)\s*\(/g;
-  const literalRe = /^ipcMain\.(handle|handleOnce|on|removeHandler)\s*\(\s*'([^']+)'/;
+  const callRe = /ipcMain\.(handle|handleOnce|on)\s*\(/g;
+  const literalRe = /^ipcMain\.(handle|handleOnce|on)\s*\(\s*'([^']+)'/;
 
   for (const file of walk(ELECTRON, (name) => name.endsWith('.cjs'))) {
     const text = readFileSync(file, 'utf8');
@@ -107,34 +107,48 @@ function mainSenders(): Set<string> {
 
 // ── preload bridge ──────────────────────────────────────────────────────────
 
-type Leaf = { path: string; channel: string; kind: 'invoke' | 'on'; line: number };
+type Leaf = { path: string; channel: string; kind: 'invoke' | 'sendSync' | 'on'; line: number };
 
 /**
  * Parse the object literal handed to `contextBridge.exposeInMainWorld`:
- * namespace keys sit at two-space indentation, leaf keys at four. A leaf is
- * either a one-line `invoke('<channel>')` or (for event subscriptions) a
- * callback whose body calls `ipcRenderer.on('<channel>', …)` on a later line,
- * so the parser tracks the current leaf across lines. The caller asserts every
- * `ipcRenderer.invoke(`/`.on(` call produced a leaf, so a formatting change can
- * only make this test louder, never silently pass.
+ * namespaces may be nested, and a leaf may be either a one-line
+ * `invoke('<channel>')`, `sendSync('<channel>')`, or an event callback whose
+ * body calls `ipcRenderer.on('<channel>', …)` on a later line. The parser
+ * follows object indentation and keeps the current leaf while its callback
+ * body is read, so nested bridge groups cannot collapse several calls into one
+ * leaf.
  */
 function bridgeLeaves(): Leaf[] {
   const file = join(ELECTRON, 'preload.cjs');
   const text = readFileSync(file, 'utf8');
   const leaves: Leaf[] = [];
-  let namespace = '';
+  const namespaceStack: Array<{ indent: number; path: string }> = [];
   let current: Leaf | null = null;
 
   text.split('\n').forEach((line, index) => {
-    const ns = /^ {2}([A-Za-z_$][\w$]*)\s*:\s*\{\s*$/.exec(line);
+    const indent = line.match(/^ */)?.[0].length ?? 0;
+    const ns = /^\s*([A-Za-z_$][\w$]*)\s*:\s*\{\s*$/.exec(line);
     if (ns) {
-      namespace = ns[1];
+      while (namespaceStack.at(-1) && namespaceStack.at(-1)!.indent >= indent) namespaceStack.pop();
+      const parent = namespaceStack.at(-1)?.path;
+      namespaceStack.push({ indent, path: parent ? `${parent}.${ns[1]}` : ns[1] });
       current = null;
       return;
     }
-    const leafKey = /^ {4}([A-Za-z_$][\w$]*)\s*:/.exec(line);
+    // `bootAppearance` is the one root-level synchronous bridge leaf. Other
+    // root properties such as `version` are metadata, not IPC calls.
+    const rootCall = !namespaceStack.length
+      ? /^\s{2}([A-Za-z_$][\w$]*)\s*:.*ipcRenderer\.(invoke|sendSync|on)\(\s*'([^']+)'/.exec(line)
+      : null;
+    if (rootCall) {
+      current = { path: rootCall[1], channel: rootCall[3], kind: rootCall[2] as Leaf['kind'], line: index + 1 };
+      leaves.push(current);
+    }
+    const leafKey = namespaceStack.length ? /^\s+([A-Za-z_$][\w$]*)\s*:/.exec(line) : null;
     if (leafKey) {
-      if (!namespace) throw new Error(`preload.cjs:${index + 1}: leaf outside a namespace: ${line.trim()}`);
+      while (namespaceStack.at(-1) && namespaceStack.at(-1)!.indent >= indent) namespaceStack.pop();
+      const namespace = namespaceStack.at(-1)?.path;
+      if (!namespace) return;
       current = { path: `${namespace}.${leafKey[1]}`, channel: '', kind: 'invoke', line: index + 1 };
       leaves.push(current);
     }
@@ -149,9 +163,13 @@ function bridgeLeaves(): Leaf[] {
   if (unparsed.length) throw new Error(`preload.cjs leaves with no ipcRenderer call: ${unparsed.join(', ')}`);
 
   const invokeCalls = (text.match(/ipcRenderer\.invoke\(/g) ?? []).length;
+  const syncCalls = (text.match(/ipcRenderer\.sendSync\(/g) ?? []).length;
   const onCalls = (text.match(/ipcRenderer\.on\(/g) ?? []).length;
   if (leaves.filter((leaf) => leaf.kind === 'invoke').length !== invokeCalls) {
     throw new Error('every ipcRenderer.invoke(...) in preload.cjs must be a parsed bridge leaf');
+  }
+  if (leaves.filter((leaf) => leaf.kind === 'sendSync').length !== syncCalls) {
+    throw new Error('every ipcRenderer.sendSync(...) in preload.cjs must be a parsed bridge leaf');
   }
   if (leaves.filter((leaf) => leaf.kind === 'on').length !== onCalls) {
     throw new Error('every ipcRenderer.on(...) in preload.cjs must be a parsed bridge leaf');
@@ -161,7 +179,7 @@ function bridgeLeaves(): Leaf[] {
 
 // ── renderer ────────────────────────────────────────────────────────────────
 
-const CALL_RE = /\b(?:desktop|zcodeDesktop|window\s*\.\s*zcodeDesktop)\s*\??\.\s*([A-Za-z_$][\w$]*)\s*\??\.\s*([A-Za-z_$][\w$]*)\b/g;
+const CALL_RE = /\b(?:desktop|zcodeDesktop|window\s*\.\s*zcodeDesktop)\s*\??\.\s*((?:[A-Za-z_$][\w$]*\s*\??\.)*[A-Za-z_$][\w$]*)\s*\??\s*\(/g;
 
 function rendererFiles(): string[] {
   return walk(SRC, (name) => /\.(ts|tsx)$/.test(name) && !/\.(test|spec)\.(ts|tsx)$/.test(name));
@@ -177,7 +195,7 @@ function rendererUsage(): Map<string, string[]> {
       let match: RegExpExecArray | null;
       CALL_RE.lastIndex = 0;
       while ((match = CALL_RE.exec(line)) !== null) {
-        const key = `${match[1]}.${match[2]}`;
+        const key = match[1].replace(/\s+/g, '');
         const sites = usage.get(key) ?? [];
         sites.push(`${rel(file)}:${index + 1}`);
         usage.set(key, sites);
@@ -190,6 +208,7 @@ function rendererUsage(): Map<string, string[]> {
 const main = mainRegistrations();
 const leaves = bridgeLeaves();
 const invokeLeaves = leaves.filter((leaf) => leaf.kind === 'invoke');
+const syncLeaves = leaves.filter((leaf) => leaf.kind === 'sendSync');
 const eventLeaves = leaves.filter((leaf) => leaf.kind === 'on');
 const usage = rendererUsage();
 
@@ -198,14 +217,15 @@ const usage = rendererUsage();
 describe('IPC channel surface', () => {
   it('registers every handler with a literal channel name', () => {
     expect(main.dynamic).toEqual([]);
-    expect(main.literal.size).toBe(203);
+    expect(main.literal.size).toBe(242);
   });
 
   it('exposes exactly as many bridge leaves as there are handlers', () => {
-    expect(invokeLeaves).toHaveLength(203);
-    expect(eventLeaves).toHaveLength(7);
+    expect(invokeLeaves).toHaveLength(241);
+    expect(syncLeaves).toHaveLength(1);
+    expect(eventLeaves).toHaveLength(11);
 
-    const bridgeChannels = new Set(invokeLeaves.map((leaf) => leaf.channel));
+    const bridgeChannels = new Set([...invokeLeaves, ...syncLeaves].map((leaf) => leaf.channel));
     const missInMain = [...bridgeChannels].filter((channel) => !main.literal.has(channel)).sort();
     const missInBridge = [...main.literal.keys()].filter((channel) => !bridgeChannels.has(channel)).sort();
 
@@ -220,23 +240,31 @@ describe('IPC channel surface', () => {
     expect(sent).toEqual(bridgeEvents);
     expect(bridgeEvents).toEqual([
       'agent.event',
+      'agent.notificationClick',
       'automation.changed',
       'editor.fileChanged',
+      'preview.liveFrame',
       'preview.log',
+      'preview.presentation',
       'preview.state',
       'sidechat.event',
       'terminal.event',
+      'window.menuAction',
     ]);
     // Every event subscription is a `*Event`/`on*` leaf the renderer actually
     // subscribes to (the renderer uses the bridge callbacks, not raw channels).
     expect(eventLeaves.map((leaf) => leaf.path).sort()).toEqual([
       'agent.onEvent',
+      'agent.onNotificationClick',
       'automation.onChanged',
       'editor.onFileChanged',
+      'preview.onLiveFrame',
       'preview.onLog',
+      'preview.onPresentation',
       'preview.onState',
       'sideChat.onEvent',
       'terminal.onEvent',
+      'windowMenu.onAction',
     ]);
   });
 });
@@ -245,7 +273,7 @@ describe('IPC channel surface', () => {
 
 describe('IPC channel naming', () => {
   it('uses one style: lowerCamel namespace . lowerCamel action', () => {
-    const shape = /^[a-z][A-Za-z0-9]*\.[a-z][A-Za-z0-9]*$/;
+    const shape = /^[a-z][A-Za-z0-9]*(?:\.[a-z][A-Za-z0-9]*)+$/;
     const offenders = [...main.literal.keys()].filter((channel) => !shape.test(channel));
     expect(offenders).toEqual([]);
 
@@ -294,17 +322,22 @@ describe('IPC channel naming', () => {
       'sideChat.cancel -> sidechat.cancel',
       'sideChat.prompt -> sidechat.prompt',
       'sideChat.reset -> sidechat.reset',
+      'windowMenu.open -> window.menu',
     ].sort());
 
     const eventDrift = eventLeaves.map((leaf) => `${leaf.path} -> ${leaf.channel}`).sort();
     expect(eventDrift).toEqual([
       'agent.onEvent -> agent.event',
+      'agent.onNotificationClick -> agent.notificationClick',
       'automation.onChanged -> automation.changed',
       'editor.onFileChanged -> editor.fileChanged',
+      'preview.onLiveFrame -> preview.liveFrame',
       'preview.onLog -> preview.log',
+      'preview.onPresentation -> preview.presentation',
       'preview.onState -> preview.state',
       'sideChat.onEvent -> sidechat.event',
       'terminal.onEvent -> terminal.event',
+      'windowMenu.onAction -> window.menuAction',
     ].sort());
   });
 });
@@ -340,7 +373,7 @@ describe('IPC renderer usage', () => {
     expect(offenders).toEqual(['src/App.tsx  editor: desktop.editor,']);
   });
 
-  it('records the bridge leaves no renderer module references (43 today)', () => {
+  it('records the bridge leaves no renderer module references (50 today)', () => {
     /*
      * These handler+bridge pairs are fully wired but have no caller in `src/`
      * (outside tests). The audit treats this as a recorded snapshot: the list
@@ -371,12 +404,14 @@ describe('IPC renderer usage', () => {
       'composerDraft.flush',
       'editor.saveFile',
       'fileSearch.search',
+      'files.inspect',
       'fim.complete',
       'fim.configure',
       'fs.readImageDataUrl',
       'git.deleteBranch',
       'git.diff',
       'git.log',
+      'git.worktrees',
       'gitSuggest.suggestCommitMessage',
       'media.prepare',
       'nav.readSymbolContext',
@@ -388,15 +423,21 @@ describe('IPC renderer usage', () => {
       'quality.listTools',
       'resources.sample',
       'sessions.export',
+      'settingsIntegrations.connections.list',
+      'settingsIntegrations.environments.list',
       'settingsPortability.exportBundle',
       'settingsPortability.importBundle',
       'subagents.remove',
       'system.info',
       'tags.toggle',
       'usage.cachePrediction',
+      'usage.exportCsv',
+      'usage.hourly',
+      'usage.records',
       'window.close',
       'window.minimize',
       'window.toggleMaximize',
+      'workspace.setRoot',
     ]);
   });
 });

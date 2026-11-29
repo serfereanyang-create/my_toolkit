@@ -1,17 +1,18 @@
-import { memo, useCallback, useDeferredValue, useEffect, useState, useRef } from 'react';
-import { Wifi, Copy, Pencil, Check, FoldVertical, FolderSearch, FileCode2, Bug } from 'lucide-react';
+import { Fragment, memo, useCallback, useEffect, useState, useRef } from 'react';
+import { AlertTriangle, Copy, Pencil, Check, FoldVertical, FolderSearch, FileCode2, Bug } from 'lucide-react';
 import type { AppState, ChatItem } from '../types';
 import type { AppAction } from '../lib/state';
 import { ToolCard } from './ToolCard';
 import { TurnSummary } from './TurnSummary';
 import { Markdown } from './Markdown';
 import { MessageOutline } from './MessageOutline';
-import { activeTurnProgress } from '../lib/state';
 import { desktop } from '../lib/ipc';
 import { TaskBoardCard } from './TaskBoardCard';
 import { ReviewReport } from './ReviewReport';
-import { formatWorkDuration } from '../lib/workProgress';
+import { finalReplySeparators } from '../lib/outputProgress';
+import { useMarkdownStream } from '../lib/useMarkdownStream';
 import { copyText } from '../lib/clipboard';
+import { isRuntimeDiagnostic, isTransientModelFollowupFailure, stripRuntimeDiagnostics } from '../lib/runtimeDiagnostics';
 
 export function ConversationStream({ state, onApprove, onEditUser, onUndo, onOpenFile, dispatch, expandAll, onCancel }: {
   state: AppState;
@@ -42,6 +43,15 @@ export function ConversationStream({ state, onApprove, onEditUser, onUndo, onOpe
   // keep the view pinned to the newest output — but once the user scrolls up
   // to read, auto-scroll must stop yanking them back down.
   const nearBottomRef = useRef(true);
+  const scrollFrameRef = useRef<number | null>(null);
+  const scheduleScrollToBottom = useCallback(() => {
+    if (!nearBottomRef.current || scrollFrameRef.current !== null) return;
+    scrollFrameRef.current = window.requestAnimationFrame(() => {
+      scrollFrameRef.current = null;
+      const stream = streamRef.current;
+      if (stream && nearBottomRef.current) stream.scrollTop = stream.scrollHeight;
+    });
+  }, []);
 
   // Length of the last assistant text: streaming deltas mutate it in place
   // without changing chat.length, so this is the signal to keep following.
@@ -50,10 +60,6 @@ export function ConversationStream({ state, onApprove, onEditUser, onUndo, onOpe
   // Throughput readout: while a reply streams, show how much has landed and how
   // fast. A frozen answer and a slow answer look identical without it, which is
   // why the conversation used to feel like nothing was happening.
-  const streamingChars = lastItem?.kind === 'assistant' && lastItem.id === 'assistant-live' ? lastItem.text.length : 0;
-  const firstCharAtRef = useRef<number | null>(null);
-  if (streamingChars > 0 && firstCharAtRef.current === null) firstCharAtRef.current = Date.now();
-  if (streamingChars === 0) firstCharAtRef.current = null;
 
   useEffect(() => {
     const stream = streamRef.current;
@@ -71,8 +77,8 @@ export function ConversationStream({ state, onApprove, onEditUser, onUndo, onOpe
     if (!nearBottomRef.current) return;
     const stream = streamRef.current;
     if (!stream) return;
-    stream.scrollTop = stream.scrollHeight;
-  }, [state.chat.length, streamingLen]);
+    scheduleScrollToBottom();
+  }, [scheduleScrollToBottom, state.chat.length, streamingLen]);
 
   // The two signals above miss the case that matters most during a real run:
   // a tool step being appended (or its output block expanding, or a screenshot
@@ -84,13 +90,16 @@ export function ConversationStream({ state, onApprove, onEditUser, onUndo, onOpe
     const stream = streamRef.current;
     const content = stream?.querySelector('.stream-inner');
     if (!stream || !content) return;
-    const observer = new ResizeObserver(() => {
-      if (!nearBottomRef.current) return;
-      stream.scrollTop = stream.scrollHeight;
-    });
+    const observer = new ResizeObserver(scheduleScrollToBottom);
     observer.observe(content);
-    return () => observer.disconnect();
-  }, [state.chat.length === 0]);
+    return () => {
+      observer.disconnect();
+      if (scrollFrameRef.current !== null) {
+        window.cancelAnimationFrame(scrollFrameRef.current);
+        scrollFrameRef.current = null;
+      }
+    };
+  }, [scheduleScrollToBottom, state.chat.length === 0]);
 
   // Tick once a second only while a turn is still running, so the "已工作" timer
   // counts up live without re-rendering the whole stream when idle.
@@ -102,7 +111,8 @@ export function ConversationStream({ state, onApprove, onEditUser, onUndo, onOpe
     return () => clearInterval(id);
   }, [hasRunningTurn]);
 
-  const progress = activeTurnProgress(state);
+  const latestTurn = [...state.chat].reverse().find((item): item is Extract<ChatItem, { kind: 'turn' }> => item.kind === 'turn');
+  const separators = finalReplySeparators(state.chat);
 
   // An empty conversation stays empty. It used to render a first-run card
   // (>_ YOYcode header, model/workspace, a "To get started" command list and a
@@ -120,22 +130,23 @@ export function ConversationStream({ state, onApprove, onEditUser, onUndo, onOpe
   // three chips, all of which only prefill the input.
   if (state.chat.length === 0) {
     const suggestions = [
-      { text: '梳理项目结构', prompt: '梳理这个项目的结构', icon: FolderSearch },
-      { text: '解释代码改动', prompt: '解释最近改动的代码', icon: FileCode2 },
-      { text: '排查一个问题', prompt: '帮我修一个 bug', icon: Bug },
+      { text: '梳理项目结构', description: '快速理解现有代码', prompt: '梳理这个项目的结构', icon: FolderSearch },
+      { text: '解释代码改动', description: '读懂变化和影响', prompt: '解释最近改动的代码', icon: FileCode2 },
+      { text: '排查一个问题', description: '找到原因，再修好它', prompt: '帮我修一个 bug', icon: Bug },
     ];
     return (
       <div className="stream" ref={streamRef}>
         <div className="chat-welcome">
-          <div className="chat-welcome-mark" aria-hidden="true">
-            <img src="./icon.svg" alt="" />
-          </div>
-          <h2 className="chat-welcome-title">今天想做点什么？</h2>
-          <p className="chat-welcome-hint">描述一个需求，或从项目里的一个问题开始。</p>
+          <div className="welcome-eyebrow"><span aria-hidden="true">✳</span> 你的工作空间</div>
+          <h2 className="chat-welcome-title">想做点什么？</h2>
+          <p className="chat-welcome-hint">从一个问题到一份作品，在这里开始。</p>
+          <div className="welcome-section-label">试着交给我</div>
           <div className="chat-welcome-chips">
-            {suggestions.map(({ text, prompt, icon: Icon }) => (
+            {suggestions.map(({ text, description, prompt, icon: Icon }, index) => (
               <button key={text} type="button" className="chat-welcome-chip" onClick={() => onEditUser(prompt)}>
-                <Icon size={15} aria-hidden="true" />{text}
+                <span className="welcome-suggestion-index" aria-hidden="true">0{index + 1}</span>
+                <Icon size={17} aria-hidden="true" /><span>{text}</span><small>{description}</small>
+                <span className="welcome-suggestion-arrow" aria-hidden="true">↗</span>
               </button>
             ))}
           </div>
@@ -146,70 +157,10 @@ export function ConversationStream({ state, onApprove, onEditUser, onUndo, onOpe
 
   return (
     <div className="stream" ref={streamRef}>
-      {progress && (
-        // codex status_indicator_widget.rs: `• Working (12s • esc to interrupt)`
-        // with the blinking bullet; the parenthetical hint cancels the turn.
-        <div className="workflow-progress" role="status">
-          <button className="workflow-progress-main" onClick={() => dispatch({ type: 'work/toggle' })} title="查看工作详情">
-            <span className="codex-bullet blink">•</span>
-            <span className="workflow-progress-label">正在工作</span>
-            <span className="workflow-progress-paren">
-              {formatWorkDuration(progress.elapsedMs)}
-              {onCancel && (
-                <> · <span className="workflow-progress-key">Esc</span> 停止</>
-              )}
-            </span>
-            <span className="workflow-progress-sep">·</span>
-            <span className="workflow-progress-step">第{progress.stepCount}步</span>
-            {progress.lastTool && (
-              <>
-                <span className="workflow-progress-sep">·</span>
-                <span className="workflow-progress-tool">{progress.lastTool}</span>
-              </>
-            )}
-            {streamingChars > 0 && (() => {
-              const firstCharAt = firstCharAtRef.current;
-              // TTFT: 从回合开始到第一个字到达。流式体感差的时候，这个数字最能说明问题。
-              const turnStartedAt = Date.now() - progress.elapsedMs;
-              const ttftMs = firstCharAt ? Math.max(0, firstCharAt - turnStartedAt) : null;
-              const seconds = firstCharAt ? Math.max(0.4, (now - firstCharAt) / 1000) : 0;
-              const rate = seconds ? Math.round(streamingChars / seconds) : 0;
-              return (
-                <>
-                  <span className="workflow-progress-sep">·</span>
-                  <span
-                    className="workflow-progress-stream"
-                    title={ttftMs !== null ? `首字 ${formatWorkDuration(ttftMs)} 后到达` : '等待首字'}
-                  >
-                    生成中 {streamingChars} 字{rate > 0 ? ` · ${rate} 字/秒` : ''}
-                  </span>
-                </>
-              );
-            })()}
-            {(progress.added > 0 || progress.removed > 0) && (
-              <>
-                <span className="workflow-progress-sep">·</span>
-                <span className="workflow-progress-changes">
-                  <span className="workflow-progress-add">+{progress.added}</span>
-                  <span className="workflow-progress-del">−{progress.removed}</span>
-                </span>
-              </>
-            )}
-          </button>
-          {onCancel && (
-            <button className="workflow-progress-cancel" onClick={onCancel} title="停止当前轮次（Esc）">
-              停止
-            </button>
-          )}
-        </div>
-      )}
       <div className="stream-inner">
         {state.taskBoard && <TaskBoardCard board={state.taskBoard} onAction={(action, taskId) => {
           void desktop.agent.taskBoardAction(action, taskId, state.activeSessionId ?? undefined).catch(error => dispatch({ type: 'agent/event', event: { type: 'error', sessionId: state.activeSessionId ?? undefined, message: `任务计划操作失败：${error instanceof Error ? error.message : String(error)}` } }));
         }} />}
-        {state.agentStatus === 'starting' && (
-          <div className="status-line"><Wifi size={15} /> 正在连接…</div>
-        )}
         {/* UX-4 fix: only pass `now` to turn items that actually need it for the
             live timer.  All other items (user/assistant/tool/approval) are pure
             display and do NOT depend on the time, so they skip the prop and avoid
@@ -219,8 +170,11 @@ export function ConversationStream({ state, onApprove, onEditUser, onUndo, onOpe
             // `now` only matters to a turn that is still running: passing the
             // ticking value to finished turns re-rendered every historical row
             // once a second for nothing.
-            ? <MemoTurnRow key={item.id} item={item} onApprove={stableApprove} onUndo={stableUndo} now={item.endedAt === undefined ? now : 0} onOpenFile={stableOpenFile} expandAll={expandAll} />
-            : <MemoRow key={item.id} item={item} onApprove={stableApprove} onEditUser={stableEditUser} onOpenFile={stableOpenFile} dispatch={dispatch} />
+            ? <MemoTurnRow key={item.id} item={item} onApprove={stableApprove} onUndo={stableUndo} now={item.endedAt === undefined ? now : 0} onOpenFile={stableOpenFile} expandAll={expandAll} activity={item.id === latestTurn?.id ? state.workLog : undefined} />
+            : <Fragment key={item.id}>
+                {separators.has(item.id) && <div className="final-message-separator" role="separator" aria-label="执行记录结束，以下为回复"><span>{separators.get(item.id)}</span></div>}
+                <MemoRow item={item} streaming={item.kind === 'assistant' && item.id === 'assistant-live' && (hasRunningTurn || (!latestTurn && state.agentStatus === 'running'))} onApprove={stableApprove} onEditUser={stableEditUser} onOpenFile={stableOpenFile} dispatch={dispatch} />
+              </Fragment>
         )}
         <div />
       </div>
@@ -235,23 +189,25 @@ function formatTime(ts?: number): string {
   return `${days[date.getDay()]}${hh}:${mm}`;
 }
 
-function TurnRow({ item, onApprove, onUndo, now, onOpenFile, expandAll }: {
+function TurnRow({ item, onApprove, onUndo, now, onOpenFile, expandAll, activity }: {
   item: Extract<ChatItem, { kind: 'turn' }>;
   onApprove: (requestId: string, decision: 'allow_once' | 'allow_session' | 'deny') => void;
   onUndo: (turnId: string) => void;
   now: number;
   onOpenFile?: (path: string) => void;
   expandAll?: boolean;
+  activity?: import('../types').WorkLogEntry[];
 }) {
-  return <TurnSummary item={item} onApprove={onApprove} onUndo={onUndo} now={now} onOpenFile={onOpenFile} expandAll={expandAll} />;
+  return <TurnSummary item={item} onApprove={onApprove} onUndo={onUndo} now={now} onOpenFile={onOpenFile} expandAll={expandAll} activity={activity} />;
 }
 
-function Row({ item, onApprove, onEditUser, onOpenFile, dispatch }: {
+function Row({ item, onApprove, onEditUser, onOpenFile, dispatch, streaming = false }: {
   item: Exclude<ChatItem, { kind: 'turn' }>;
   onApprove: (requestId: string, decision: 'allow_once' | 'allow_session' | 'deny') => void;
   onEditUser: (text: string) => void;
   onOpenFile?: (path: string, line?: number) => void;
   dispatch: React.Dispatch<AppAction>;
+  streaming?: boolean;
 }) {
   if (item.kind === 'tool' || item.kind === 'approval') return <ToolCard item={item} onApprove={onApprove} />;
   if (item.kind === 'compaction') {
@@ -276,6 +232,7 @@ function Row({ item, onApprove, onEditUser, onOpenFile, dispatch }: {
   if (item.kind === 'user') {
     return (
       <div className="msg-user-group">
+        <div className="request-caption">你的任务</div>
         {/* codex messages.rs: bold `›` prefix on the user block */}
         <div className="msg-user"><span className="msg-user-caret">›</span>{item.text}</div>
         <div className="msg-user-meta">
@@ -287,10 +244,13 @@ function Row({ item, onApprove, onEditUser, onOpenFile, dispatch }: {
     );
   }
   if (item.kind === 'error') {
+    if (isTransientModelFollowupFailure(item.text)) return null;
+    const text = stripRuntimeDiagnostics(item.text).trim();
+    if (!text) return null;
     return (
       <div className="msg-error" role="alert">
-        <span className="msg-error-icon">⚠</span>
-        <span className="msg-error-text">{item.text}</span>
+        <AlertTriangle className="msg-error-icon" size={15} aria-hidden="true" />
+        <span className="msg-error-text">{text}</span>
       </div>
     );
   }
@@ -301,34 +261,17 @@ function Row({ item, onApprove, onEditUser, onOpenFile, dispatch }: {
     return <ReviewReport review={item} onOpenFile={onOpenFile} />;
   }
   
+  if (isRuntimeDiagnostic(item.text)) return null;
   // Assistant message with code block actions
-  const hasCodeBlock = item.text.includes('```');
-  // The live bubble is the one still being written: it gets a caret so the
-  // answer visibly streams in rather than appearing as one finished block.
-  const streaming = item.kind === 'assistant' && item.id === 'assistant-live';
-  if (hasCodeBlock) {
-    return <AssistantWithCodeBlocks text={item.text} dispatch={dispatch} anchorPrefix={`m-${item.id}`} streaming={streaming} />;
-  }
-
-  return <AssistantText text={item.text} anchorPrefix={`m-${item.id}`} streaming={streaming} />;
+  return <AssistantMessage text={item.text} dispatch={dispatch} anchorPrefix={`m-${item.id}`} streaming={streaming} />;
 }
 
-/**
- * The streaming bubble updates on every delta, so the whole text is re-parsed
- * each time. The body has to follow at full speed; the outline (which walks the
- * same text again for headings) is deferred so a long answer does not spend its
- * frame budget twice on the same characters.
- */
-function AssistantText({ text, anchorPrefix, streaming }: { text: string; anchorPrefix: string; streaming?: boolean }) {
-  const outlineText = useDeferredValue(text);
-  return (
-    <div className={`msg-assistant ${streaming ? 'streaming' : ''}`}>
-      <MessageOutline text={outlineText} anchorPrefix={anchorPrefix} />
-      <Markdown text={text} anchorPrefix={anchorPrefix} />
-      {streaming && <span className="msg-stream-caret" aria-hidden="true" />}
-      {!streaming && <ReplyCopyActions text={text} />}
-    </div>
-  );
+function AssistantMessage({ text, dispatch, anchorPrefix, streaming }: { text: string; dispatch: React.Dispatch<AppAction>; anchorPrefix: string; streaming: boolean }) {
+  const visible = useMarkdownStream(text, streaming);
+  // The buffer batches source commits, and completed rows are memoized. Use
+  // one renderer at every length: the old large-response fallback discarded
+  // everything after the first code block and changed prose into plain text.
+  return <MemoAssistantWithCodeBlocks text={visible} dispatch={dispatch} anchorPrefix={anchorPrefix} streaming={streaming} />;
 }
 
 /**
@@ -375,42 +318,12 @@ function ReplyCopyActions({ text }: { text: string }) {
  */
 const MemoRow = memo(Row);
 const MemoTurnRow = memo(TurnRow);
+const MemoAssistantWithCodeBlocks = memo(AssistantWithCodeBlocks);
 
 function AssistantWithCodeBlocks({ text, dispatch, anchorPrefix, streaming }: { text: string; dispatch: React.Dispatch<AppAction>; anchorPrefix: string; streaming?: boolean }) {
   const [copied, setCopied] = useState<number | null>(null);
 
-  // Extract code blocks using string split
-  const parts: Array<{ type: 'text' | 'code'; content: string; lang?: string }> = [];
-  const lines = text.split('\n');
-  let i = 0;
-  
-  while (i < lines.length) {
-    const line = lines[i];
-    if (line.startsWith('```')) {
-      // Code block start
-      const lang = line.slice(3).trim() || 'text';
-      const codeLines: string[] = [];
-      i++;
-      while (i < lines.length && !lines[i].startsWith('```')) {
-        codeLines.push(lines[i]);
-        i++;
-      }
-      parts.push({ type: 'code', content: codeLines.join('\n'), lang });
-      i++; // skip closing ```
-    } else {
-      // Regular text
-      const textLines: string[] = [];
-      while (i < lines.length && !lines[i].startsWith('```')) {
-        textLines.push(lines[i]);
-        i++;
-      }
-      if (textLines.length > 0) {
-        parts.push({ type: 'text', content: textLines.join('\n') });
-      }
-    }
-  }
-
-  const handleApply = async (code: string, idx: number) => {
+  const handleApply = useCallback(async (code: string, idx: number) => {
     // 简化：直接保存到 workspace 根目录下的临时文件
     const filename = `ai-generated-${Date.now()}.txt`;
     try {
@@ -420,61 +333,44 @@ function AssistantWithCodeBlocks({ text, dispatch, anchorPrefix, streaming }: { 
     } catch (err) {
       console.error('Failed to save code:', err);
     }
-  };
+  }, []);
 
-  const handleCopy = async (code: string, idx: number) => {
+  const handleCopy = useCallback(async (code: string, idx: number) => {
     // Only confirm once the text really landed: the navigator path rejects
     // when the window is not focused, and this used to show 已复制 regardless.
     if (await copyText(code)) {
       setCopied(idx);
       setTimeout(() => setCopied(null), 2000);
     }
-  };
+  }, []);
 
-  const lastPart = parts[parts.length - 1];
-
-  return (
-    <div className={`msg-assistant ${streaming ? 'streaming' : ''}`}>
-      <MessageOutline text={text} anchorPrefix={anchorPrefix} />
-      {parts.map((part, idx) => {
-        if (part.type === 'text') {
-          const isLast = idx === parts.length - 1;
-          return part.content.trim() ? (
-            <div key={idx} className={`msg-part ${isLast && streaming ? 'msg-part-live' : ''}`}>
-              <Markdown text={part.content} anchorPrefix={anchorPrefix} />
-              {/* A reply with code used to lose the streaming caret entirely,
-                  because only the plain-text branch rendered one. Keep it on
-                  whichever part is actually the tail. */}
-              {isLast && streaming && <span className="msg-stream-caret" aria-hidden="true" />}
-            </div>
-          ) : null;
-        }
-        return (
-          <div key={idx} className="code-block-with-actions">
+  const renderCode = useCallback(({ lang, text: code, index }: { lang: string; text: string; index: number }) => (
+          <div className="code-block-with-actions">
             <div className="code-block-header">
-              <span className="code-block-lang">{part.lang}</span>
+              <span className="code-block-lang">{lang || 'text'}</span>
               <div className="code-block-actions">
-                <button className="code-block-btn" onClick={() => handleCopy(part.content, idx)}>
-                  {copied === idx ? <Check size={14} /> : <Copy size={14} />}
-                  {copied === idx ? '已复制' : '复制'}
+                <button className="code-block-btn" disabled={streaming} onClick={() => handleCopy(code, index)}>
+                  {copied === index ? <Check size={14} /> : <Copy size={14} />}
+                  {copied === index ? '已复制' : '复制'}
                 </button>
-                <button className="code-block-btn code-block-btn-primary" onClick={() => handleApply(part.content, idx)}>
+                <button className="code-block-btn code-block-btn-primary" disabled={streaming} onClick={() => handleApply(code, index)}>
                   <Check size={14} />
                   应用
                 </button>
               </div>
             </div>
-            <pre className={`language-${part.lang}`}>
-              <code>{part.content}</code>
+            <pre className={`language-${lang || 'text'}`}>
+              <code>{code}</code>
             </pre>
-            {/* Still writing inside an unclosed fence: the tail is code, so the
-                caret belongs under it rather than nowhere. */}
-            {streaming && idx === parts.length - 1 && lastPart?.type === 'code' && (
-              <span className="msg-stream-caret msg-stream-caret-block" aria-hidden="true" />
-            )}
           </div>
-        );
-      })}
+      ), [copied, streaming, handleCopy, handleApply]);
+
+  return (
+    <div className={`msg-assistant ${streaming ? 'streaming' : ''}`}>
+      <div className="reply-caption"><span aria-hidden="true">✳</span><span>{streaming ? '正在生成' : '回复'}</span></div>
+      {!streaming && <MessageOutline text={text} anchorPrefix={anchorPrefix} />}
+      <Markdown text={text} anchorPrefix={anchorPrefix} renderCode={renderCode} />
+      {streaming && <span className="msg-stream-caret" aria-hidden="true" />}
       {/* The reply's own markdown, fences included: pasting it back into a
           composer or a file should reproduce what was written, not a flattened
           transcript. */}

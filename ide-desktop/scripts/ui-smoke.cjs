@@ -101,11 +101,13 @@ app.whenReady().then(async () => {
     ['light-tool-failure', 1280, 860, 'light', 'tool-failure', false],
     ['dark-tool-failure', 1280, 860, 'dark', 'tool-failure', false],
     ['narrow-changes', 1100, 720, 'light', 'changes', true],
+    ['short-navigation', 1000, 600, 'light', 'conversation', false],
+    ['short-large-type', 1000, 600, 'dark', 'conversation', false],
   ];
   for (const [name, width, height, theme, scenario, panel] of (process.argv.includes('--workflows-only') ? [] : cases)) {
     window.setContentSize(width, height);
     await evaluate(`document.documentElement.dataset.theme = ${JSON.stringify(theme)}; window.uiPreview.scenario(${JSON.stringify(scenario)}); document.querySelector('.chat-shell').style.setProperty('--panel-w', ${JSON.stringify(panel ? '380px' : '0px')});`);
-    await evaluate(`document.documentElement.style.setProperty('--fs-base', '${name === 'large-type-panel' ? 18 : 14}px')`);
+    await evaluate(`document.documentElement.style.setProperty('--fs-base', '${name === 'large-type-panel' || name === 'short-large-type' ? 18 : 14}px')`);
     await settle();
     await new Promise((resolve) => setTimeout(resolve, 160));
     const report = await evaluate(`(() => {
@@ -122,7 +124,9 @@ app.whenReady().then(async () => {
       const styles = (selector) => { const style = getComputedStyle(document.querySelector(selector)); return { background: style.background, color: style.color, border: style.borderColor }; };
       const rail = document.querySelector('.rail');
       const scroller = streamElement ? rect('.stream') : null;
-      return { main, composer, stream, scroller, buttons, rail: styles('.rail'), activeSession: styles('.rail-convo.active'), newChat: styles('.rail-primary-new'), model: styles('.composer-model'), railOverflow: rail.scrollWidth > rail.clientWidth + 1, streamOverflow: streamElement.scrollWidth > streamElement.clientWidth + 1, streamFits: streamElement.scrollHeight <= streamElement.clientHeight + 1, bodyOverflow: document.documentElement.scrollWidth > innerWidth || document.documentElement.scrollHeight > innerHeight };
+      const railBox = rail.getBoundingClientRect();
+      const railChildren = [...rail.querySelectorAll('*')].map((element) => { const box = element.getBoundingClientRect(); return { tag: element.tagName, cls: String(element.className || ''), left: box.left, right: box.right, width: box.width, scrollWidth: element.scrollWidth, clientWidth: element.clientWidth }; }).filter((item) => item.right > railBox.right + 1 || item.width > rail.clientWidth + 1).slice(0, 12);
+      return { main, composer, stream, scroller, buttons, rail: styles('.rail'), activeSession: styles('.rail-convo.active'), newChat: styles('.rail-primary-new'), model: styles('.composer-model'), railOverflow: rail.scrollWidth > rail.clientWidth + 1, railWidth: rail.clientWidth, railScrollWidth: rail.scrollWidth, railChildren, streamOverflow: streamElement.scrollWidth > streamElement.clientWidth + 1, streamFits: streamElement.scrollHeight <= streamElement.clientHeight + 1, bodyOverflow: document.documentElement.scrollWidth > innerWidth || document.documentElement.scrollHeight > innerHeight };
     })()`);
     const failures = [];
     if (report.bodyOverflow) failures.push('page overflows');
@@ -158,7 +162,7 @@ app.whenReady().then(async () => {
 
   if (!process.argv.includes('--workflows-only')) {
     window.setContentSize(1280, 860);
-    await evaluate('document.documentElement.dataset.theme = "light"; window.uiPreview.scenario("conversation"); document.querySelector(".chat-shell").style.setProperty("--panel-w", "0px");');
+    await evaluate('document.documentElement.dataset.theme = "light"; document.documentElement.style.setProperty("--fs-base", "14px"); window.uiPreview.scenario("conversation"); document.querySelector(".chat-shell").style.setProperty("--panel-w", "0px");');
     await settle();
     let emulated = false;
     try {
@@ -252,6 +256,23 @@ app.whenReady().then(async () => {
       await settle();
       assert.equal(await evaluate(`!!document.querySelector(${JSON.stringify(menu)})`), false, `${menu} closes with Escape`);
     }
+    await evaluate('document.querySelector(".composer-effort").click()');
+    await settle();
+    const effortLayout = await evaluate(`(() => {
+      const rows = [...document.querySelectorAll('.thinking-menu[aria-label="思考强度"] .thinking-menu-item')];
+      return rows.map((row) => {
+        const copy = row.querySelector('.thinking-menu-copy');
+        const label = row.querySelector('.thinking-menu-label');
+        const desc = row.querySelector('.thinking-menu-desc');
+        return { rowWidth: row.getBoundingClientRect().width, copyWidth: copy?.getBoundingClientRect().width ?? 0, label: label?.textContent ?? '', desc: desc?.textContent ?? '' };
+      });
+    })()`);
+    assert.ok(effortLayout.length > 0 && effortLayout.every((row) => row.copyWidth >= 100), `thinking menu keeps readable option width: ${JSON.stringify(effortLayout)}`);
+    fs.writeFileSync(path.join(output, 'narrow-thinking-menu.png'), (await window.webContents.capturePage()).toPNG());
+    window.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Escape' });
+    window.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Escape' });
+    await settle();
+    assert.equal(await evaluate('!!document.querySelector(".thinking-menu[aria-label=\\"思考强度\\"]")'), false, 'thinking menu closes with Escape');
     log('PASS interactions: prefill and focus, Enter, Shift+Enter, draft growth, IME, model menu, stop, deny, Ctrl+Enter, narrow menus, Escape');
     await require('./ui-workflow-checks.cjs')({ window, evaluate, settle, output });
     log('PASS workflows: session selection, menu keyboard navigation, IME, Escape focus, outside click, step details, file keyboard activation, undo callback, failure state');

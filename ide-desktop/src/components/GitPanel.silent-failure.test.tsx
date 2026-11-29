@@ -29,6 +29,8 @@ const board: TaskBoard = {
 };
 
 const calls: Array<{ action: string; taskId?: string; sessionId?: string }> = [];
+const prCalls: Array<{ draft?: boolean }> = [];
+const mergeCalls: Array<{ target: string | number; method: string }> = [];
 let rejectWith: string | null = null;
 
 (window as unknown as Record<string, unknown>).zcodeDesktop = {
@@ -40,9 +42,12 @@ let rejectWith: string | null = null;
     },
   },
   git: {
-    status: async () => ({ ok: true }),
-    branches: async () => ({ ok: true }),
+    status: async () => ({ ok: true, branch: 'main' }),
+    branches: async () => ({ ok: true, current: 'main', sync: { remotes: ['origin'], tracking: { remote: 'origin', branch: 'main' }, pushDefault: 'origin' } }),
     diffStats: async () => ({ ok: true }),
+    prReadiness: async () => ({ ok: true }),
+    createPr: async (input: { draft?: boolean }) => { prCalls.push(input); return { ok: true, url: 'https://example.test/pr/1' }; },
+    mergePr: async (target: string | number, method: 'merge' | 'squash' | 'rebase') => { mergeCalls.push({ target, method }); return { ok: true, target: String(target), method }; },
   },
 };
 
@@ -64,12 +69,12 @@ async function settle() {
   await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
 }
 
-async function renderPanel(activeSessionId: string | null) {
+async function renderPanel(activeSessionId: string | null, draftPr = true) {
   const state = { ...initialState, workspaceRoot: 'D:/fake-workspace', taskBoard: board, activeSessionId } as AppState;
   container = document.createElement('div');
   document.body.appendChild(container);
   root = createRoot(container);
-  await act(async () => { root!.render(createElement(GitPanel, { state })); });
+  await act(async () => { root!.render(createElement(GitPanel, { state, draftPr })); });
   await settle();
 }
 
@@ -79,13 +84,13 @@ async function click(element: HTMLElement) {
 }
 
 function button(text: string): HTMLButtonElement {
-  const element = [...container.querySelectorAll<HTMLButtonElement>('button')]
+  const element = [...document.body.querySelectorAll<HTMLButtonElement>('button')]
     .find((candidate) => candidate.textContent?.includes(text));
   if (!element) throw new Error(`missing button: ${text}`);
   return element;
 }
 
-beforeEach(() => { calls.length = 0; rejectWith = null; });
+beforeEach(() => { calls.length = 0; prCalls.length = 0; mergeCalls.length = 0; rejectWith = null; });
 
 afterEach(async () => {
   if (root) await act(async () => { root!.unmount(); });
@@ -113,5 +118,31 @@ describe('GitPanel task-board actions', () => {
     await renderPanel(null);
     await click(button('确认执行计划'));
     expect(calls).toEqual([{ action: 'confirm', taskId: undefined, sessionId: undefined }]);
+  });
+});
+
+describe('GitPanel Git preferences', () => {
+  it.each([true, false])('uses the persisted draft PR preference as the form default: %s', async (draftPr) => {
+    await renderPanel('sess_active', draftPr);
+    await click(button('发起 PR'));
+    const checkbox = container.querySelector<HTMLInputElement>('.gtx-pr-draft input');
+    expect(checkbox?.checked).toBe(draftPr);
+  });
+
+  it('requires explicit confirmation before merging a created PR', async () => {
+    await renderPanel('sess_active', false);
+    await click(button('发起 PR'));
+    const title = container.querySelector<HTMLInputElement>('.gtx-pr-input');
+    if (!title) throw new Error('missing PR title input');
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+    setter?.call(title, '修复测试 PR');
+    title.dispatchEvent(new Event('input', { bubbles: true }));
+    await click(button('创建 PR'));
+    expect(mergeCalls).toEqual([]);
+    await click(button('按设置合并'));
+    expect(mergeCalls).toEqual([]);
+    await click(button('确认合并'));
+    expect(mergeCalls).toEqual([{ target: 'https://example.test/pr/1', method: 'merge' }]);
+    expect(container.textContent).toContain('PR 已合并');
   });
 });

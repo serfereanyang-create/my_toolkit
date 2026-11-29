@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { GitBranch, GitCommitHorizontal, ListTodo } from 'lucide-react';
+import { Gauge, GitCommitHorizontal, ListTodo } from 'lucide-react';
 import { desktop } from '../lib/ipc';
 import type { GitStatus } from '../lib/ipc';
 import type { AppState } from '../types';
@@ -59,7 +59,7 @@ export function GitCapsule({
     <div className={`git-capsule ${active ? 'active' : ''}`} role="group" aria-label="Git 工具">
       <button
         type="button"
-        className="git-capsule-seg"
+        className="git-capsule-seg git-capsule-changes"
         onClick={() => onOpen({ kind: 'changes' })}
         title={sessionTotals
           ? `本会话改动：+${sessionTotals.added} −${sessionTotals.removed}${changedFiles > 0 ? `；工作区另有 ${changedFiles} 个未提交文件` : ''}`
@@ -87,32 +87,35 @@ export function GitCapsule({
         )}
       </button>
 
-      <button
-        type="button"
-        className="git-capsule-seg"
-        onClick={() => onOpen({ kind: 'branches' })}
-        title={status?.branch ? `分支：${status.branch}` : '查看分支'}
-      >
-        <GitBranch size={13} />
-        <span className="git-capsule-branch">{status?.branch ?? '—'}</span>
-        {(status?.ahead ?? 0) > 0 && <span className="git-capsule-badge">↑{status!.ahead}</span>}
-        {(status?.behind ?? 0) > 0 && <span className="git-capsule-badge">↓{status!.behind}</span>}
-      </button>
-
       {board && (
         <button
           type="button"
-          className="git-capsule-seg"
+          className="git-capsule-seg git-capsule-plan"
           onClick={() => onOpen({ kind: 'plan' })}
-          title={board.goal || '查看计划'}
+          title={`${board.goal || '查看计划'}${progress ? ` · ${progress}` : ''}${elapsed ? ` · ${elapsed}` : ''}`}
         >
           <ListTodo size={13} />
           <span className="git-capsule-label">计划</span>
           <span className="git-capsule-nums">
-            {progress}{elapsed ? ` · ${elapsed}` : ''}
+            <span className="git-capsule-progress">{progress}</span>
+            {elapsed && <span className="git-capsule-elapsed">· {elapsed}</span>}
           </span>
         </button>
       )}
+      <button
+        type="button"
+        className="git-capsule-seg git-capsule-context"
+        onClick={() => onOpen({ kind: 'context' })}
+        title={state.contextStats ? '查看上下文窗口占用与缓存' : '查看上下文窗口'}
+      >
+        <Gauge size={13} />
+        <span className="git-capsule-label">上下文</span>
+        <span className="git-capsule-nums">
+          {state.contextStats && state.contextStats.contextWindow
+            ? `${Math.round(((state.contextStats.inputTokens + state.contextStats.cacheReadTokens) / state.contextStats.contextWindow) * 100)}%`
+            : '—'}
+        </span>
+      </button>
     </div>
   );
 }

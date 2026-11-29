@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'">
+<title>Independent offscreen frame probe</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; font: 16px Arial; }
+  body { background: #ff0000; }
+  #texture { position: fixed; left: 64px; top: 160px; width: 144px; height: 400px; background: repeating-linear-gradient(90deg, white 0 16px, black 16px 32px); }
+  #witness { position: fixed; right: 16px; top: 16px; width: 96px; height: 96px; z-index: 1300; }
+  #sequence { position: fixed; left: 16px; top: 16px; z-index: 1300; padding: 8px; background: #101820; color: white; }
+  #bits { display: flex; gap: 8px; margin-top: 8px; }
+  #bits span { display: block; width: 24px; height: 24px; }
+  .approval-modal-backdrop { position: fixed; inset: 0; z-index: 1200; display: flex; align-items: center; justify-content: center; backdrop-filter: blur(8px); background: rgb(16 24 32 / 70%); animation: modal-fade-in .12s ease-out; }
+  @keyframes modal-fade-in { from { opacity: 0; } to { opacity: 1; } }
+  .approval-modal { width: 520px; display: flex; flex-direction: column; gap: 10px; padding: 18px 20px 14px; border: 1px solid #445566; border-radius: 16px; background: #18202c; color: white; box-shadow: 0 24px 70px rgb(0 0 0 / 24%); }
+  h1, p { margin: 0; }
+  h1 { font-size: 20px; line-height: 28px; }
+  .message { height: 32px; }
+  button { width: 100%; height: 48px; border: 0; border-radius: 0; color: white; background: #287bd5; text-align: center; }
+  button:disabled { background: #59616c; }
+  [role="alert"] { height: 56px; padding: 16px 24px; color: white; background: #ba1234; }
+</style>
+<div id="texture"></div>
+<div id="witness"></div>
+<div id="sequence"><strong id="label"></strong><div id="bits"><span></span><span></span><span></span><span></span></div></div>
+<script>
+  'use strict';
+  const colors = { red: '#ff0000', green: '#00ff00', blue: '#0000ff' };
+  let current;
+  function rect(element) {
+    if (!element) return null;
+    const bounds = element.getBoundingClientRect();
+    return { x: bounds.x, y: bounds.y, width: bounds.width, height: bounds.height };
+  }
+  function snapshot() {
+    const backdrop = document.querySelector('.approval-modal-backdrop');
+    const alert = document.querySelector('[role="alert"]');
+    const button = document.querySelector('#choose');
+    return {
+      ...current, viewport: [innerWidth, innerHeight], dpr: devicePixelRatio,
+      witness: rect(document.querySelector('#witness')),
+      bits: [...document.querySelectorAll('#bits span')].map(rect),
+      modal: rect(document.querySelector('[role="dialog"]')),
+      button: rect(button), disabled: button?.disabled ?? null,
+      alert: rect(alert), error: alert?.textContent || '',
+      backdropFilter: backdrop ? getComputedStyle(backdrop).backdropFilter : null,
+      animation: backdrop ? getComputedStyle(backdrop).animationDuration : null,
+    };
+  }
+  async function setStage(stage) {
+    current = stage;
+    document.body.style.backgroundColor = colors[stage.color];
+    document.querySelector('#witness').style.backgroundColor = colors[stage.color];
+    document.querySelector('#label').textContent = `${stage.sequence}: ${stage.name}`;
+    document.querySelectorAll('#bits span').forEach((element, index) => {
+      element.style.backgroundColor = stage.sequence & (1 << index) ? '#ffffff' : '#000000';
+    });
+    if (!stage.modal) document.querySelector('.approval-modal-backdrop')?.remove();
+    else {
+      if (!document.querySelector('.approval-modal-backdrop')) {
+        const backdrop = document.createElement('div');
+        backdrop.className = 'approval-modal-backdrop';
+        backdrop.innerHTML = '<section class="approval-modal" role="dialog" aria-modal="true"><h1>Guard confirmation</h1><p class="message">Submit the controlled response</p><button id="choose">Allow execution</button><button id="cancel">Cancel request</button></section>';
+        document.body.append(backdrop);
+      }
+      const button = document.querySelector('#choose');
+      document.querySelector('[role="alert"]')?.remove();
+      document.querySelectorAll('button').forEach(element => { element.disabled = stage.pending || stage.failure; });
+      if (stage.failure) {
+        try { await Promise.reject(new Error(`GUARD_NOT_ACCEPTED ${stage.sequence}`)); }
+        catch (failure) {
+          const alert = document.createElement('p');
+          alert.setAttribute('role', 'alert');
+          alert.textContent = failure.message;
+          document.querySelector('#cancel').before(alert);
+        } finally { document.querySelectorAll('button').forEach(element => { element.disabled = false; }); }
+      }
+      button.dataset.sequence = String(stage.sequence);
+    }
+    return snapshot();
+  }
+  window.frameProbe = { setStage, snapshot };
+</script>
+</html>

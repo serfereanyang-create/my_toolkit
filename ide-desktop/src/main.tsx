@@ -8,6 +8,10 @@ import './settings-shell.css';
 import './workspace-shell.css';
 import './background-browser.css';
 import './gui-control.css';
+import './desktop-shell.css';
+import './workbench-design.css';
+import './grid-layout.css';
+import './motion-and-hierarchy.css';
 
 /*
  * Monaco 不在这里加载。
@@ -23,6 +27,10 @@ const reportGlobalError = (error: unknown, source: string) => {
 
 window.addEventListener('error', (event) => reportGlobalError(event.error ?? event.message, 'error'));
 window.addEventListener('unhandledrejection', (event) => reportGlobalError(event.reason, 'unhandledrejection'));
+const updateWindowFocus = () => { document.documentElement.dataset.windowActive = String(document.hasFocus()); };
+window.addEventListener('focus', updateWindowFocus);
+window.addEventListener('blur', updateWindowFocus);
+updateWindowFocus();
 
 createRoot(document.getElementById('root') as HTMLElement).render(
   <React.StrictMode>

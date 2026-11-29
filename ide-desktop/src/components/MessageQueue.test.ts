@@ -39,19 +39,18 @@ describe('MessageQueue', () => {
     expect(render([])).toBe('');
   });
 
-  it('disables 立即 on the only row, and says why', () => {
+  it('keeps 立即 enabled on the only row so it can wake the queue pump', () => {
     const markup = render([queued('a', '只此一条')]);
     // The row is there...
     expect(markup).toContain('只此一条');
     expect(markup).toContain('立即');
-    // ...and its 立即 cannot be clicked, rather than clicking into a no-op.
-    expect(row(markup, 0)).toMatch(/<button[^>]*disabled[^>]*>[\s\S]*?立即/);
-    expect(markup).toContain('已经在队首');
+    expect(row(markup, 0)).not.toMatch(/<button[^>]*disabled[^>]*>[\s\S]*?立即/);
+    expect(markup).toContain('立即发送（当前任务结束后发送）');
   });
 
-  it('disables 立即 on the first row of a longer queue', () => {
+  it('keeps 立即 enabled on the first row of a longer queue', () => {
     const markup = render([queued('a', '第一条'), queued('b', '第二条'), queued('c', '第三条')]);
-    expect(row(markup, 0)).toMatch(/<button[^>]*disabled[^>]*>[\s\S]*?立即/);
+    expect(row(markup, 0)).not.toMatch(/<button[^>]*disabled[^>]*>[\s\S]*?立即/);
   });
 
   it('enables 立即 on every later row, where it has something to do', () => {
@@ -62,15 +61,15 @@ describe('MessageQueue', () => {
       // The 立即 button on this row must NOT carry disabled.
       const nowButton = html.match(/<button[^>]*msg-queue-now[^>]*>/)?.[0] ?? '';
       expect(nowButton).not.toContain('disabled');
-      expect(nowButton).toContain('立即发送（插到队首）');
+      expect(html).toContain('立即发送（当前任务结束后发送）');
     }
   });
 
   it('never disables 编辑 or 删除 — they always have work to do', () => {
     const markup = render([queued('a', '唯一一条')]);
-    // Exactly one disabled button in a single-row queue: 立即.
+    // No action button is disabled in a single-row queue.
     const disabled = markup.match(/<button[^>]*disabled/g) ?? [];
-    expect(disabled).toHaveLength(1);
+    expect(disabled).toHaveLength(0);
     expect(markup).toContain('编辑');
     expect(markup).toContain('删除');
   });

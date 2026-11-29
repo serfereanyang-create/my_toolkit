@@ -22,6 +22,10 @@ describe('slugifyHeading', () => {
 });
 
 describe('extractOutline', () => {
+  it('ignores headings after shorter and suffixed fence candidates', () => {
+    const outline = extractOutline('# 真实\n````md\n```\n# 示例\n````suffix\n# 仍在示例中\n````\n## 完成');
+    expect(walkOutline(outline).map(entry => entry.text)).toEqual(['真实', '完成']);
+  });
   it('returns nothing for empty or heading-free documents', () => {
     expect(extractOutline('')).toMatchObject({ total: 0, entries: [] });
     const plain = extractOutline('just some text\nmore text\n');

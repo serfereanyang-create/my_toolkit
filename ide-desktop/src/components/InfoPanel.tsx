@@ -261,13 +261,6 @@ function AgentSection({ state }: { state: AppState }) {
     return () => clearInterval(id);
   }, [!!progress]);
 
-  const statusLabel: Record<AppState['agentStatus'], string> = {
-    offline: '离线',
-    starting: '启动中…',
-    ready: '就绪',
-    running: '运行中',
-  };
-
   const changes = sessionChangeTotals(state.chat);
   const lastTurn = [...state.chat].reverse().find((c): c is Extract<ChatItem, { kind: 'turn' }> => c.kind === 'turn');
   const lastTurnSec = lastTurn ? Math.max(0, Math.round(((lastTurn.endedAt ?? Date.now()) - lastTurn.startedAt) / 1000)) : 0;
@@ -278,10 +271,7 @@ function AgentSection({ state }: { state: AppState }) {
         <span className="ip-row-icon"><Bot size={13}/></span>
         <span className="ip-section-label">智能体</span>
         <span className="ip-row-spacer"/>
-        <span className={`ip-agent-status ip-agent-${state.agentStatus}`}>
-          {state.agentStatus === 'running' && <Loader2 size={11} className="spin"/>}
-          {statusLabel[state.agentStatus]}
-        </span>
+        {state.agentStatus === 'running' && <span className="ip-agent-status ip-agent-running"><Loader2 size={11} className="spin"/>运行中</span>}
         <span className="ip-section-chevron">{open ? <ChevronDown size={13}/> : <ChevronRight size={13}/>}</span>
       </button>
       {open && (
@@ -334,7 +324,7 @@ function AgentSection({ state }: { state: AppState }) {
           ) : (
             <div className="ip-row">
               <span style={{ fontSize: 'var(--fs-2)', color: 'var(--fg-dim)' }}>
-                {state.agentStatus === 'offline' ? '尚未连接 · 发送消息时自动连接' : '还没有工作记录'}
+                还没有工作记录
               </span>
             </div>
           )}

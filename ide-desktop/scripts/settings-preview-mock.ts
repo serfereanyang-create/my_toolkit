@@ -26,6 +26,7 @@ export type PreviewScenario = 'filled' | 'empty';
 const params = new URLSearchParams(window.location.search);
 export const previewScenario: PreviewScenario = params.get('scenario') === 'empty' ? 'empty' : 'filled';
 const FILLED = previewScenario === 'filled';
+export const PREVIEW_WORKSPACE_ROOT = FILLED ? 'C:\\Users\\preview\\project' : undefined;
 
 // Failure injection for the settings pages' error states: `?fail=key,key`
 // makes only the named host calls reject, leaving every other namespace at the
@@ -321,7 +322,6 @@ const PLUGIN_CATALOG = [
   { id: 'presentations', name: 'Presentations', desc: '创建和编辑演示文稿', category: 'artifacts', requires: 'none', platforms: null, route: null },
   { id: 'template', name: 'Template Creator', desc: '从参考内容创建或更新可复用模板', category: 'artifacts', requires: 'none', platforms: null, route: null },
   { id: 'browser', name: '浏览器', desc: '通过 YOYcode 控制应用内浏览器', category: 'tools', requires: 'none', platforms: null, route: 'browser' },
-  { id: 'computer', name: '电脑', desc: '从 YOYcode 控制 Windows 应用', category: 'tools', requires: 'platform', platforms: ['win32'], route: null },
   { id: 'visualize', name: 'Visualize', desc: '将想法和数据转化为交互式可视化内容', category: 'artifacts', requires: 'none', platforms: null, route: null },
   { id: 'snippets', name: '片段库', desc: '可复用代码片段与 {{变量}} 模板', category: 'workflow', requires: 'none', platforms: null, route: 'snippets' },
   { id: 'bookmarks', name: '书签', desc: '行级书签、批注与跨文件跳转', category: 'workflow', requires: 'workspace', platforms: null, route: 'bookmarks' },
@@ -336,7 +336,7 @@ const PLUGIN_CATALOG = [
 ] as const;
 
 function pluginStatus() {
-  const workspaceRoot = FILLED ? 'C:\\Users\\preview\\project' : null;
+  const workspaceRoot = PREVIEW_WORKSPACE_ROOT ?? null;
   // A workspace without a git repo is a real state and exercises the
   // unavailable badge (see PluginStatusEntry.reason).
   const hasGit = false;
@@ -400,13 +400,73 @@ const CLEANUP_ANALYSIS = {
 /* ── Host API ─────────────────────────────────────────────────────────────── */
 
 const ok = { ok: true } as const;
+type PreviewWorktree = {
+  id: string;
+  name: string;
+  path: string;
+  head: string;
+  branch: string | null;
+  detached: boolean;
+  locked: boolean;
+  prunable: boolean;
+  current: boolean;
+  managed: boolean;
+  status: 'active' | 'archived';
+  createdAt?: number;
+  archivedAt?: number;
+};
+let previewWorktreeCounter = 1;
+let previewWorktrees: PreviewWorktree[] = FILLED
+  ? [{
+    id: 'preview-worktree-main', name: '当前工作区', path: 'C:\\Users\\preview\\workspace',
+    head: '0123456789abcdef0123456789abcdef01234567', branch: 'main', detached: false,
+    locked: false, prunable: false, current: true, managed: false, status: 'active' as const,
+  }]
+  : [];
+
+function previewWorktreePreferences() {
+  return (window as unknown as { settingsPreviewState?: DesktopSettings }).settingsPreviewState?.preferences
+    ?? PREVIEW_SETTINGS.preferences
+    ?? {};
+}
+
+function previewWorktreeRoot(): string {
+  const configured = previewWorktreePreferences().worktreeRoot;
+  return typeof configured === 'string' && configured.trim() ? configured.trim() : 'C:\\Users\\preview\\worktrees';
+}
+
+function previewKeepLimit(): number {
+  const configured = previewWorktreePreferences().worktreeKeepLimit;
+  return typeof configured === 'number' && Number.isFinite(configured)
+    ? Math.max(1, Math.min(100, Math.trunc(configured)))
+    : 15;
+}
+
+function previewRetention(keepId: string) {
+  const report = { archived: [] as string[], skipped: [] as Array<{ id: string; reason: string }> };
+  if (previewWorktreePreferences().worktreeAutoDelete === false) return report;
+  const active = previewWorktrees.filter((entry) => entry.managed && entry.status === 'active');
+  let excess = active.length - previewKeepLimit();
+  for (const entry of [...active].sort((left, right) => (left.createdAt ?? 0) - (right.createdAt ?? 0))) {
+    if (excess <= 0) break;
+    if (entry.id === keepId) continue;
+    if (entry.current) { report.skipped.push({ id: entry.id, reason: '当前工作树不可归档' }); continue; }
+    if (entry.locked) { report.skipped.push({ id: entry.id, reason: '已锁定的工作树不可归档' }); continue; }
+    if (entry.prunable) { report.skipped.push({ id: entry.id, reason: '不可用的工作树不可归档' }); continue; }
+    const archivedAt = Date.now();
+    previewWorktrees = previewWorktrees.map((item) => item.id === entry.id ? { ...item, status: 'archived', archivedAt } : item);
+    report.archived.push(entry.id);
+    excess -= 1;
+  }
+  return report;
+}
 
 /**
  * Every namespace/method below is read by at least one page under
  * src/components/Settings/ (or by a panel that page mounts):
- *   settings, usage, keybindings, plugins, computer, preview, sessions,
+ *   settings, usage, keybindings, plugins, computer, hooks, preview, sessions,
  *   sessionCleanup, backgroundApp, backgroundBrowser, workspace, appearance,
- *   fs, clipboard, connectivity, secrets.
+ *   fs, clipboard, connectivity, secrets, git, worktrees.
  * Anything else is deliberately absent so a page that starts depending on a new
  * namespace fails loudly (React unmounts, the probe reports a blank page)
  * instead of silently rendering an empty shell.
@@ -416,6 +476,15 @@ const previewHost = {
     get: async () => PREVIEW_SETTINGS,
     set: async () => PREVIEW_SETTINGS,
   },
+  hooks: {
+    get: async () => FILLED ? {
+      version: 1,
+      enabled: true,
+      beforeTool: { enabled: true, command: 'node .aicode/hooks/check.mjs', timeoutMs: 5000 },
+    } : { version: 1, enabled: false },
+    set: async (config: unknown) => config,
+    validate: async (config: unknown) => ({ ok: true, errors: [], config }),
+  },
   // 模型 page: the 测试连接 button (event handler, not on render).
   connectivity: {
     test: async () => ({ ok: true, status: 200, latencyMs: 42, message: '测试连接成功' }),
@@ -423,6 +492,67 @@ const previewHost = {
   secrets: {
     setApiKey: async () => ({ configured: true, hint: 'saved' }),
     hasApiKey: async () => ({ configured: true, hint: 'saved' }),
+  },
+  git: {
+    worktrees: async () => ({
+      ok: true,
+      worktrees: FILLED
+        ? [{
+          path: 'C:\\Users\\preview\\workspace',
+          head: '0123456789abcdef0123456789abcdef01234567',
+          branch: 'main',
+          detached: false,
+          locked: false,
+          prunable: false,
+          current: true,
+        }]
+        : [],
+    }),
+  },
+  worktrees: {
+    list: async () => {
+      failIf('worktrees.list');
+      return {
+        ok: true,
+        repositoryRoot: 'C:\\Users\\preview\\workspace',
+        currentPath: 'C:\\Users\\preview\\workspace',
+        rootDirectory: previewWorktreeRoot(),
+        worktrees: previewWorktrees.map((entry) => ({ ...entry })),
+      };
+    },
+    create: async (input: { name: string }) => {
+      failIf('worktrees.create');
+      const id = `preview-worktree-${previewWorktreeCounter++}`;
+      const root = previewWorktreeRoot().replace(/[\\/]+$/, '');
+      const entry = {
+        id, name: input.name, path: `${root}\\${id}`,
+        head: '0123456789abcdef0123456789abcdef01234567', branch: null, detached: true,
+        locked: false, prunable: false, current: false, managed: true, status: 'active' as const,
+        createdAt: Date.now(),
+      };
+      previewWorktrees = [...previewWorktrees, entry];
+      return { ok: true, entry, cleanup: previewRetention(id) };
+    },
+    archive: async (id: string) => {
+      failIf('worktrees.archive');
+      const entry = previewWorktrees.find((item) => item.id === id);
+      if (!entry || !entry.managed || entry.current || entry.locked || entry.prunable) return { ok: false, error: '当前或不可用的工作树不能归档' };
+      const next = { ...entry, status: 'archived' as const };
+      previewWorktrees = previewWorktrees.map((item) => item.id === id ? next : item);
+      return { ok: true, entry: next };
+    },
+    restore: async (id: string) => {
+      failIf('worktrees.restore');
+      const entry = previewWorktrees.find((item) => item.id === id);
+      if (!entry || !entry.managed || entry.status !== 'archived') return { ok: false, error: '工作树不可恢复' };
+      const next = { ...entry, status: 'active' as const };
+      previewWorktrees = previewWorktrees.map((item) => item.id === id ? next : item);
+      return { ok: true, entry: next };
+    },
+    reveal: async (id: string) => {
+      failIf('worktrees.reveal');
+      return { ok: previewWorktrees.some((item) => item.id === id && item.status === 'active') };
+    },
   },
   usage: {
     summary: async (days: 7 | 30 | 90) => summaryFor(days),

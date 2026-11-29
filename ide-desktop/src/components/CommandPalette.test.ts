@@ -25,9 +25,6 @@ function catalog(): CommandEntry[] {
     toggleSideChat: noop,
     toggleBrowser: noop,
     toggleWorkDetails: noop,
-    togglePreview: noop,
-    toggleNotes: noop,
-    toggleWorkspaceTools: noop,
     openSettings: noop,
     openWorkspace: noop,
     openQuickOpen: noop,
@@ -74,6 +71,10 @@ describe('command palette catalog', () => {
     expect(catalog().find((cmd) => cmd.id === 'chat.cancel')?.enabled).toBe(false);
   });
 
+  it('keeps computer control as an agent capability instead of a standalone view', () => {
+    expect(catalog().some((cmd) => cmd.id === 'view.computer')).toBe(false);
+  });
+
   it('prints each group under one header', () => {
     // The catalog declares the settings rows last but interleaves groups, and
     // headers are derived from runs of the same group. Feeding the raw
@@ -106,20 +107,13 @@ describe('command palette catalog', () => {
 describe('overlay placement', () => {
   const app = readFileSync(join(__dirname, '..', 'App.tsx'), 'utf8');
 
-  it('mounts the notes drawer outside .main', () => {
-    // The drawer is grid track 3 of .chat-shell, like the inspector and the
-    // browser panel, so it must be a direct child of the shell. Inside .main
-    // it would join .main's own grid instead — and as a position:fixed child
-    // it anchored to .main, which is a size container, so it slid into the
-    // middle of the conversation whenever a side panel narrowed that column.
-    const mainStart = app.indexOf('<div className="main">');
-    const drawer = app.indexOf('<SessionNotesDrawer');
-    // The first sibling after .main closes is PreviewSidebar; the close tag
-    // sits between them. Locate that boundary by the drawer's own comment
-    // block, which starts right after it.
-    const afterMain = app.indexOf('</div>', app.indexOf('onManageModels'));
+  it('keeps the conversation shell structure stable', () => {
+    const mainStart = app.indexOf('className="main"');
+    const composerStart = app.indexOf('<Composer', mainStart);
+    const manageModels = app.indexOf('onManageModels', composerStart);
     expect(mainStart).toBeGreaterThan(-1);
-    expect(afterMain).toBeGreaterThan(mainStart);
-    expect(drawer).toBeGreaterThan(afterMain);
+    expect(composerStart).toBeGreaterThan(mainStart);
+    expect(manageModels).toBeGreaterThan(composerStart);
+    expect(app.includes('SessionNotesDrawer')).toBe(false);
   });
 });

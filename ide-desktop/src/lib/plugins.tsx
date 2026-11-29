@@ -5,8 +5,8 @@
  * consume, so the two views can never disagree about which plugins exist.
  */
 import {
-  FileText, FileType2, Sheet, Presentation, LayoutTemplate, Globe, Monitor,
-  Sparkles, Braces, BookmarkCheck, History, BarChart3, StickyNote, MessagesSquare,
+  FileText, FileType2, Sheet, Presentation, LayoutTemplate, Globe,
+  Sparkles, Braces, BookmarkCheck, History, BarChart3, MessagesSquare,
   CalendarClock, GitBranch, Gauge, TerminalSquare,
 } from 'lucide-react';
 import type { ReactNode } from 'react';
@@ -25,13 +25,11 @@ const PRESENTATION: Record<string, PluginMeta> = {
   presentations: { icon: <Presentation size={18} />, tint: '#e8a13a' },
   template: { icon: <LayoutTemplate size={18} />, tint: '#9b8cf0' },
   browser: { icon: <Globe size={18} />, tint: '#4b9ff0' },
-  computer: { icon: <Monitor size={18} />, tint: '#4bb0e0' },
   visualize: { icon: <Sparkles size={18} />, tint: '#4b83f0' },
   snippets: { icon: <Braces size={18} />, tint: '#3aa675' },
   bookmarks: { icon: <BookmarkCheck size={18} />, tint: '#e8a13a' },
   history: { icon: <History size={18} />, tint: '#5b5fc7' },
   census: { icon: <BarChart3 size={18} />, tint: '#2b7a9e' },
-  notes: { icon: <StickyNote size={18} />, tint: '#c2622a' },
   'session-search': { icon: <MessagesSquare size={18} />, tint: '#a044c4' },
   automation: { icon: <CalendarClock size={18} />, tint: '#4b83f0' },
   git: { icon: <GitBranch size={18} />, tint: '#c0453c' },
@@ -54,6 +52,8 @@ export type PluginDef = {
   requires: 'none' | 'workspace' | 'git' | 'platform';
   platforms: string[] | null;
   route: string | null;
+  /** Backend capability kept out of ordinary plugin pickers. */
+  internal?: boolean;
 };
 
 /** Shape as delivered by desktop.plugins.status(). */
@@ -65,6 +65,12 @@ export type PluginStatus = {
   platform: string;
 };
 
+export type WorkspacePluginDef = {
+  name: string;
+  description: string;
+  risk: 'shell' | 'write';
+};
+
 export const CATEGORY_LABEL: Record<PluginCategory, string> = {
   artifacts: '文档工件',
   tools: '工具',
@@ -74,7 +80,7 @@ export const CATEGORY_LABEL: Record<PluginCategory, string> = {
 
 /** Plugins enabled by default on first run (mirrors the old hardcoded list). */
 export const DEFAULT_ENABLED_IDS: string[] = [
-  'documents', 'pdf', 'spreadsheets', 'browser', 'visualize', 'snippets', 'notes', 'terminal',
+  'documents', 'pdf', 'spreadsheets', 'presentations', 'browser', 'visualize', 'snippets', 'terminal',
 ];
 
 /** Stable ordering for grouped rendering. */

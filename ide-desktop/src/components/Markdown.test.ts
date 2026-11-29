@@ -4,6 +4,57 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { Markdown, parseBlocks } from './Markdown';
 
 describe('parseBlocks', () => {
+  it('does not treat explicit breaks inside multiline inline code as prose', () => {
+    for (const [text, code] of [['``alpha  \nbeta``', 'alpha   beta'], ['``alpha\\\nbeta``', 'alpha\\ beta']]) {
+      const html = renderToStaticMarkup(createElement(Markdown, { text }));
+      expect(html).toContain(`<code class="md-code-inline">${code}</code>`);
+      expect(html).not.toContain('<br');
+    }
+  });
+
+  it('parses a long nontrailing backslash run within an interactive frame budget', () => {
+    const text = 'a' + '\\'.repeat(32_000) + 'b\nc';
+    const start = performance.now();
+    expect(parseBlocks(text)).toEqual([{ kind: 'p', text: text.replace('\n', ' ') }]);
+    expect(performance.now() - start).toBeLessThan(150);
+  });
+
+  it('keeps nested shorter fences inside a longer fenced example', () => {
+    expect(parseBlocks('````markdown\n```ts\nconst x = 1;\n```\n````\n\n结尾')).toEqual([
+      { kind: 'code', lang: 'markdown', text: '```ts\nconst x = 1;\n```' },
+      { kind: 'p', text: '结尾' },
+    ]);
+  });
+
+  it('supports tilde fences and only closes a matching bare fence', () => {
+    expect(parseBlocks('  ~~~ts\nconst x = 1;\n```\n~~~still code\n  ~~~~\n完成')).toEqual([
+      { kind: 'code', lang: 'ts', text: 'const x = 1;\n```\n~~~still code' },
+      { kind: 'p', text: '完成' },
+    ]);
+  });
+
+  it('preserves explicit line breaks without changing ordinary soft wraps', () => {
+    const html = renderToStaticMarkup(createElement(Markdown, { text: '第一行  \n第二行\\\n第三行\n自然续行' }));
+    expect(html).toContain('第一行<br/>第二行<br/>第三行 自然续行');
+  });
+
+  it('renders literal backticks and escaped pipes inside table code', () => {
+    const html = renderToStaticMarkup(createElement(Markdown, { text: '| 表达式 | 结果 |\n| --- | --- |\n| ``a `b` \\| c`` | 通过 |' }));
+    expect(html).toContain('<code class="md-code-inline">a `b` | c</code>');
+    expect(html).toContain('<td>通过</td>');
+  });
+
+  it('does not convert mismatched table columns into a truncated table', () => {
+    expect(parseBlocks('| 甲 | 乙 |\n| --- | --- | --- |\n| 一 | 二 | 三 |').some(b => b.kind === 'table')).toBe(false);
+  });
+
+  it('renders dividers and strikethrough without interpreting raw HTML', () => {
+    const html = renderToStaticMarkup(createElement(Markdown, { text: '前文\n\n---\n\n~~删除~~ 和 __强调__ <script>alert(1)</script>' }));
+    expect(html).toContain('class="md-rule"');
+    expect(html).toContain('<del>删除</del>');
+    expect(html).toContain('<strong>强调</strong>');
+    expect(html).not.toContain('<script>');
+  });
   it('parses fenced code blocks with a language tag', () => {
     const blocks = parseBlocks('```ts\nconst x = 1;\n```');
     expect(blocks).toEqual([{ kind: 'code', lang: 'ts', text: 'const x = 1;' }]);

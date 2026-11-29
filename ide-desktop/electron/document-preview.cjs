@@ -52,6 +52,7 @@ function createDocumentPreviewService({
   realpathSync = fsSync.realpathSync,
   statSync = fsSync.statSync,
   resolveAbsolutePath,
+  selectedEntry,
 } = {}) {
   /**
    * @param kind 'docx' | 'xlsx' | 'pptx'
@@ -64,7 +65,8 @@ function createDocumentPreviewService({
 
     let abs;
     try {
-      abs = await resolveAbsolutePath(relativePath);
+      const selected = selectedEntry?.(token, relativePath);
+      abs = selected ? selected.absolutePath : await resolveAbsolutePath(relativePath);
     } catch (error) {
       // A missing file is the ordinary case here — the renderer can hold a
       // stale path — and the caller's path-error helper reports it as a plain
@@ -79,7 +81,9 @@ function createDocumentPreviewService({
 
     let real;
     try { real = realpathSync(abs); } catch { return { ok: false, error: '文件不存在，可能已被移动或删除' }; }
-    try { assertInsideRoot(real, root); } catch (error) { return { ok: false, error: error.message }; }
+    const selected = selectedEntry?.(token, relativePath);
+    if (selected && path.resolve(real) !== path.resolve(selected.absolutePath)) return { ok: false, error: '所选文件的位置已变化，请重新选择' };
+    try { assertInsideRoot(real, selected ? selected.fileRoot : root); } catch (error) { return { ok: false, error: error.message }; }
 
     const ext = path.extname(real).toLowerCase();
     if (!allowed.includes(ext)) {

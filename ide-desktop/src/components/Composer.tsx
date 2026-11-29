@@ -1,5 +1,5 @@
 import { Plus, ShieldCheck, ArrowUp, Square, Gauge, Terminal, AtSign, FileEdit, ChevronDown, Paperclip, LoaderCircle } from 'lucide-react';
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useReducer, useRef, useState } from 'react';
 import type { CSSProperties } from 'react';
 import type { AppState, QueuedMessage, ReasoningEffort, ToolScope } from '../types';
 import { PluginMenu, type PluginItem } from './PluginMenu';
@@ -21,6 +21,8 @@ import { contextBudget, estimateTokens, tokenBreakdown } from '../lib/tokenEstim
 import { appNotice } from './ToastLayer';
 import { composerDraftScope, type ComposerDraftStore, type ComposerSubmission } from '../lib/composerDraft';
 import { useComposerDraft } from '../lib/useComposerDraft';
+import { composerPaneReducer, type ComposerPane } from '../lib/composerPane';
+import './composer-workbench.css';
 
 /**
  * 原生能力按需取，不在模块顶层读 window：node 环境下的组件测试没有
@@ -38,14 +40,15 @@ const nativeAttachmentApi = () => (globalThis as unknown as { zcodeDesktop?: Nat
 /** 选择器里能挑的东西：和拖拽/粘贴允许的类型保持一致。 */
 const ATTACHMENT_FILTERS = [{
   name: '图片与文档',
-  extensions: ['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'pdf', 'txt', 'md', 'json', 'csv', 'docx', 'xlsx', 'ts', 'tsx', 'js', 'py'],
+  extensions: ['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'pdf', 'txt', 'md', 'json', 'csv', 'docx', 'xlsx', 'html', 'htm', 'ts', 'tsx', 'js', 'py'],
 }];
 
 // approvalLabel is imported from ApprovalMenu and used via approvalMenuLabel below.
 // No local duplicate needed.
 
-export function Composer({ state, prefill, draftStore, onPrefillConsumed, onSubmit, onCancel, onPickApproval, onPickPlugin, onPickModel, onPickEffort, onPickToolScope, onManageModels, terminalOutput, queue, queuePaused, onQueueResume, onQueueSendNow, onQueueEdit, onQueueRemove }: {
+export function Composer({ state, sessionSwitching = false, prefill, draftStore, onPrefillConsumed, onSubmit, onCancel, onPickApproval, onPickPlugin, onPickModel, onPickEffort, onPickToolScope, onManageModels, terminalOutput, queue, queuePaused, onQueueResume, onQueueSendNow, onQueueEdit, onQueueRemove }: {
   state: AppState;
+  sessionSwitching?: boolean;
   prefill?: { text: string; nonce: number } | null;
   draftStore?: ComposerDraftStore;
   onPrefillConsumed?: (nonce: number) => void;
@@ -78,15 +81,15 @@ export function Composer({ state, prefill, draftStore, onPrefillConsumed, onSubm
   const autoPromptRef = useRef<string | null>(null);
   textRef.current = text;
   const [isDragging, setIsDragging] = useState(false);
-  const [menuOpen, setMenuOpen] = useState(false);
-  const [modelMenuOpen, setModelMenuOpen] = useState(false);
-  const [thinkingMenuOpen, setThinkingMenuOpen] = useState(false);
-  const [toolScopeMenuOpen, setToolScopeMenuOpen] = useState(false);
-  const [approvalMenuOpen, setApprovalMenuOpen] = useState(false);
-  const [contextMenuOpen, setContextMenuOpen] = useState(false);
-  const [slashMenuOpen, setSlashMenuOpen] = useState(false);
+  const [pane, dispatchPane] = useReducer(composerPaneReducer, null);
+  const menuOpen = pane === 'plugins', modelMenuOpen = pane === 'model';
+  const thinkingMenuOpen = pane === 'thinking', toolScopeMenuOpen = pane === 'scope';
+  const approvalMenuOpen = pane === 'approval', contextMenuOpen = pane === 'context';
+  const slashMenuOpen = pane === 'slash', mentionOpen = pane === 'mention';
+  const openPane = (next: ComposerPane) => dispatchPane({ type: 'open', pane: next });
+  const closePane = (closing: ComposerPane) => dispatchPane({ type: 'close', pane: closing });
+  const togglePane = (next: ComposerPane) => dispatchPane({ type: 'toggle', pane: next });
   const [slashQuery, setSlashQuery] = useState('');
-  const [mentionOpen, setMentionOpen] = useState(false);
   const [mentionQuery, setMentionQuery] = useState('');
   const [mentionAtIndex, setMentionAtIndex] = useState(-1);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -99,16 +102,17 @@ export function Composer({ state, prefill, draftStore, onPrefillConsumed, onSubm
       textarea.style.height = `${Math.min(180, Math.max(56, textarea.scrollHeight))}px`;
     };
     resize();
-    let width = textarea.clientWidth;
+    let width = textarea.getBoundingClientRect().width;
+    let resizeFrame: number | null = null;
     const observer = new ResizeObserver((entries) => {
-      const nextWidth = entries[0]?.contentRect.width;
+      const nextWidth = entries[0]?.borderBoxSize?.[0]?.inlineSize ?? entries[0]?.contentRect.width;
       if (nextWidth !== undefined && nextWidth !== width) {
         width = nextWidth;
-        resize();
+        if (resizeFrame === null) resizeFrame = requestAnimationFrame(() => { resizeFrame = null; resize(); });
       }
     });
     observer.observe(textarea);
-    return () => observer.disconnect();
+    return () => { observer.disconnect(); if (resizeFrame !== null) cancelAnimationFrame(resizeFrame); };
   }, [text]);
 
   // Codex-style input history: persisted via localStorage, recalled with ↑/↓.
@@ -118,9 +122,8 @@ export function Composer({ state, prefill, draftStore, onPrefillConsumed, onSubm
 
   useEffect(() => {
     setHistoryIndex(-1);
-    setMentionOpen(false);
+    dispatchPane({ type: 'reset' });
     setMentionQuery('');
-    setSlashMenuOpen(false);
   }, [draftScope]);
 
   // 常规页开关的真实消费点：发送快捷键、上下文用量入口、插件入口。
@@ -155,7 +158,11 @@ export function Composer({ state, prefill, draftStore, onPrefillConsumed, onSubm
     previousFilesRef.current = attachedFiles;
   }, [attachedFiles]);
 
-  const running = state.agentStatus === 'running' || state.agentStatus === 'starting';
+  // `agentStatus` can briefly lag a lost/late lifecycle event. The stop button
+  // must reflect actual work, otherwise a completed pure-chat turn leaves a
+  // black stop button visible and every new prompt is treated as queued.
+  const hasOpenTurn = state.chat.some((item) => item.kind === 'turn' && item.endedAt === undefined);
+  const running = hasOpenTurn || state.agentStatus === 'starting';
 
   // Live token output speed while the agent streams — Reasonix-style: count
   // EVERYTHING the model streams this turn, not just the final answer. During
@@ -197,8 +204,8 @@ export function Composer({ state, prefill, draftStore, onPrefillConsumed, onSubm
     return () => window.clearInterval(timer);
   }, [running]);
   const provider = state.settings?.providers.find((item) => item.id === state.settings?.activeProviderId);
-  const model = provider?.model ?? 'mock-code-agent-v1';
-  const modelLabel = model;
+  const model = provider?.model ?? '';
+  const modelLabel = model || '选择模型';
   const effortKey = `${state.settings?.activeProviderId ?? ''}/${model}`;
   const reasoningCapability = modelReasoningCapability(provider);
   const effort = state.settings?.preferences?.reasoningEffortByModel?.[effortKey]
@@ -206,9 +213,12 @@ export function Composer({ state, prefill, draftStore, onPrefillConsumed, onSubm
     ?? reasoningCapability.options[0]
     ?? 'auto';
   const toolScope = (state.settings?.preferences?.toolScope as ToolScope | undefined) ?? 'auto';
-  const contextWindow = provider?.models?.find((entry) => entry.id === model)?.contextWindow;
-  const contextRate = state.contextStats && contextWindow
-    ? Math.min(100, (state.contextStats.inputTokens / contextWindow) * 100) : null;
+  const reportedContext = state.contextStats?.model === model ? state.contextStats.contextWindow : undefined;
+  const configuredContext = provider?.models?.find((entry) => entry.id === model)?.contextWindow;
+  const contextWindow = typeof reportedContext === 'number' && Number.isFinite(reportedContext) && reportedContext > 0
+    ? reportedContext : typeof configuredContext === 'number' && Number.isFinite(configuredContext) && configuredContext > 0 ? configuredContext : undefined;
+  const contextRate = state.contextStats && Number.isFinite(state.contextStats.inputTokens) && contextWindow
+    ? Math.max(0, Math.min(100, ((state.contextStats.inputTokens + state.contextStats.cacheReadTokens) / contextWindow) * 100)) : null;
   const contextTitle = state.contextStats
     ? `上下文与缓存：输入 ${state.contextStats.inputTokens.toLocaleString()} 词元${contextRate !== null ? ` / ${contextRate.toFixed(1)}%` : ''}`
     : '上下文与缓存（完成一次真实请求后显示）';
@@ -226,7 +236,7 @@ export function Composer({ state, prefill, draftStore, onPrefillConsumed, onSubm
   // card also wins: upstream approval_overlay consumes Esc as "deny".
   useEffect(() => {
     function onKey(event: KeyboardEvent) {
-      if (event.key !== 'Escape') return;
+      if (event.defaultPrevented || event.key !== 'Escape' || event.isComposing) return;
       if (menuOpen || modelMenuOpen || thinkingMenuOpen || toolScopeMenuOpen
         || approvalMenuOpen || contextMenuOpen || slashMenuOpen || mentionOpen) return;
       const hasPendingApproval = state.chat.some((item) => item.kind === 'approval' && !item.decided);
@@ -239,7 +249,7 @@ export function Composer({ state, prefill, draftStore, onPrefillConsumed, onSubm
 
   async function submit() {
     const value = text.trim();
-    if (!value || submissionInFlight.current.has(draftScope)) return;
+    if (!value || sessionSwitching || submissionInFlight.current.has(draftScope)) return;
     submissionInFlight.current.add(draftScope);
     setPendingScopes(previous => [...previous, draftScope]);
     try {
@@ -262,6 +272,7 @@ export function Composer({ state, prefill, draftStore, onPrefillConsumed, onSubm
       const accepted = await onSubmit(value, files, mentions.length > 0 ? mentions : undefined, { scope: draftScope, draft: submitted });
       if (accepted === false) return;
       acknowledge(submitted);
+      if (activeDraftScope.current === draftScope) dispatchPane({ type: 'reset' });
       setHistoryIndex(-1);
       historyRef.current = pushInputHistory(value);
     } catch (error) {
@@ -283,9 +294,9 @@ export function Composer({ state, prefill, draftStore, onPrefillConsumed, onSubm
     // first condition already matched it. Merged into a single branch.
     if (newText.startsWith('/') && !newText.includes(' ')) {
       setSlashQuery(newText.slice(1));
-      setSlashMenuOpen(true);
+      openPane('slash');
     } else {
-      if (slashMenuOpen) setSlashMenuOpen(false);
+      closePane('slash');
     }
     const cursorPos = event.target.selectionStart ?? newText.length;
     const textBeforeCursor = newText.slice(0, cursorPos);
@@ -293,9 +304,9 @@ export function Composer({ state, prefill, draftStore, onPrefillConsumed, onSubm
     if (atMatch) {
       setMentionQuery(atMatch[1] ?? '');
       setMentionAtIndex(cursorPos - atMatch[0].length);
-      setMentionOpen(true);
+      openPane('mention');
     } else {
-      setMentionOpen(false);
+      closePane('mention');
     }
   }
 
@@ -306,7 +317,7 @@ export function Composer({ state, prefill, draftStore, onPrefillConsumed, onSubm
     setText(`${before}@${item.label}${after}`);
     autoPromptRef.current = null;
     setMentions((prev) => [...prev.filter((m) => m.id !== item.id), item]);
-    setMentionOpen(false);
+    closePane('mention');
     setMentionQuery('');
     setTimeout(() => textareaRef.current?.focus(), 0);
   }
@@ -439,8 +450,8 @@ export function Composer({ state, prefill, draftStore, onPrefillConsumed, onSubm
   }
 
   return (
-    <div className="composer-wrap">
-      <div className="composer-stack">
+    <div className="composer-wrap composer-workbench">
+      <div className="composer-stack" data-active-pane={pane ?? undefined}>
         <MessageQueue
           items={queue ?? []}
           paused={queuePaused}
@@ -450,44 +461,46 @@ export function Composer({ state, prefill, draftStore, onPrefillConsumed, onSubm
           onRemove={onQueueRemove ?? (() => {})}
         />
         {menuOpen && (
-          <PluginMenu prefs={prefs} onClose={() => setMenuOpen(false)}
-            onPick={(plugin) => { setMenuOpen(false); onPickPlugin(plugin); }} />
+          <PluginMenu prefs={prefs} onClose={() => closePane('plugins')}
+            onPick={(plugin) => { closePane('plugins'); onPickPlugin(plugin); }} />
         )}
         {modelMenuOpen && state.settings && (
           <ModelMenu providers={state.settings.providers} activeProviderId={state.settings.activeProviderId}
             activeModel={model} onPick={onPickModel} onManage={onManageModels}
-            onClose={() => setModelMenuOpen(false)} />
+            onClose={() => closePane('model')} />
         )}
         {thinkingMenuOpen && (
-          <ThinkingMenu value={effort} capability={reasoningCapability} onPick={onPickEffort} onClose={() => setThinkingMenuOpen(false)} />
+          <ThinkingMenu value={effort} capability={reasoningCapability} onPick={onPickEffort} onClose={() => closePane('thinking')} />
         )}
         {toolScopeMenuOpen && (
-          <ToolScopeMenu value={toolScope} sessionId={state.activeSessionId} onPick={onPickToolScope} onClose={() => setToolScopeMenuOpen(false)} />
+          <ToolScopeMenu value={toolScope} sessionId={state.activeSessionId} onPick={onPickToolScope} onClose={() => closePane('scope')} />
         )}
         {approvalMenuOpen && (
-          <ApprovalMenu value={approval} onPick={(v) => { onPickApproval(v); setApprovalMenuOpen(false); }} onClose={() => setApprovalMenuOpen(false)} />
+          <ApprovalMenu value={approval} onPick={(v) => { onPickApproval(v); closePane('approval'); }} onClose={() => closePane('approval')} />
         )}
         {contextMenuOpen && (
-          <ContextStatsMenu stats={state.contextStats} provider={provider} onClose={() => setContextMenuOpen(false)} />
+          <ContextStatsMenu stats={state.contextStats} provider={provider} compaction={state.contextCompaction} onClose={() => closePane('context')} />
         )}
         {slashMenuOpen && (
           <SlashCommandMenu
+            inline anchorRef={textareaRef}
             initialQuery={slashQuery}
-            onPick={(command) => { setText(command + ' '); setSlashMenuOpen(false); setSlashQuery(''); }}
-            onClose={() => { setSlashMenuOpen(false); setSlashQuery(''); }} />
+            onPick={(command) => { setText(command + ' '); closePane('slash'); setSlashQuery(''); window.requestAnimationFrame(() => textareaRef.current?.focus()); }}
+            onClose={() => { closePane('slash'); setSlashQuery(''); }} />
         )}
         {mentionOpen && (
           <MentionPicker query={mentionQuery} tree={state.tree} terminalOutput={terminalOutput}
-            onPick={handleMentionPick} onClose={() => setMentionOpen(false)} />
+            onPick={handleMentionPick} onClose={() => closePane('mention')} />
         )}
         <div className={`composer ${isDragging ? 'dragging' : ''}`}
           onDrop={handleDrop} onDragOver={handleDragOver} onDragLeave={handleDragLeave}>
+          <div className="composer-editor">
           {mentions.length > 0 && (
             <div className="composer-mentions">
               {mentions.map((m) => (
                 <span key={m.id} className="mention-chip" title={m.path ?? ''}>
                   @{m.label}
-                  <button className="mention-chip-remove" onClick={() => removeMention(m.id)}>×</button>
+                  <button type="button" className="mention-chip-remove" aria-label={`移除引用 ${m.label}`} onClick={() => removeMention(m.id)}>×</button>
                 </span>
               ))}
             </div>
@@ -497,9 +510,11 @@ export function Composer({ state, prefill, draftStore, onPrefillConsumed, onSubm
             <textarea ref={textareaRef} value={text} onChange={handleTextChange}
               onPaste={handlePaste}
               aria-label="输入任务或问题"
+              aria-controls={slashMenuOpen ? 'composer-command-pane' : undefined}
+              aria-expanded={slashMenuOpen || undefined}
               placeholder="输入 / 查看命令" rows={1}
             onKeyDown={(event) => {
-              if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+              if (event.defaultPrevented || event.nativeEvent.isComposing || event.keyCode === 229) return;
               if (mentionOpen) return;
               // ↑/↓ history recall (Codex CLI behavior): ↑ from an empty box or
               // caret-at-start walks back; ↓ walks forward; manual edit resets.
@@ -536,87 +551,99 @@ export function Composer({ state, prefill, draftStore, onPrefillConsumed, onSubm
               if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); submit(); }
             }} />
           </div>
-          <div className="composer-bar">
+          </div>
+          <div className="composer-bar" onMouseDown={(event) => {
+            // Menu triggers own this gesture; document outside-click handlers
+            // must not close the current pane before its toggle click runs.
+            if ((event.target as Element).closest('button')) event.stopPropagation();
+          }}>
             <div className="composer-tools">
-            <button type="button" className="icon-button" title="添加附件" aria-label="添加附件"
-              onClick={() => { void attachFile(); }}><Paperclip size={15} /></button>
+            <button type="button" className="icon-button composer-attach" title="添加附件" aria-label="添加附件"
+              onClick={() => { dispatchPane({ type: 'reset' }); void attachFile(); }}><Paperclip size={15} /><span className="composer-tool-label">附件</span></button>
             {pluginsEnabled && (
               <button type="button" className={`icon-button ${menuOpen ? 'active' : ''}`} title="插件与文件" aria-label="插件与文件" aria-expanded={menuOpen}
-                onClick={() => setMenuOpen((o) => !o)}><Plus size={18} /></button>
+                onClick={() => togglePane('plugins')}><Plus size={18} /></button>
             )}
-            <button type="button" className={`icon-button ${mentionOpen ? 'active' : ''}`} title="引用文件/符号 (@)" aria-label="引用文件或符号" aria-expanded={mentionOpen}
+            <button type="button" className={`icon-button composer-mention ${mentionOpen ? 'active' : ''}`} title="引用文件/符号 (@)" aria-label="引用文件或符号" aria-expanded={mentionOpen}
               onClick={() => {
                 const start = textareaRef.current?.selectionStart ?? text.length;
                 const end = textareaRef.current?.selectionEnd ?? start;
                 setText(`${text.slice(0, start)}@${text.slice(end)}`);
                 setMentionAtIndex(start);
-                setMentionOpen(true);
+                openPane('mention');
                 setMentionQuery('');
                 window.requestAnimationFrame(() => {
                   textareaRef.current?.focus();
                   textareaRef.current?.setSelectionRange(start + 1, start + 1);
                 });
               }}>
-              <AtSign size={15} /></button>
+              <AtSign size={15} /><span className="composer-tool-label">引用</span></button>
             <button
               type="button"
               className={`composer-access ${approvalMenuOpen ? 'active' : ''}`}
               title="审批模式" aria-label={`审批模式：${approvalMenuLabel[approval] ?? approval}`} aria-expanded={approvalMenuOpen}
-              onClick={() => { setApprovalMenuOpen((o) => !o); setThinkingMenuOpen(false); setToolScopeMenuOpen(false); setModelMenuOpen(false); setContextMenuOpen(false); }}>
+              onClick={() => togglePane('approval')}>
               <ShieldCheck size={15} />{approvalMenuLabel[approval] ?? approval}</button>
             <button type="button" className={`icon-button ${slashMenuOpen ? 'active' : ''}`} title="斜杠命令" aria-label="斜杠命令" aria-expanded={slashMenuOpen}
-              onClick={() => setSlashMenuOpen((o) => !o)}><Terminal size={15} /></button>
+              onClick={() => togglePane('slash')}><Terminal size={15} /></button>
             </div>
+            <div className="composer-controls">
             <div className="composer-settings">
+            <span
+              className={`composer-rate composer-rate-inline${running && tokenRate !== null ? ' is-visible' : ''}`}
+              title={running && tokenRate !== null ? '按当前流式输出估算' : undefined}
+              role={running && tokenRate !== null ? 'status' : undefined}
+              aria-hidden={running && tokenRate !== null ? undefined : true}
+            >
+              <span className="composer-rate-value">约 {running && tokenRate !== null ? tokenRate : '—'}</span>
+              <span> 词元/秒</span>
+            </span>
+            <button type="button" className={`composer-model ${modelMenuOpen ? 'active' : ''}`} title={`选择模型：${provider?.label ?? ''} ${model}`} aria-label="选择模型" aria-expanded={modelMenuOpen}
+              onClick={() => togglePane('model')}>
+              <span className="composer-model-label">{modelLabel}</span><ChevronDown size={12} /></button>
+            <button type="button" className={`composer-effort ${thinkingMenuOpen ? 'active' : ''}`} title="思考强度" aria-label={`思考强度：${effortLabel[effort]}`} aria-expanded={thinkingMenuOpen}
+              onClick={() => togglePane('thinking')}>
+              <Gauge size={15} /><span>{effortLabel[effort]}</span></button>
             {showContextUsage && (
               <button type="button"
                 className={`composer-context ${contextMenuOpen ? 'active' : ''} ${state.contextStats ? 'has-data' : ''}`}
                 title={contextTitle} aria-label={contextTitle} aria-expanded={contextMenuOpen}
-                onClick={() => { setContextMenuOpen((o) => !o); setThinkingMenuOpen(false); setToolScopeMenuOpen(false); setModelMenuOpen(false); }}>
+                onClick={() => togglePane('context')}>
                 <span className="composer-context-ring" style={{ '--context-pct': `${contextRate ?? 0}%` } as CSSProperties} />
               </button>
             )}
-            <button type="button" className={`composer-model ${modelMenuOpen ? 'active' : ''}`} title={`选择模型：${provider?.label ?? ''} ${model}`} aria-label="选择模型" aria-expanded={modelMenuOpen}
-              onClick={() => { setModelMenuOpen((o) => !o); setThinkingMenuOpen(false); setToolScopeMenuOpen(false); setContextMenuOpen(false); }}>
-              <span className="composer-model-label">{modelLabel}</span><ChevronDown size={12} /></button>
-            <button type="button" className={`composer-effort ${thinkingMenuOpen ? 'active' : ''}`} title="思考强度" aria-label={`思考强度：${effortLabel[effort]}`} aria-expanded={thinkingMenuOpen}
-              onClick={() => { setThinkingMenuOpen((o) => !o); setToolScopeMenuOpen(false); setModelMenuOpen(false); setContextMenuOpen(false); }}>
-              <Gauge size={15} /><span>{effortLabel[effort]}</span></button>
             </div>
-            {running
-              ? <button type="button" className="composer-send composer-stop" title="停止" aria-label="停止当前任务" onClick={onCancel}><Square size={15} /></button>
-              : <button type="button" className="composer-send" title={sending ? '正在发送' : '发送'} aria-label="发送消息" aria-busy={sending || undefined} onClick={() => { void submit(); }} disabled={!text.trim() || sending}>{sending ? <LoaderCircle size={17} /> : <ArrowUp size={17} />}</button>}
+            <div className="composer-submit-actions">
+              {running && !sessionSwitching && <button type="button" className="composer-send composer-stop" title="停止" aria-label="停止当前任务" onClick={onCancel}><Square size={15} /></button>}
+              <button type="button" className="composer-send" title={sessionSwitching ? '正在恢复会话' : sending ? '正在发送' : running ? '排队发送' : '发送'} aria-label="发送消息" aria-busy={sessionSwitching || sending || undefined} onClick={() => { void submit(); }} disabled={!text.trim() || sessionSwitching || sending}>{sessionSwitching || sending ? <LoaderCircle size={17} /> : <ArrowUp size={17} />}</button>
+            </div>
+            </div>
           </div>
         </div>
-        <div className="composer-footer">
-          <span className="composer-shortcut">{sendShortcut === 'mod-enter' ? 'Ctrl / ⌘ + Enter 发送' : 'Enter 发送 · Shift + Enter 换行'}</span>
-          <div className="composer-metrics">
-            {changeTotals && (
-              <span className="composer-changes" title={`本次会话累计变更：+${changeTotals.added} -${changeTotals.removed}`}>
-                <FileEdit size={13} />
-                <span className="composer-changes-add">+{changeTotals.added}</span>
-                <span className="composer-changes-del">-{changeTotals.removed}</span>
-              </span>
-            )}
-            {text.trim() ? (
-              <span
-                className={`composer-budget composer-budget-${draftBudget.level}`}
-                title={draftBreakdown
-                  ? `草稿约 ${draftTokens} 词元 / 可用 ${draftBudget.usable.toLocaleString()}（${(draftBudget.ratio * 100).toFixed(1)}%）\n`
-                    + `中文 ${draftBreakdown.cjk} · 拉丁 ${draftBreakdown.latin} · 数字 ${draftBreakdown.digit} · 路径 ${draftBreakdown.dense} · 符号 ${draftBreakdown.symbol}`
-                  : undefined}
-              >
-                {draftTokens.toLocaleString()} tk
-              </span>
-            ) : null}
-          {running && (
-            <span className="composer-hints composer-rate" role="status">
-              <span className="composer-rate-value">{tokenRate === null ? '…' : tokenRate}</span>
-              <span> tok/s</span>
-            </span>
-          )}
+        {(Boolean(changeTotals) || Boolean(text.trim())) && (
+          <div className="composer-footer">
+            <div className="composer-metrics">
+              {changeTotals && (
+                <span className="composer-changes" title={`本次会话累计变更：+${changeTotals.added} -${changeTotals.removed}`}>
+                  <FileEdit size={13} />
+                  <span className="composer-changes-add">+{changeTotals.added}</span>
+                  <span className="composer-changes-del">-{changeTotals.removed}</span>
+                </span>
+              )}
+              {text.trim() ? (
+                <span
+                  className={`composer-budget composer-budget-${contextWindow ? draftBudget.level : 'ok'}`}
+                  title={draftBreakdown
+                    ? `草稿估算 ${draftTokens} 词元${contextWindow ? ` / 模型窗口 ${contextWindow.toLocaleString()}（草稿占预留回复后容量的 ${(draftBudget.ratio * 100).toFixed(1)}%）` : ''}\n`
+                      + `中文 ${draftBreakdown.cjk} · 拉丁 ${draftBreakdown.latin} · 数字 ${draftBreakdown.digit} · 路径 ${draftBreakdown.dense} · 符号 ${draftBreakdown.symbol}`
+                    : undefined}
+                >
+                  约 {draftTokens.toLocaleString()} 词元
+                </span>
+              ) : null}
+            </div>
           </div>
-        </div>
+        )}
       </div>
     </div>
   );

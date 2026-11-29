@@ -1,0 +1,366 @@
+/* Composer owns its surfaces and breakpoints; the app theme supplies every color. */
+.composer-wrap.composer-workbench {
+  --composer-surface: var(--bg-input);
+  --composer-toolbar: color-mix(in srgb, var(--bg-side) 40%, var(--bg-input));
+  --composer-edge: var(--border-strong);
+  --composer-ink: var(--fg);
+  --composer-muted: var(--fg-muted);
+  overflow: visible;
+}
+
+.composer-workbench .composer-stack {
+  overflow: visible;
+}
+
+.composer-workbench .composer {
+  container: composer-workbench / inline-size;
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+  min-width: 0;
+  padding: 0;
+  overflow: visible;
+  border: 1px solid var(--composer-edge);
+  border-radius: 16px;
+  background: var(--composer-surface);
+  color: var(--composer-ink);
+  box-shadow: var(--shadow-surface);
+}
+
+.composer-workbench .composer:focus-within {
+  border-color: color-mix(in srgb, var(--fg) 38%, var(--composer-surface));
+  box-shadow: 0 0 0 1px var(--border-subtle), var(--shadow-surface);
+}
+
+.composer-workbench .composer-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+  padding: 18px 20px 12px;
+}
+
+.composer-workbench .composer-input-row {
+  display: flex;
+  align-items: stretch;
+  min-width: 0;
+  min-height: 88px;
+  gap: 0;
+}
+
+.composer-workbench .composer textarea {
+  display: block;
+  flex: 1 1 auto;
+  width: 100%;
+  min-width: 0;
+  min-height: 88px;
+  max-height: 180px;
+  padding: 2px 0 8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--composer-ink);
+  font: var(--fs-base)/1.75 var(--font-ui);
+  resize: none;
+  overflow-y: auto;
+  scrollbar-width: thin;
+}
+
+.composer-workbench .composer textarea::placeholder {
+  color: var(--fg-dim);
+  font-size: inherit;
+}
+
+.composer-workbench .composer textarea:focus-visible {
+  outline: none;
+}
+
+.composer-workbench .composer:has(textarea:focus-visible) {
+  outline: 2px solid var(--fg-muted);
+  outline-offset: 2px;
+}
+
+.composer-workbench .composer-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 16px;
+  min-width: 0;
+  margin: 0;
+  padding: 10px 12px;
+  border-top: 1px solid var(--border-subtle);
+  border-radius: 0 0 15px 15px;
+  background: var(--composer-toolbar);
+}
+
+.composer-workbench .composer-tools {
+  display: flex;
+  flex: 0 1 auto;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+  grid-column: auto;
+  grid-row: auto;
+}
+
+.composer-workbench .composer-tools .icon-button,
+.composer-workbench :is(.composer-access, .composer-model, .composer-effort, .composer-context) {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  gap: 6px;
+  height: 34px;
+  min-height: 34px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--composer-muted);
+  font: 500 var(--fs-2)/1 var(--font-ui);
+  white-space: nowrap;
+  word-break: normal;
+  writing-mode: horizontal-tb;
+  box-shadow: none;
+  cursor: pointer;
+}
+
+.composer-workbench .composer-tools .icon-button {
+  width: 32px;
+  padding: 0;
+}
+
+.composer-workbench .composer-tools :is(.composer-attach, .composer-mention) {
+  width: auto;
+  padding-inline: 8px;
+}
+
+.composer-workbench .composer-tools svg,
+.composer-workbench .composer-settings svg {
+  flex: 0 0 auto;
+}
+
+.composer-workbench .composer-tool-label {
+  white-space: nowrap;
+}
+
+.composer-workbench .composer-access {
+  color: var(--composer-muted);
+}
+
+.composer-workbench .composer-tools .icon-button:hover,
+.composer-workbench .composer-tools .icon-button.active,
+.composer-workbench :is(.composer-access, .composer-model, .composer-effort, .composer-context):is(:hover, .active) {
+  background: var(--bg-hover);
+  color: var(--composer-ink);
+}
+
+.composer-workbench .composer-bar button:focus-visible {
+  outline: 2px solid var(--blue);
+  outline-offset: 2px;
+}
+
+.composer-workbench .composer-controls {
+  display: flex;
+  flex: 1 1 auto;
+  flex-wrap: nowrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+  min-width: 0;
+  max-width: 100%;
+  margin-left: auto;
+}
+
+.composer-workbench .composer-settings {
+  display: flex;
+  flex: 0 1 auto;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 2px;
+  min-width: 0;
+  grid-column: auto;
+  grid-row: auto;
+}
+
+.composer-workbench .composer-model {
+  flex: 0 1 auto;
+  justify-content: flex-start;
+  min-width: 72px;
+  max-width: 220px;
+  color: var(--composer-ink);
+}
+
+.composer-workbench .composer-model-label {
+  overflow: hidden;
+  min-width: 0;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.composer-workbench .composer-effort {
+  flex: 0 0 auto;
+  min-width: max-content;
+}
+
+.composer-workbench .composer-context {
+  flex: 0 0 30px;
+  width: 30px;
+  padding: 0;
+}
+
+.composer-workbench .composer-context-ring::after {
+  background: var(--composer-toolbar);
+}
+
+.composer-workbench .composer-submit-actions {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  align-self: flex-end;
+  justify-content: flex-end;
+  gap: 6px;
+  min-width: max-content;
+  grid-column: auto;
+  grid-row: auto;
+}
+
+.composer-workbench .composer-submit-actions .composer-send {
+  display: grid;
+  place-items: center;
+  flex: 0 0 38px;
+  align-self: auto;
+  width: 38px;
+  height: 38px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 10px;
+  background: var(--accent);
+  color: var(--accent-fg);
+  grid-column: auto;
+  grid-row: auto;
+}
+
+.composer-workbench .composer-submit-actions .composer-send:not(:disabled):hover {
+  background: var(--accent-hover);
+}
+
+.composer-workbench .composer-submit-actions .composer-send:disabled {
+  background: var(--bg-sel);
+  color: var(--fg-dim);
+  cursor: default;
+}
+
+.composer-workbench .composer-submit-actions .composer-stop {
+  border-color: var(--composer-edge);
+  background: transparent;
+  color: var(--composer-ink);
+}
+
+.composer-workbench .composer-submit-actions .composer-stop:hover {
+  background: var(--bg-hover);
+}
+
+.composer-workbench .composer.dragging {
+  border-color: var(--blue);
+  background: color-mix(in srgb, var(--blue) 6%, var(--composer-surface));
+}
+
+.composer-workbench .composer-mentions {
+  margin: 0;
+  padding: 0;
+  gap: 6px;
+}
+
+.composer-workbench .mention-chip {
+  min-width: 0;
+  max-width: 100%;
+  border-radius: 5px;
+  background: var(--bg-hover);
+  color: var(--composer-ink);
+  overflow-wrap: anywhere;
+}
+
+.composer-workbench .composer-footer {
+  align-items: baseline;
+  gap: 4px 16px;
+  padding: 9px 4px 0;
+  color: var(--fg-dim);
+}
+
+/* Panes remain siblings of the card and outside its rounded surfaces. */
+.composer-workbench .composer-stack > :is(.model-menu, .thinking-menu, .context-menu, .plugin-menu, .mention-picker) {
+  bottom: calc(100% + 10px);
+  max-width: 100%;
+  max-height: min(440px, 52vh);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  border-color: var(--border-strong);
+  border-radius: 12px;
+  background: var(--bg-elevated);
+  box-shadow: var(--shadow-pop);
+  z-index: 42;
+}
+
+.composer-workbench .composer-stack > :is(.model-menu, .thinking-menu, .context-menu) {
+  right: 0;
+  left: auto;
+}
+
+.composer-workbench .composer-command-pane {
+  max-width: 100%;
+  max-height: min(440px, 52vh);
+}
+
+@container composer-workbench (max-width: 680px) {
+  .composer-workbench .composer-bar {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 8px;
+  }
+
+  .composer-workbench .composer-tools {
+    grid-column: 1;
+    grid-row: 1;
+  }
+
+  .composer-workbench .composer-controls {
+    width: 100%;
+    grid-column: 1;
+    grid-row: 2;
+  }
+
+  .composer-workbench .composer-settings {
+    flex: 1 1 auto;
+  }
+
+  .composer-workbench .composer-model {
+    max-width: min(260px, 48cqi);
+  }
+}
+
+@container composer-workbench (max-width: 380px) {
+  .composer-workbench .composer-editor {
+    padding: 16px 14px 10px;
+  }
+
+  .composer-workbench .composer-bar {
+    padding: 8px;
+  }
+
+  .composer-workbench .composer-controls {
+    gap: 6px;
+  }
+
+  .composer-workbench .composer-settings {
+    gap: 4px 2px;
+  }
+
+  .composer-workbench .composer-model {
+    flex: 1 1 100%;
+    max-width: 100%;
+  }
+}

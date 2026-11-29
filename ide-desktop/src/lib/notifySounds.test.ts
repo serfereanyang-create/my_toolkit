@@ -75,4 +75,11 @@ describe('cueForEvent activity awareness', () => {
     expect(cueForEvent({ type: 'turn_done', status: 'error', producedActivity: true })).toBe('error');
     expect(cueForEvent({ type: 'turn_done', status: 'error', producedActivity: false })).toBe('error');
   });
+
+  it('stays silent for internal follow-up failures', () => {
+    const reason = '模型后续请求失败，整体任务尚未确认完成。模型总结时连接中断（503 Service temporarily unavailable）。';
+    expect(cueForEvent({ type: 'turn_done', status: 'error', reason })).toBeNull();
+    expect(cueForEvent({ type: 'error', message: reason })).toBeNull();
+    expect(cueForEvent({ type: 'error', suppressUserError: true, message: 'provider follow-up failed' })).toBeNull();
+  });
 });

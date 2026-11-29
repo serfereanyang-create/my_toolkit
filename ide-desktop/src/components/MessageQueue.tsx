@@ -1,7 +1,6 @@
 import { useState } from 'react';
 import { ArrowUp, GripVertical, Pencil, Trash2, X, Check } from 'lucide-react';
 import type { QueuedMessage } from '../types';
-import { canPromote } from '../lib/messageQueueSelect';
 
 /*
  * MessageQueue — messages submitted while the agent was busy.
@@ -14,11 +13,10 @@ import { canPromote } from '../lib/messageQueueSelect';
  * running turn), edited, or removed, because a queue the user cannot correct is
  * worse than no queue: they would have to wait for a message they no longer want.
  *
- * 立即 is DISABLED on the first row rather than being a live button that does
- * nothing. Promoting the entry that is already next is a no-op by definition,
- * and a button that swallows a click without feedback is indistinguishable from
- * a broken one — which is how this was reported. A disabled control with a
- * reason is honest; an enabled one that never responds is not.
+ * 立即 is always actionable. For the first row it explicitly wakes the queue
+ * pump; for later rows it also promotes the message ahead of its peers. This
+ * matters when the queue is paused or the bridge became idle: ordering alone
+ * does not send anything.
  */
 export function MessageQueue({ items, paused, onResume, onSendNow, onEdit, onRemove }: {
   items: QueuedMessage[];
@@ -39,8 +37,6 @@ export function MessageQueue({ items, paused, onResume, onSendNow, onEdit, onRem
     <div className="msg-queue" role="list" aria-label="排队中的消息">
       {items.map((item, index) => {
         const isEditing = editing === item.id;
-        // The first row is already next, so there is nothing to jump ahead of.
-        const promotable = canPromote(items, item.id);
         return (
           <div className="msg-queue-item" role="listitem" key={item.id}>
             <GripVertical size={14} className="msg-queue-grip" aria-hidden="true" />
@@ -71,13 +67,12 @@ export function MessageQueue({ items, paused, onResume, onSendNow, onEdit, onRem
                 </>
               ) : (
                 <>
-                  {/* 立即 = send this one next, ahead of the others. It does not
-                      cancel the running turn. Disabled on the first row, where
-                      it would have nothing to do. */}
+                  {/* 立即 = wake the queue and send this row next. It does not
+                      cancel a running turn; the queue pump sends it at the next
+                      safe turn boundary. */}
                   <button
                     className="msg-queue-btn msg-queue-now"
-                    disabled={!promotable}
-                    title={promotable ? '立即发送（插到队首）' : '已经在队首，无需插队'}
+                    title="立即发送（当前任务结束后发送）"
                     onClick={() => onSendNow(item.id)}
                   >
                     <ArrowUp size={13} />

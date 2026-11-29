@@ -4,7 +4,7 @@
 // undefined and every host-backed page would unmount. Keep this import first.
 // See settings-preview-mock.ts for the shapes and the ?scenario=empty variant.
 import './settings-preview-mock';
-import { PREVIEW_SETTINGS } from './settings-preview-mock';
+import { PREVIEW_SETTINGS, PREVIEW_WORKSPACE_ROOT } from './settings-preview-mock';
 import React, { useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { SettingsView } from '../src/components/Settings/SettingsView';
@@ -76,7 +76,7 @@ function Preview() {
     };
     document.documentElement.dataset.previewReady = 'true';
   }, [page]);
-  return <SettingsView key={page} settings={settings} initialPage={page} onBack={() => {}} onSave={save} onSaveKey={async () => {}} />;
+  return <SettingsView key={page} settings={settings} initialPage={page} workspaceRoot={PREVIEW_WORKSPACE_ROOT} onBack={() => {}} onSave={save} onSaveKey={async () => {}} />;
 }
 
 /**
@@ -165,6 +165,7 @@ function StatesPreview({ state }: { state: PreviewStateDef }) {
         key={page}
         settings={current}
         initialPage={page}
+        workspaceRoot={PREVIEW_WORKSPACE_ROOT}
         onBack={() => {}}
         onSave={save}
         onSaveKey={onSaveKey}

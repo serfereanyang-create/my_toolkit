@@ -68,3 +68,17 @@ test('the delegation flag does not disturb the other flags', () => {
   assert.match(args[0], /index\.js$/);
   assert.equal(args[1], '--desktop-bridge');
 });
+
+test('workspace plugin settings become a real CLI allowlist', () => {
+  const selected = bridge({ enabledPluginTools: ['plugin_one', 'plugin_two'] }).buildArgs();
+  let at = selected.indexOf('--enabled-plugin-tools');
+  assert.ok(at >= 0);
+  assert.equal(selected[at + 1], 'plugin_one,plugin_two');
+
+  const none = bridge({ enabledPluginTools: [] }).buildArgs();
+  at = none.indexOf('--enabled-plugin-tools');
+  assert.ok(at >= 0);
+  assert.equal(none[at + 1], 'none');
+
+  assert.ok(!bridge({ enabledPluginTools: undefined }).buildArgs().includes('--enabled-plugin-tools'));
+});

@@ -331,7 +331,13 @@ export const QualityDashboard: React.FC<QualityDashboardProps> = ({
     <div className="quality-dashboard-overlay">
       <div className="quality-dashboard" role="dialog" aria-modal="true" aria-label="代码质量仪表盘">
         <div className="dashboard-header">
-          <h2>代码质量仪表盘</h2>
+          <div className="dashboard-heading">
+            <span className="dashboard-title-icon" aria-hidden="true"><BarChart3 size={17} /></span>
+            <div>
+              <h2>代码质量仪表盘</h2>
+              <span className="dashboard-subtitle">项目健康概览</span>
+            </div>
+          </div>
           <div className="header-actions">
             <label className="pattern-field">
               <span className="pattern-label">分析范围</span>
@@ -787,19 +793,42 @@ export const QualityDashboard: React.FC<QualityDashboardProps> = ({
           z-index: 1000;
         }
 
+        .dashboard-heading {
+          display: flex;
+          align-items: center;
+          gap: 10px;
+          min-width: 0;
+        }
+
+        .dashboard-title-icon {
+          display: grid;
+          place-items: center;
+          width: 32px;
+          height: 32px;
+          flex: none;
+          border-radius: 10px;
+          color: var(--blue);
+          background: color-mix(in srgb, var(--blue) 10%, var(--bg-elevated));
+        }
+
+        .dashboard-subtitle {
+          display: block;
+          margin-top: 2px;
+          color: var(--fg-muted);
+          font-size: var(--fs-2);
+        }
+
         .pattern-input {
           padding: 8px 12px;
-          /* 输入框边框是它唯一的识别边界（1.4.11 要 3:1）：--border 实测 1.24:1、
-             --border-strong 1.37:1 都不够，取 --fg 60%（在 dashboard-header 的
-             --bg-side 上也还有 3.4:1）。 */
-          border: 1px solid color-mix(in srgb, var(--fg) 60%, transparent);
+          border: 1px solid color-mix(in srgb, var(--fg) 48%, transparent);
           font-family: var(--font-mono);
           font-size: var(--fs-4);
           width: 220px;
         }
 
         .refresh-btn {
-          padding: 8px 20px;
+          min-height: 34px;
+          padding: 0 14px;
           border: none;
           font-size: var(--fs-5);
           cursor: pointer;
@@ -808,27 +837,34 @@ export const QualityDashboard: React.FC<QualityDashboardProps> = ({
         .refresh-btn:disabled { opacity: 0.5; }
 
         .close-btn {
+          width: 32px;
+          height: 32px;
           background: none;
           border: none;
-          font-size: var(--fs-10);
           color: var(--fg-muted);
           cursor: pointer;
         }
 
         .tab {
-          padding: 14px 24px;
+          min-height: 34px;
+          margin: 5px 0;
+          padding: 0 13px;
           border: none;
+          border: 1px solid transparent;
+          border-radius: 9px;
           background: none;
           font-size: var(--fs-5);
           color: var(--fg-muted);
           cursor: pointer;
-          border-bottom: 2px solid transparent;
+          transition: color .15s ease, background-color .15s ease, border-color .15s ease;
         }
 
         .tab.active {
-          color: var(--blue);
-          border-bottom-color: var(--blue);
+          color: var(--fg);
+          border-color: var(--border-subtle);
+          background: var(--bg-elevated);
           font-weight: 600;
+          box-shadow: 0 1px 2px rgb(0 0 0 / 6%);
         }
 
         .error-message {
@@ -836,10 +872,11 @@ export const QualityDashboard: React.FC<QualityDashboardProps> = ({
           align-items: center;
           gap: 8px;
           background: var(--danger-soft);
-          border-radius: 6px;
-          padding: 12px;
+          border: 1px solid color-mix(in srgb, var(--danger) 24%, var(--border-subtle));
+          border-radius: 10px;
+          padding: 10px 12px;
           color: var(--danger-ink);
-          margin-bottom: 16px;
+          margin-bottom: 14px;
         }
         .error-message > svg { flex: none; }
         .error-message > span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
@@ -851,11 +888,11 @@ export const QualityDashboard: React.FC<QualityDashboardProps> = ({
           display: flex;
           align-items: center;
           gap: 18px;
-          background: var(--bg-elevated);
-          border: 1px solid var(--border);
-          border-radius: 12px;
-          padding: 16px 20px;
-          margin-bottom: 16px;
+          background: var(--bg-side);
+          border: 1px solid var(--border-subtle);
+          border-radius: 14px;
+          padding: 18px 20px;
+          margin-bottom: 14px;
         }
 
         /* 评分徽章比原来的 120px 圆环小一半：分数是抬头信息，不该占掉半屏 */
@@ -863,7 +900,7 @@ export const QualityDashboard: React.FC<QualityDashboardProps> = ({
           width: 64px;
           height: 64px;
           border-radius: 50%;
-          border: 3px solid;
+          border: 2px solid;
           display: flex;
           flex-direction: column;
           align-items: center;
@@ -938,18 +975,19 @@ export const QualityDashboard: React.FC<QualityDashboardProps> = ({
           position: relative;
           display: flex;
           flex-direction: column;
-          align-items: center;
+          align-items: flex-start;
           gap: 2px;
           width: 100%;
           background: var(--bg-elevated);
-          border: 1px solid var(--border);
+          border: 1px solid var(--border-subtle);
           border-radius: 12px;
-          padding: 16px 20px;
+          min-height: 128px;
+          padding: 15px 16px;
           font: inherit;
           color: inherit;
-          text-align: center;
+          text-align: left;
           cursor: pointer;
-          transition: border-color 0.15s ease, transform 0.15s ease;
+          transition: border-color 0.15s ease, background-color 0.15s ease, box-shadow 0.15s ease;
         }
 
         .metric-card:focus-visible {
@@ -964,18 +1002,24 @@ export const QualityDashboard: React.FC<QualityDashboardProps> = ({
           color: var(--fg-muted);
         }
 
+        .metric-card:hover {
+          border-color: color-mix(in srgb, var(--blue) 42%, var(--border-subtle));
+          background: color-mix(in srgb, var(--blue) 3%, var(--bg-elevated));
+          box-shadow: 0 5px 16px rgb(0 0 0 / 6%);
+        }
         .metric-card:hover .metric-chevron { color: var(--blue); }
 
-        .metric-title { font-size: var(--fs-4); color: var(--fg-muted); margin-bottom: 4px; }
-        .metric-value { font-size: var(--fs-10); font-weight: 650; font-family: var(--font-ui); color: var(--fg); line-height: 1.1; }
-        .metric-label { font-size: var(--fs-3); color: var(--fg-muted); margin: 2px 0 6px; }
+        .metric-title { font-size: var(--fs-3); color: var(--fg-muted); margin-bottom: 7px; }
+        .metric-value { font-size: 30px; font-weight: 650; font-family: var(--font-ui); color: var(--fg); line-height: 1; }
+        .metric-label { font-size: var(--fs-2); color: var(--fg-muted); margin: 5px 0 4px; }
         .metric-detail { font-size: var(--fs-3); color: var(--fg-muted); }
 
         .urgent-section {
-          background: var(--bg-elevated);
-          border: 1px solid var(--border);
+          background: color-mix(in srgb, var(--danger) 5%, var(--bg-elevated));
+          border: 1px solid color-mix(in srgb, var(--danger) 22%, var(--border-subtle));
+          border-left: 3px solid var(--danger);
           border-radius: 12px;
-          padding: 16px 20px;
+          padding: 14px 17px;
         }
 
         .urgent-section h3 {
@@ -988,7 +1032,11 @@ export const QualityDashboard: React.FC<QualityDashboardProps> = ({
         }
 
         .urgent-section h3 .section-icon { color: var(--danger); }
-        .urgent-section.is-clear { border-color: color-mix(in srgb, var(--ok) 45%, var(--border)); }
+        .urgent-section.is-clear {
+          border-color: color-mix(in srgb, var(--ok) 24%, var(--border-subtle));
+          border-left-color: var(--ok);
+          background: color-mix(in srgb, var(--ok) 5%, var(--bg-elevated));
+        }
         .urgent-section.is-clear h3 { color: var(--ok-ink); }
         .urgent-section.is-clear h3 .section-icon { color: var(--ok); }
         .urgent-clear { margin: 0; font-size: var(--fs-4); color: var(--fg-muted); }
@@ -1001,33 +1049,35 @@ export const QualityDashboard: React.FC<QualityDashboardProps> = ({
         .smell-types-section, .top-smells-section,
         .cycles-section, .god-modules-section {
           background: var(--bg-elevated);
-          border: 1px solid var(--border);
-          border-radius: 8px;
-          padding: 20px;
-          margin-bottom: 20px;
+          border: 1px solid var(--border-subtle);
+          border-radius: 12px;
+          padding: 16px;
+          margin-bottom: 14px;
         }
         
         .distribution-section h3, .hotspots-section h3,
         .smell-types-section h3, .top-smells-section h3,
         .cycles-section h3, .god-modules-section h3 {
-          margin: 0 0 16px 0;
+          margin: 0 0 12px;
           font-family: var(--font-ui);
           color: var(--fg);
+          font-size: var(--fs-5);
+          font-weight: 650;
         }
         
         .distribution-bar {
           display: flex;
-          height: 24px;
+          height: 9px;
           border-radius: 999px;
           overflow: hidden;
           margin-bottom: 12px;
-          background: var(--border);
+          background: var(--border-subtle);
         }
         
         .distribution-legend {
           display: flex;
-          gap: 20px;
-          font-size: var(--fs-4);
+          gap: 14px;
+          font-size: var(--fs-3);
           color: var(--fg-muted);
         }
         
@@ -1039,14 +1089,14 @@ export const QualityDashboard: React.FC<QualityDashboardProps> = ({
         
         .hotspots-table th {
           text-align: left;
-          padding: 8px 12px;
-          border-bottom: 2px solid var(--border);
+          padding: 9px 10px;
+          border-bottom: 1px solid var(--border-subtle);
           color: var(--fg-muted);
           font-weight: 500;
         }
         
         .hotspots-table td {
-          padding: 8px 12px;
+          padding: 9px 10px;
           border-bottom: 1px solid var(--border-subtle);
         }
         
@@ -1077,7 +1127,7 @@ export const QualityDashboard: React.FC<QualityDashboardProps> = ({
         
         .smell-type-bar-track {
           flex: 1;
-          height: 12px;
+          height: 8px;
           background: var(--border-subtle);
           border-radius: 999px;
           overflow: hidden;
@@ -1100,14 +1150,15 @@ export const QualityDashboard: React.FC<QualityDashboardProps> = ({
           display: flex;
           gap: 12px;
           align-items: flex-start;
-          padding: 12px;
-          border-radius: 6px;
+          padding: 10px 12px;
+          border: 1px solid var(--border-subtle);
+          border-radius: 9px;
           cursor: pointer;
           margin-bottom: 8px;
-          background: var(--bg-hover);
+          background: var(--bg-side);
         }
         
-        .smell-item:hover { background: var(--border-subtle); }
+        .smell-item:hover { background: var(--bg-hover); }
         
         .smell-severity {
           padding: 2px 10px;
@@ -1123,15 +1174,15 @@ export const QualityDashboard: React.FC<QualityDashboardProps> = ({
         .dep-stats {
           display: grid;
           grid-template-columns: repeat(4, 1fr);
-          gap: 16px;
-          margin-bottom: 20px;
+          gap: 10px;
+          margin-bottom: 14px;
         }
         
         .dep-stat {
-          background: var(--bg-elevated);
-          border: 1px solid var(--border);
-          border-radius: 8px;
-          padding: 20px;
+          background: var(--bg-side);
+          border: 1px solid var(--border-subtle);
+          border-radius: 10px;
+          padding: 14px;
           display: flex;
           flex-direction: column;
           align-items: center;
@@ -1147,10 +1198,11 @@ export const QualityDashboard: React.FC<QualityDashboardProps> = ({
         .dep-stat-label { font-size: var(--fs-4); color: var(--fg-muted); margin-top: 4px; }
         
         .cycle-item {
-          background: color-mix(in srgb, var(--warn) 12%, transparent);
-          border-radius: 6px;
-          padding: 12px;
-          margin-bottom: 8px;
+          background: color-mix(in srgb, var(--warn) 7%, var(--bg-side));
+          border: 1px solid color-mix(in srgb, var(--warn) 22%, var(--border-subtle));
+          border-radius: 9px;
+          padding: 10px;
+          margin-bottom: 7px;
         }
         
         .cycle-path {
@@ -1164,6 +1216,7 @@ export const QualityDashboard: React.FC<QualityDashboardProps> = ({
           font-family: var(--font-mono);
           font-size: var(--fs-4);
           background: var(--bg-elevated);
+          border: 1px solid var(--border-subtle);
           padding: 4px 10px;
           border-radius: 4px;
           color: var(--fg);
@@ -1215,13 +1268,13 @@ export const QualityDashboard: React.FC<QualityDashboardProps> = ({
           justify-content: center;
           gap: 8px;
           margin: 0;
-          padding: 28px 16px;
+          padding: 24px 16px;
           text-align: center;
           font-size: var(--fs-4);
           color: var(--fg-muted);
-          border: 1px dashed var(--border);
+          border: 1px dashed color-mix(in srgb, var(--fg) 24%, transparent);
           border-radius: 12px;
-          background: var(--bg-elevated);
+          background: var(--bg-side);
         }
         .dashboard-content > .quality-empty { margin-bottom: 16px; }
         .quality-note { margin: 0 0 16px; font-size: var(--fs-4); color: var(--fg-muted); }

@@ -1,22 +1,22 @@
 /* Settings shell: quieter navigation, stronger page hierarchy, and the same
    surfaces used by the conversation workspace. */
 .settings-view {
-  grid-template-columns: 264px minmax(0, 1fr);
+  grid-template-columns: 236px minmax(0, 1fr);
   background: var(--bg-app);
 }
 
 .settings-nav {
-  padding: 20px 14px 16px;
+  padding: 16px 12px 14px;
   border-right-color: var(--border-subtle);
   background: var(--bg-side);
 }
 
 .back-button {
-  height: 40px;
-  padding: 0 10px;
+  height: 36px;
+  padding: 0 9px;
   border-radius: var(--r-lg);
   color: var(--fg);
-  font-size: var(--fs-4);
+  font-size: var(--fs-3);
   font-weight: 650;
 }
 
@@ -24,17 +24,17 @@
 .back-button:hover { background: var(--bg-elevated); }
 
 .settings-search {
-  height: 38px;
-  margin: 16px 0 20px;
-  padding: 0 11px;
+  height: 34px;
+  margin: 14px 0 18px;
+  padding: 0 10px;
   border-color: var(--border-subtle);
   border-radius: var(--r-lg);
   background: var(--bg-elevated);
 }
 
-.settings-nav-group { margin-bottom: 22px; }
+.settings-nav-group { margin-bottom: 18px; }
 .settings-nav-heading {
-  padding: 0 10px 7px;
+  padding: 0 9px 6px;
   color: var(--fg-dim);
   font-size: var(--fs-1);
   font-weight: 700;
@@ -43,12 +43,12 @@
 }
 
 .settings-nav-item {
-  height: 36px;
-  gap: 10px;
-  padding: 0 10px;
+  height: 34px;
+  gap: 9px;
+  padding: 0 9px;
   border-radius: var(--r-lg);
   color: var(--fg-muted);
-  font-size: var(--fs-4);
+  font-size: var(--fs-3);
 }
 
 .settings-nav-item:hover { color: var(--fg); background: var(--bg-hover); }
@@ -63,31 +63,31 @@
 .settings-nav-icon { color: var(--fg-dim); }
 
 .settings-content {
-  padding: 42px 52px 104px;
+  padding: 32px 42px 88px;
   background: var(--bg-app);
 }
 
-.settings-page { max-width: 900px; }
+.settings-page { max-width: 820px; }
 .settings-page-title {
-  margin: 0 0 30px;
-  font-size: 30px;
+  margin: 0 0 24px;
+  font-size: 26px;
   line-height: 1.2;
-  letter-spacing: -0.04em;
+  letter-spacing: -0.03em;
 }
 
-.settings-group { margin-bottom: 30px; }
-.settings-group-heading { margin-bottom: 10px; font-size: var(--fs-5); font-weight: 650; }
+.settings-group { margin-bottom: 24px; }
+.settings-group-heading { margin-bottom: 8px; font-size: var(--fs-4); font-weight: 650; }
 .settings-card {
-  border-color: var(--border-subtle);
-  border-radius: 12px;
+  border-color: color-mix(in srgb, var(--fg) 58%, var(--bg-elevated));
+  border-radius: 10px;
   background: var(--bg-elevated);
-  box-shadow: 0 2px 12px rgb(0 0 0 / 3%);
+  box-shadow: none;
 }
 
-.setting-row { align-items: flex-start; padding: 18px 20px; }
-.setting-row-title { font-size: var(--fs-5); font-weight: 600; }
-.setting-row-desc { max-width: 610px; color: var(--fg-muted); font-size: var(--fs-3); line-height: 1.6; }
-.setting-row-control { min-width: 150px; justify-content: flex-end; }
+.setting-row { align-items: flex-start; padding: 15px 16px; }
+.setting-row-title { font-size: var(--fs-4); font-weight: 600; }
+.setting-row-desc { max-width: 560px; color: var(--fg-muted); font-size: var(--fs-2); line-height: 1.55; }
+.setting-row-control { min-width: 140px; justify-content: flex-end; }
 
 .settings-text-field,
 .settings-search input,
@@ -151,10 +151,10 @@
 
 /* Settings cards and row separators are the visible structure of this page;
    keep them readable in both themes without making the surfaces louder. */
-.settings-view .settings-card { border-color: color-mix(in srgb, var(--fg) 42%, var(--bg-elevated)); }
-.settings-view .setting-row { border-top-color: color-mix(in srgb, var(--fg) 32%, var(--bg-elevated)); }
+.settings-view .settings-card { border-color: color-mix(in srgb, var(--fg) 58%, var(--bg-elevated)); }
+.settings-view .setting-row { border-top-color: color-mix(in srgb, var(--fg) 58%, var(--bg-elevated)); }
 .settings-view .settings-empty,
-.settings-view .settings-cta-panel { border-color: color-mix(in srgb, var(--fg) 42%, var(--bg-elevated)); }
+.settings-view .settings-cta-panel { border-color: color-mix(in srgb, var(--fg) 58%, var(--bg-elevated)); }
 
 /* Settings lives outside .chat-shell, so it never picked up that scope's
    button focus ring: every tab stop here fell back to Chromium's `auto`
@@ -175,6 +175,63 @@
   min-height: 32px;
   border-radius: var(--r-lg);
   font-weight: 600;
+}
+
+.settings-action-btn.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-fg); }
+.settings-action-btn.primary:hover:not(:disabled) { background: var(--accent-hover); }
+.settings-view .settings-error-row { border-color: var(--danger); }
+.settings-view .settings-error-row > button { border-color: var(--danger); }
+.settings-notice-row {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  margin: 0 0 var(--sp-4);
+  padding: var(--sp-3) var(--sp-4);
+  border: 1px solid color-mix(in srgb, var(--ok) 58%, var(--bg-elevated));
+  border-radius: var(--r-sm);
+  color: var(--ok);
+  background: color-mix(in srgb, var(--ok) 8%, var(--bg-elevated));
+  font-size: var(--fs-3);
+  line-height: 1.5;
+}
+.settings-notice-row > span { min-width: 0; overflow-wrap: anywhere; }
+.settings-row-actions { gap: var(--sp-1); }
+.settings-form-card { padding: var(--sp-4); }
+.settings-form-heading { display: flex; align-items: center; gap: var(--sp-2); margin-bottom: var(--sp-4); color: var(--fg); font-size: var(--fs-base); font-weight: 600; }
+.settings-form-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: var(--sp-3); }
+.settings-form-grid label { display: flex; flex-direction: column; gap: var(--sp-1); min-width: 0; color: var(--fg-muted); font-size: var(--fs-3); }
+.settings-form-grid label.settings-form-wide { grid-column: 1 / -1; }
+.settings-form-actions { display: flex; justify-content: flex-end; margin-top: var(--sp-4); }
+.settings-list-card { overflow: hidden; }
+.settings-connection-icon,
+.settings-environment-icon { position: relative; display: inline-grid; place-items: center; width: 32px; height: 32px; border-radius: var(--r-sm); background: var(--bg-side); color: var(--fg-muted); }
+.settings-connection-dot { position: absolute; right: -1px; bottom: -1px; width: 8px; height: 8px; border: 2px solid var(--bg-elevated); border-radius: var(--r-pill); background: var(--ok); }
+.settings-environment-icon { color: var(--accent); }
+.settings-test-result { font-size: var(--fs-3); }
+.settings-test-result.ok { color: var(--ok); }
+.settings-test-result.fail { color: var(--danger-ink); }
+
+.hooks-phase-card { padding: 18px 20px; border-top: 1px solid color-mix(in srgb, var(--fg) 58%, var(--bg-elevated)); }
+.hooks-phase-card:first-child { border-top: 0; }
+.hooks-phase-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; }
+.hooks-phase-head h3 { margin: 0 0 4px; font-size: var(--fs-5); font-weight: 650; }
+.hooks-phase-head p { margin: 0; max-width: 650px; color: var(--fg-muted); font-size: var(--fs-3); line-height: 1.55; }
+.hooks-phase-card .setting-row { padding: 16px 0 8px; border-top: 0; }
+.hooks-phase-card .setting-row-control { min-width: min(430px, 48%); }
+.hooks-phase-card .settings-text-field { width: 100%; }
+.hooks-phase-meta { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px 16px; color: var(--fg-dim); font-size: var(--fs-2); line-height: 1.5; }
+.hooks-phase-meta code { color: var(--fg-muted); font-family: var(--font-mono); font-size: var(--fs-2); }
+.hooks-help-panel { align-items: flex-start; text-align: left; gap: 6px; }
+.hooks-help-panel strong { color: var(--fg); font-size: var(--fs-4); }
+.hooks-help-panel span { color: var(--fg-muted); font-size: var(--fs-3); line-height: 1.6; }
+.hooks-help-panel code { color: var(--fg); font-family: var(--font-mono); }
+
+@media (max-width: 680px) {
+  .settings-form-grid { grid-template-columns: 1fr; }
+  .settings-form-grid label.settings-form-wide { grid-column: auto; }
+  .settings-row-actions { flex-wrap: wrap; justify-content: flex-end; }
+  .hooks-phase-head { flex-direction: column; }
+  .hooks-phase-card .setting-row-control { min-width: 100%; }
 }
 
 .model-settings-body { gap: 20px; }
@@ -206,8 +263,8 @@
 .model-menu-manage { display: flex; align-items: center; gap: var(--sp-2); width: 100%; padding: 0 var(--sp-2); border: 0; background: transparent; color: var(--fg); font-size: var(--fs-base); cursor: pointer; transition: background var(--dur) var(--ease); height: 38px; border-radius: var(--r-lg); font-weight: 600; }
 
 @media (max-width: 900px) {
-  .settings-view { grid-template-columns: 220px minmax(0, 1fr); }
-  .settings-content { padding: 30px 28px 80px; }
+  .settings-view { grid-template-columns: 216px minmax(0, 1fr); }
+  .settings-content { padding: 28px 26px 72px; }
   .setting-row { flex-direction: column; gap: 12px; }
   .setting-row-control { justify-content: flex-start; }
 }

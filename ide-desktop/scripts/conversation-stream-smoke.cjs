@@ -9,7 +9,8 @@ const path = require('node:path');
 const fs = require('node:fs');
 const assert = require('node:assert/strict');
 const root = path.resolve(__dirname, '..');
-const output = path.join(root, 'out', 'conversation-stream');
+const followup = process.argv.includes('--format-followup');
+const output = path.join(root, 'out', followup ? 'output-format-followup-20261122/stream-performance' : 'conversation-stream');
 fs.mkdirSync(output, { recursive: true });
 app.setPath('userData', path.join(output, 'profile'));
 app.disableHardwareAcceleration();
@@ -41,6 +42,15 @@ const CASES = [
   { name: 'history-24', turns: 24, deltas: 60 },
   { name: 'history-60', turns: 60, deltas: 60 },
 ];
+if (followup) {
+  const fence = String.fromCharCode(96).repeat(3);
+  const code = Array.from({ length: 900 }, (_, i) => `const item${i} = "${'html_fragment_'.repeat(7)}";`).join('\n');
+  const section = index => `## 分析 ${index}\n\n**已确认** 继续保留格式化内容。\n\n| 项目 | 结果 |\n| --- | --- |\n| 检查 | 通过 |\n\n${fence}ts\nconst section${index} = true;\n${fence}\n\n`;
+  CASES.push(
+    { name: 'long-code-100k', turns: 24, deltas: 60, prefill: `# 长回复\n\n${fence}html\n${code}\n${fence}\n\n${section(1)}尾段保留。\n` },
+    { name: 'long-mixed-20k', turns: 60, deltas: 60, prefill: Array.from({ length: 110 }, (_, i) => section(i)).join('\n') + '尾段保留。\n' },
+  );
+}
 
 app.whenReady().then(async () => {
   const { createServer } = require('vite');
@@ -68,10 +78,17 @@ app.whenReady().then(async () => {
 
   const results = [];
   for (const testCase of CASES) {
-    await evaluate(`window.conversationPreview.reset(${testCase.turns})`);
+    await evaluate(`window.conversationPreview.reset(${testCase.turns}, ${JSON.stringify(testCase.prefill || '')})`);
     await settle();
     const metrics = await evaluate(`window.conversationPreview.stream({ deltas: ${testCase.deltas}, gapMs: 31 })`);
     results.push({ case: testCase.name, turns: testCase.turns, ...metrics });
+    if (testCase.prefill) {
+      const shape = await evaluate(`(() => { const live=document.querySelector('.msg-assistant.streaming');return { headings:live.querySelectorAll('.md-heading').length, codes:live.querySelectorAll('pre code').length, tables:live.querySelectorAll('table').length, hasTail:live.textContent.includes('尾段保留。'), overflow:document.documentElement.scrollWidth>innerWidth }; })()`);
+      assert.ok(shape.headings >= 1 && shape.codes >= 2 && shape.tables >= 1 && shape.hasTail, `all long reply sections must remain formatted: ${JSON.stringify(shape)}`);
+      assert.equal(shape.overflow, false);
+      results[results.length - 1].shape = shape;
+      await capture(testCase.name);
+    }
     console.log(`\n--- ${testCase.name} ---`);
     console.log(` 历史行数 ${metrics.rows} / DOM 节点 ${metrics.domNodes}`);
     console.log(` 每次 delta 渲染 中位 ${metrics.renderMedian}ms  P95 ${metrics.renderP95}ms  最大 ${metrics.renderMax}ms  合计 ${metrics.renderTotal}ms`);
@@ -87,6 +104,7 @@ app.whenReady().then(async () => {
   const MOUNT_DELTAS = 5;
   const measured = results.map((item) => {
     const steady = item.renderSeries.slice(MOUNT_DELTAS).sort((left, right) => left - right);
+    const steadyCommits = item.commitSeries.slice(MOUNT_DELTAS).sort((left, right) => left - right);
     const pick = (ratio) => steady[Math.min(steady.length - 1, Math.floor(steady.length * ratio))] ?? 0;
     return {
       ...item,
@@ -94,6 +112,8 @@ app.whenReady().then(async () => {
       steadyP95: pick(0.95),
       steadyMax: steady[steady.length - 1] ?? 0,
       steadyTotal: Math.round(steady.reduce((sum, value) => sum + value, 0)),
+      actualCommitP95: steadyCommits[Math.min(steadyCommits.length - 1, Math.floor(steadyCommits.length * 0.95))] ?? 0,
+      actualCommitMax: steadyCommits[steadyCommits.length - 1] ?? 0,
     };
   });
   fs.writeFileSync(path.join(output, 'metrics.json'), JSON.stringify({ results: measured, errors }, null, 2));
@@ -106,6 +126,7 @@ app.whenReady().then(async () => {
   assert.ok(worst.steadyP95 < 12, `稳态单次 delta 渲染 P95 必须在 12ms 内（当前 ${worst.steadyP95}ms，${worst.case}）`);
   assert.ok(worst.steadyMax < 25, `稳态最坏一次必须在 25ms 内（当前 ${worst.steadyMax}ms，${worst.case}）`);
   assert.deepEqual(errors, [], 'renderer errors');
+  if (followup) assert.ok(measured.every(item => item.actualCommitP95 < 12 && item.actualCommitMax < 25), 'actual timer commits must remain within the 12ms P95 / 25ms max render budget');
 
   console.log(`\nPASS 流式渲染在预算内（最差稳态 P95 ${worst.steadyP95}ms / 最大 ${worst.steadyMax}ms）`);
 }).catch((error) => {

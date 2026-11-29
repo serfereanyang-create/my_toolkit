@@ -70,5 +70,6 @@ test('a missing settings file still yields defaults', async () => {
   await withStore(null, async (store) => {
     const settings = await store.get();
     assert.equal(settings.approval, 'ask');
+    assert.equal(settings.preferences.theme, 'dark');
   });
 });

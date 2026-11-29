@@ -24,6 +24,13 @@ import { runActionReported } from '../lib/actionFailure';
  */
 
 type Action = 'confirm' | 'pause' | 'continue' | 'skip' | 'reopen';
+type PrMergeMethod = 'merge' | 'squash' | 'rebase';
+
+const PR_MERGE_LABELS: Record<PrMergeMethod, string> = {
+  merge: '合并提交',
+  squash: '压缩合并',
+  rebase: '变基合并',
+};
 
 function fmtCount(n: number): string {
   return String(n);
@@ -230,11 +237,13 @@ function GitFileGroup({ title, files, staged = false, untracked = false, selecte
 
 // ── 主面板 ────────────────────────────────────────────────────────────────────
 export function GitPanel({
-  state, forcePush = false, branchPrefix = 'yoycode/', onOpenFile,
+  state, forcePush = false, branchPrefix = 'yoycode/', draftPr = true, onOpenFile,
 }: {
   state: AppState;
   forcePush?: boolean;
   branchPrefix?: string;
+  /** Default for the per-PR override in the create form. */
+  draftPr?: boolean;
   onOpenFile?: (path: string, line?: number) => void;
 }) {
   const { status, branches, stats, loading, error, notice, pending, disabled, refresh, runAction, clearError, notRepo } = useGitWorkspace(state.workspaceRoot);
@@ -285,10 +294,13 @@ export function GitPanel({
   const [prOpen, setPrOpen] = useState(false);
   const [prTitle, setPrTitle] = useState('');
   const [prBody, setPrBody] = useState('');
-  const [prDraft, setPrDraft] = useState(false);
-  const [prResult, setPrResult] = useState<{ ok: boolean; url?: string; error?: string } | null>(null);
+  const [prDraft, setPrDraft] = useState(draftPr);
+  const [prResult, setPrResult] = useState<{ ok: boolean; url?: string; number?: number | null; mergeTarget?: string; merged?: boolean; error?: string } | null>(null);
   const [prReadiness, setPrReadiness] = useState<{ ok: boolean; message?: string } | null>(null);
   const [prChecking, setPrChecking] = useState(false);
+  const [prMergeTarget, setPrMergeTarget] = useState<string | null>(null);
+  const configuredMergeMethod = state.settings?.preferences?.gitMergeMethod;
+  const prMergeMethod: PrMergeMethod = configuredMergeMethod === 'squash' || configuredMergeMethod === 'rebase' ? configuredMergeMethod : 'merge';
 
   const board = state.taskBoard;
   // Task-board writes (confirm / pause / continue / reopen) bypass
@@ -306,8 +318,11 @@ export function GitPanel({
   useEffect(() => {
     setSel(new Set()); setDiscardPaths(null); setBranchMenuOpen(false);
     setSelectedDiff(null);
-    setCommitMsg(''); setPrTitle(''); setPrBody(''); setPrResult(null); setPrReadiness(null); setPrOpen(false);
+    setCommitMsg(''); setPrTitle(''); setPrBody(''); setPrResult(null); setPrReadiness(null); setPrMergeTarget(null); setPrOpen(false);
   }, [state.workspaceRoot]);
+  useEffect(() => {
+    if (!prOpen) setPrDraft(draftPr);
+  }, [draftPr, prOpen]);
 
   // 目标计时每秒刷新
   useEffect(() => {
@@ -379,12 +394,27 @@ export function GitPanel({
     if (!title || !hasPrRemote || !prReadiness?.ok) return;
     setPrResult(null);
     const result = await runAction('创建 PR', () => desktop.git.createPr({ title, body: prBody, draft: prDraft }), () => 'Pull Request 已创建');
-    if (result) { setPrResult({ ok: true, url: result.url }); setPrTitle(''); setPrBody(''); }
+    if (result) {
+      const mergeTarget = result.url || (result.number ? String(result.number) : undefined);
+      setPrResult({ ok: true, url: result.url, number: result.number, mergeTarget });
+      setPrTitle(''); setPrBody('');
+    }
+  }
+
+  async function confirmMergePr() {
+    const target = prMergeTarget;
+    if (!target) return;
+    const result = await runAction('合并 PR', () => desktop.git.mergePr(target, prMergeMethod), () => `${PR_MERGE_LABELS[prMergeMethod]}已完成`);
+    if (result) {
+      setPrResult((previous) => previous ? { ...previous, merged: true } : previous);
+      setPrMergeTarget(null);
+    }
   }
 
   async function openPrForm() {
     if (disabled || !hasPrRemote) return;
     setPrOpen(true);
+    setPrDraft(draftPr);
     setPrResult(null);
     setPrChecking(true);
     try {
@@ -632,7 +662,11 @@ export function GitPanel({
                 </button>
                 {prResult && (
                   <div className={`gtx-msg ${prResult.ok ? 'ok' : 'err'}`}>
-                    {prResult.ok ? <>PR 已创建{prResult.url && <a href={prResult.url} onClick={(event) => { event.preventDefault(); void desktop.preview.openExternal(prResult.url!); }}>查看 Pull Request</a>}</> : prResult.error}
+                    {prResult.ok ? <>
+                      {prResult.merged ? 'PR 已合并' : 'PR 已创建'}
+                      {prResult.url && <a href={prResult.url} onClick={(event) => { event.preventDefault(); void desktop.preview.openExternal(prResult.url!); }}>查看 Pull Request</a>}
+                      {!prResult.merged && prResult.mergeTarget && <button type="button" className="gtx-pr-merge" onClick={() => setPrMergeTarget(prResult.mergeTarget!)}>按设置合并（{PR_MERGE_LABELS[prMergeMethod]}）</button>}
+                    </> : prResult.error}
                   </div>
                 )}
               </form>
@@ -715,6 +749,15 @@ export function GitPanel({
       </div>
       </aside>
       </div>
+      <ConfirmDialog
+        open={prMergeTarget !== null}
+        busy={pending === '合并 PR'}
+        title="合并 Pull Request？"
+        message={`将按 Git 设置使用“${PR_MERGE_LABELS[prMergeMethod]}”合并 ${prMergeTarget ?? ''}。仓库保护规则仍可能拒绝这次操作。`}
+        confirmLabel={pending === '合并 PR' ? '正在合并…' : '确认合并'}
+        onConfirm={() => void confirmMergePr()}
+        onCancel={() => { if (pending !== '合并 PR') setPrMergeTarget(null); }}
+      />
     </div>
     <ConfirmDialog open={discardPaths !== null} busy={pending !== null} title="放弃未保存更改？" message={<>{discardPaths?.length ?? 0} 个文件的本地更改将被删除，此操作不可撤销。<span className="gtx-discard-paths">{discardPaths?.join('\n')}</span>{error && <span className="gtx-discard-error" role="alert">{error}</span>}</>} confirmLabel={pending ? '正在处理…' : '放弃更改'} danger onConfirm={() => void confirmDiscard()} onCancel={() => setDiscardPaths(null)} />
     </>

@@ -55,7 +55,7 @@ export type NewTabPageProps = {
 export function NewTabPage({ artifacts, onShortcut, onOpenArtifact, onOpenAllPlugins, workspaceReady }: NewTabPageProps) {
   return (
     <div className="newtab-page" aria-labelledby="newtab-title">
-      <h2 id="newtab-title" className="newtab-title">新标签页</h2>
+      <h2 id="newtab-title" className="newtab-title">快速开始</h2>
 
       <section className="newtab-group" aria-label="打开">
         <div className="newtab-grid">

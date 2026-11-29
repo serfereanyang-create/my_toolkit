@@ -23,6 +23,7 @@ const CSP = [
   "script-src 'self'",
   "style-src 'self' 'unsafe-inline'",
   "img-src 'self' data: blob: yoycode-preview:",
+  "media-src 'self' yoycode-preview:",
   "font-src 'self' data:",
   "worker-src 'self' blob:",
   "connect-src 'self'",

@@ -39,6 +39,7 @@ vi.mock('../../lib/ipc', () => ({
     plugins: {
       catalog: () => new Promise(() => {}),
       status: () => new Promise(() => {}),
+      workspace: () => new Promise(() => {}),
     },
     // The extension probe never settles, so the page stays on 检测中…
     computer: { detectBrowserExtension: () => new Promise(() => {}) },
@@ -121,8 +122,11 @@ describe('settings pages announce their loading states', () => {
 
   it('computer page: both extension rows announce 检测中', () => {
     const html = render(createElement(ComputerSettings, { prefs, savePref }));
-    // BackgroundBrowserPanel already owns live regions of its own, so match the
-    // ones that actually hold the wait text rather than counting the page.
+    // Background app/browser workbenches are agent-internal capabilities. They
+    // must not be mounted in the user-facing settings page.
+    expect(html).not.toContain('后台应用工作台');
+    expect(html).not.toContain('后台网页工作台');
+    expect(html).not.toContain('background-browser-panel');
     const waiting = [...html.matchAll(/<span role="status" aria-live="polite">[\s\S]{0,200}?检测中…/g)];
     // Chrome + Edge, one each; the settled rows (任意应用, Excel) stay plain.
     expect(waiting).toHaveLength(2);

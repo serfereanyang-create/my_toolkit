@@ -2,6 +2,15 @@ const { contextBridge, ipcRenderer } = require('electron');
 
 contextBridge.exposeInMainWorld('zcodeDesktop', {
   version: '0.1.0',
+  bootAppearance: process.argv.includes('--yoycode-desktop-shell') ? ipcRenderer.sendSync('window.appearance') : null,
+  windowMenu: {
+    open: (menu, point) => ipcRenderer.invoke('window.menu', menu, point),
+    onAction: (handler) => {
+      const listener = (_event, action) => handler(action);
+      ipcRenderer.on('window.menuAction', listener);
+      return () => ipcRenderer.removeListener('window.menuAction', listener);
+    },
+  },
   workspace: {
     open: () => ipcRenderer.invoke('workspace.open'),
     setRoot: (root) => ipcRenderer.invoke('workspace.setRoot', root),
@@ -36,6 +45,27 @@ contextBridge.exposeInMainWorld('zcodeDesktop', {
   settings: {
     get: () => ipcRenderer.invoke('settings.get'),
     set: (next) => ipcRenderer.invoke('settings.set', next),
+  },
+  settingsIntegrations: {
+    connections: {
+      list: () => ipcRenderer.invoke('settingsIntegrations.connections.list'),
+      add: (input) => ipcRenderer.invoke('settingsIntegrations.connections.add', input),
+      remove: (id) => ipcRenderer.invoke('settingsIntegrations.connections.remove', id),
+      test: (id) => ipcRenderer.invoke('settingsIntegrations.connections.test', id),
+    },
+    environments: {
+      pick: () => ipcRenderer.invoke('settingsIntegrations.environments.pick'),
+      list: () => ipcRenderer.invoke('settingsIntegrations.environments.list'),
+      add: (projectPath) => ipcRenderer.invoke('settingsIntegrations.environments.add', projectPath),
+      refresh: (id) => ipcRenderer.invoke('settingsIntegrations.environments.refresh', id),
+      open: (id) => ipcRenderer.invoke('settingsIntegrations.environments.open', id),
+      remove: (id) => ipcRenderer.invoke('settingsIntegrations.environments.remove', id),
+    },
+  },
+  hooks: {
+    get: () => ipcRenderer.invoke('hooks.get'),
+    set: (config) => ipcRenderer.invoke('hooks.set', config),
+    validate: (config) => ipcRenderer.invoke('hooks.validate', config),
   },
   appearance: {
     pickBackground:   () => ipcRenderer.invoke('appearance.pickBackground'),
@@ -164,6 +194,11 @@ contextBridge.exposeInMainWorld('zcodeDesktop', {
       ipcRenderer.on('agent.event', listener);
       return () => ipcRenderer.removeListener('agent.event', listener);
     },
+    onNotificationClick: (handler) => {
+      const listener = (_event, payload) => handler(payload?.sessionId);
+      ipcRenderer.on('agent.notificationClick', listener);
+      return () => ipcRenderer.removeListener('agent.notificationClick', listener);
+    },
   },
   // Side chat runs its own bridge/session; events arrive on a separate channel
   // so they never interleave with the main conversation stream.
@@ -193,6 +228,29 @@ contextBridge.exposeInMainWorld('zcodeDesktop', {
     },
   },
   preview: {
+    watchBrowser: (request) => ipcRenderer.invoke('preview.watchBrowser', request),
+    unwatchBrowser: (requestId) => ipcRenderer.invoke('preview.unwatchBrowser', requestId),
+    restorePresentation: (sessionId) => ipcRenderer.invoke('preview.restorePresentation', sessionId),
+    onPresentation: (handler) => {
+      const listener = (_event, payload) => handler(payload);
+      ipcRenderer.on('preview.presentation', listener);
+      return () => ipcRenderer.removeListener('preview.presentation', listener);
+    },
+    onLiveFrame: (handler) => {
+      const listener = (_event, payload) => handler(payload);
+      ipcRenderer.on('preview.liveFrame', listener);
+      return () => ipcRenderer.removeListener('preview.liveFrame', listener);
+    },
+    showPane:        (id, url, allowedPort)              => ipcRenderer.invoke('preview.showPane', id, url, allowedPort),
+    setPaneBounds:   (id, bounds)                       => ipcRenderer.invoke('preview.setPaneBounds', id, bounds),
+    hidePane:        (id)                               => ipcRenderer.invoke('preview.hidePane', id),
+    closePane:       (id)                               => ipcRenderer.invoke('preview.closePane', id),
+    stopPane:        (id)                               => ipcRenderer.invoke('preview.stopPane', id),
+    backPane:        (id)                               => ipcRenderer.invoke('preview.backPane', id),
+    forwardPane:     (id)                               => ipcRenderer.invoke('preview.forwardPane', id),
+    reloadPane:      (id)                               => ipcRenderer.invoke('preview.reloadPane', id),
+    annotationPane:  (id, action)                      => ipcRenderer.invoke('preview.annotationPane', id, action),
+    annotationStatePane: (id)                          => ipcRenderer.invoke('preview.annotationStatePane', id),
     describe:        (relativePath)                     => ipcRenderer.invoke('preview.describe',        relativePath),
     inspectProject:  (relativePath)                     => ipcRenderer.invoke('preview.inspectProject',  relativePath),
     startStatic:     (relativePath, token)              => ipcRenderer.invoke('preview.startStatic',     relativePath, token),
@@ -205,8 +263,11 @@ contextBridge.exposeInMainWorld('zcodeDesktop', {
     back:            ()                                 => ipcRenderer.invoke('preview.back'),
     forward:         ()                                 => ipcRenderer.invoke('preview.forward'),
     reload:          ()                                 => ipcRenderer.invoke('preview.reload'),
+    annotation:      (action)                          => ipcRenderer.invoke('preview.annotation', action),
+    annotationState: ()                               => ipcRenderer.invoke('preview.annotationState'),
     canNavigate:     ()                                 => ipcRenderer.invoke('preview.canNavigate'),
     openExternal:    (url)                              => ipcRenderer.invoke('preview.openExternal',    url),
+    pick:            (category)                         => ipcRenderer.invoke('preview.pick',             category),
     readDocx:        (relativePath, token)              => ipcRenderer.invoke('preview.readDocx',        relativePath, token),
     readXlsx:        (relativePath, token)              => ipcRenderer.invoke('preview.readXlsx',        relativePath, token),
     readPptx:        (relativePath, token)              => ipcRenderer.invoke('preview.readPptx',        relativePath, token),
@@ -307,6 +368,7 @@ contextBridge.exposeInMainWorld('zcodeDesktop', {
   plugins: {
     catalog: () => ipcRenderer.invoke('plugins.catalog'),
     status:    () => ipcRenderer.invoke('plugins.status'),
+    workspace: () => ipcRenderer.invoke('plugins.workspace'),
   },
   snippets: {
     list:    ()            => ipcRenderer.invoke('snippets.list'),
@@ -332,6 +394,7 @@ contextBridge.exposeInMainWorld('zcodeDesktop', {
     status:       ()                           => ipcRenderer.invoke('git.status'),
     init:         (options)                    => ipcRenderer.invoke('git.init', options),
     branches:     ()                           => ipcRenderer.invoke('git.branches'),
+    worktrees:    ()                           => ipcRenderer.invoke('git.worktrees'),
     log:          (n)                          => ipcRenderer.invoke('git.log', n),
     graph:        (n)                          => ipcRenderer.invoke('git.graph', n),
     diff:         (staged)                     => ipcRenderer.invoke('git.diff', staged),
@@ -350,6 +413,14 @@ contextBridge.exposeInMainWorld('zcodeDesktop', {
     createBranch: (name)                       => ipcRenderer.invoke('git.createBranch', name),
     deleteBranch: (name, force)                => ipcRenderer.invoke('git.deleteBranch', name, force),
     createPr:     (opts)                       => ipcRenderer.invoke('git.createPr', opts),
+    mergePr:      (target, method)             => ipcRenderer.invoke('git.mergePr', target, method),
     prReadiness:  ()                           => ipcRenderer.invoke('git.prReadiness'),
+  },
+  worktrees: {
+    list:    ()       => ipcRenderer.invoke('worktrees.list'),
+    create:  (input)  => ipcRenderer.invoke('worktrees.create', input),
+    archive: (id)     => ipcRenderer.invoke('worktrees.archive', id),
+    restore: (id)     => ipcRenderer.invoke('worktrees.restore', id),
+    reveal:  (id)     => ipcRenderer.invoke('worktrees.reveal', id),
   },
 });

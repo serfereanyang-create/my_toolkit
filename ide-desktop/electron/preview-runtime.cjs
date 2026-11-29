@@ -225,6 +225,17 @@ class PreviewRuntime {
 
   getDevProcess(token) { return this._devProcs.get(token); }
 
+  statusForUrl(url) {
+    try {
+      const parsed = new URL(url);
+      if (parsed.hostname !== '127.0.0.1' || parsed.protocol !== 'http:') return null;
+      const port = Number(parsed.port || 80);
+      for (const proc of this._devProcs.values()) if (proc.port === port) return proc.status;
+      for (const server of this._servers.values()) if (server.port === port) return 'running';
+    } catch {}
+    return null;
+  }
+
   async stopPreview(token) {
     const srv = this._servers.get(token);
     if (srv) { await srv.stop(); this._servers.delete(token); }

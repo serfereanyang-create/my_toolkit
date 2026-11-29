@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { AlertCircle, BrainCircuit, ChevronDown, ChevronRight, FileText, FolderGit2, Loader2, RefreshCw, Clock, Search } from 'lucide-react';
+import { BrainCircuit, ChevronDown, ChevronRight, FileText, FolderGit2, Info, Loader2, RefreshCw, Clock, Search } from 'lucide-react';
 import { desktop, type GlobalMemorySnapshot, type ProjectMemorySummary } from '../lib/ipc';
+import { panelFailureText } from '../lib/runtimeDiagnostics';
 
 /*
  * MemoryPanel — 「记忆」视图。
@@ -66,10 +67,9 @@ export function MemoryPanel({ onOpenFile }: { onOpenFile?: (path: string) => voi
         setSnapshot(global.value);
         setError(null);
       } else {
-        setSnapshot(null);
-        setError(global.status === 'fulfilled' ? global.value.error || '读取全局记忆失败' : String(global.reason));
+        setError(panelFailureText(global.status === 'fulfilled' ? global.value.error : global.reason, '全局记忆暂时无法读取，请点击刷新重试。'));
       }
-      setProjects(listed.status === 'fulfilled' && listed.value.ok ? listed.value.projects : []);
+      if (listed.status === 'fulfilled' && listed.value.ok) setProjects(listed.value.projects);
     } finally {
       setLoading(false);
     }
@@ -118,7 +118,7 @@ export function MemoryPanel({ onOpenFile }: { onOpenFile?: (path: string) => voi
         </button>
       </header>
 
-      {error && <div className="gtx-error" role="alert"><AlertCircle size={15} /><span>{error}</span><button type="button" className="gtx-btn" onClick={() => void refresh()} disabled={loading}>重试</button></div>}
+      {error && <div className="gtx-operation mem-read-status" role="status"><Info size={15} /><span>{error}</span><button type="button" className="gtx-btn" onClick={() => void refresh()} disabled={loading}>重试</button></div>}
 
       {loading && !snapshot && !error && (
         <div className="gtx-empty mem-loading" role="status" aria-busy="true">

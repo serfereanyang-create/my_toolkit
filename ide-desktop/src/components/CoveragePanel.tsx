@@ -259,7 +259,7 @@ export const CoveragePanel: React.FC<CoveragePanelProps> = ({
                   </div>
                   {renderProgressBar(coverage.summary.lineCoverage)}
                   <div className="gate-indicator">
-                    门禁 ≥ {gateThresholds.line}% {gateStatus?.line ? '✅' : '❌'}
+                    门禁 ≥ {gateThresholds.line}% {gateStatus?.line ? <CheckCircle2 size={13} aria-label="通过" /> : <AlertCircle size={13} aria-label="未通过" />}
                   </div>
                 </div>
                 
@@ -273,7 +273,7 @@ export const CoveragePanel: React.FC<CoveragePanelProps> = ({
                   </div>
                   {renderProgressBar(coverage.summary.branchCoverage)}
                   <div className="gate-indicator">
-                    门禁 ≥ {gateThresholds.branch}% {gateStatus?.branch ? '✅' : '❌'}
+                    门禁 ≥ {gateThresholds.branch}% {gateStatus?.branch ? <CheckCircle2 size={13} aria-label="通过" /> : <AlertCircle size={13} aria-label="未通过" />}
                   </div>
                 </div>
                 
@@ -287,7 +287,7 @@ export const CoveragePanel: React.FC<CoveragePanelProps> = ({
                   </div>
                   {renderProgressBar(coverage.summary.functionCoverage)}
                   <div className="gate-indicator">
-                    门禁 ≥ {gateThresholds.func}% {gateStatus?.func ? '✅' : '❌'}
+                    门禁 ≥ {gateThresholds.func}% {gateStatus?.func ? <CheckCircle2 size={13} aria-label="通过" /> : <AlertCircle size={13} aria-label="未通过" />}
                   </div>
                 </div>
               </div>
@@ -403,23 +403,24 @@ export const CoveragePanel: React.FC<CoveragePanelProps> = ({
         
         .option-group input {
           width: 100%;
-          padding: 10px 12px;
+          padding: 8px 10px;
           /* 输入框是白底、卡片也是白底，边框就是它唯一的识别边界，1.4.11 要 3:1。
              --border（10%）实测 1.24:1、--border-strong（15%）只有 1.37:1，所以
              这里取 --fg 60%：浅色 #777 / 深色 #8c8c8c 一档，实测 3.9–5.1:1，
              粗细仍是 1px。 */
           border: 1px solid color-mix(in srgb, var(--fg) 60%, transparent);
           border-radius: 6px;
-          font-size: var(--fs-5);
+          font-size: var(--fs-3);
           font-family: var(--font-mono);
         }
         
         .analyze-btn {
           width: 100%;
-          padding: 12px 24px;
+          min-height: 34px;
+          padding: 8px 14px;
           border: none;
           color: var(--accent-fg);
-          font-size: var(--fs-5);
+          font-size: var(--fs-3);
           font-weight: 500;
           cursor: pointer;
         }
@@ -435,7 +436,7 @@ export const CoveragePanel: React.FC<CoveragePanelProps> = ({
           gap: 8px;
           min-height: 72px;
           margin-bottom: 16px;
-          border: 1px solid var(--border);
+          border: 1px solid color-mix(in srgb, var(--fg) 58%, transparent);
           border-radius: 8px;
           color: var(--fg-muted);
           background: var(--bg-elevated);
@@ -448,18 +449,18 @@ export const CoveragePanel: React.FC<CoveragePanelProps> = ({
           align-items: center;
           justify-content: center;
           gap: 8px;
-          min-height: 96px;
+          min-height: 80px;
           margin-bottom: 16px;
-          padding: 24px 16px;
-          border: 1px dashed var(--border);
+          padding: 16px;
+          border: 1px dashed color-mix(in srgb, var(--fg) 58%, transparent);
           border-radius: 8px;
           color: var(--fg-muted);
           background: var(--bg-elevated);
           text-align: center;
         }
         .coverage-empty svg { color: var(--fg-dim); }
-        .coverage-empty strong { color: var(--fg); font-size: var(--fs-5); }
-        .coverage-empty span { max-width: 360px; font-size: var(--fs-4); line-height: 1.6; }
+        .coverage-empty strong { color: var(--fg); font-size: var(--fs-3); }
+        .coverage-empty span { max-width: 360px; font-size: var(--fs-3); line-height: 1.6; }
         .error-message {
           display: flex;
           align-items: center;
@@ -478,12 +479,12 @@ export const CoveragePanel: React.FC<CoveragePanelProps> = ({
           align-items: center;
           justify-content: center;
           gap: 7px;
-          padding: 16px;
+          padding: 10px;
           border-radius: 8px;
           text-align: center;
           font-weight: 600;
-          font-size: var(--fs-7);
-          margin-bottom: 24px;
+          font-size: var(--fs-5);
+          margin-bottom: 16px;
         }
         
         .gate-banner.pass {
@@ -499,39 +500,39 @@ export const CoveragePanel: React.FC<CoveragePanelProps> = ({
         .summary-grid {
           display: grid;
           grid-template-columns: repeat(3, 1fr);
-          gap: 16px;
-          margin-bottom: 24px;
+          gap: 10px;
+          margin-bottom: 16px;
         }
         
         .summary-card {
           background: var(--bg-elevated);
-          border: 1px solid var(--border);
+          border: 1px solid color-mix(in srgb, var(--fg) 58%, transparent);
           border-radius: 8px;
-          padding: 20px;
+          padding: 12px;
           text-align: center;
         }
         
         .summary-title {
-          font-size: var(--fs-5);
+          font-size: var(--fs-3);
+          color: var(--fg-muted);
+          margin-bottom: 5px;
+        }
+        
+        .summary-value {
+          font-size: 24px;
+          font-weight: bold;
+          font-family: var(--font-ui);
+          margin-bottom: 3px;
+        }
+        
+        .summary-detail {
+          font-size: var(--fs-2);
           color: var(--fg-muted);
           margin-bottom: 8px;
         }
         
-        .summary-value {
-          font-size: 32px;
-          font-weight: bold;
-          font-family: var(--font-ui);
-          margin-bottom: 4px;
-        }
-        
-        .summary-detail {
-          font-size: var(--fs-3);
-          color: var(--fg-muted);
-          margin-bottom: 12px;
-        }
-        
         .progress-bar {
-          height: 8px;
+          height: 6px;
           background: var(--border);
           border-radius: 999px;
           overflow: hidden;
@@ -545,7 +546,10 @@ export const CoveragePanel: React.FC<CoveragePanelProps> = ({
         }
         
         .gate-indicator {
-          font-size: var(--fs-3);
+          display: inline-flex;
+          align-items: center;
+          gap: 4px;
+          font-size: var(--fs-2);
           color: var(--fg-muted);
         }
         
@@ -555,21 +559,21 @@ export const CoveragePanel: React.FC<CoveragePanelProps> = ({
           gap: 7px;
           background: color-mix(in srgb, var(--warn) 12%, transparent);
           border-left: 3px solid var(--warn);
-          padding: 12px 16px;
-          margin-bottom: 24px;
+          padding: 9px 12px;
+          margin-bottom: 16px;
           border-radius: 4px;
-          font-size: var(--fs-5);
+          font-size: var(--fs-3);
         }
         
         .worst-files-section h3 {
-          margin: 0 0 16px 0;
+          margin: 0 0 10px 0;
           font-family: var(--font-ui);
           color: var(--fg);
         }
         
         .file-coverage-item {
           background: var(--bg-elevated);
-          border: 1px solid var(--border);
+          border: 1px solid color-mix(in srgb, var(--fg) 58%, transparent);
           border-radius: 8px;
           margin-bottom: 8px;
           overflow: hidden;
@@ -579,7 +583,7 @@ export const CoveragePanel: React.FC<CoveragePanelProps> = ({
           display: flex;
           align-items: center;
           gap: 12px;
-          padding: 12px 16px;
+          padding: 10px 12px;
           cursor: pointer;
           transition: background 0.2s;
         }
@@ -591,7 +595,7 @@ export const CoveragePanel: React.FC<CoveragePanelProps> = ({
         .file-path {
           flex: 1;
           font-family: var(--font-mono);
-          font-size: var(--fs-4);
+          font-size: var(--fs-3);
           color: var(--fg);
           overflow: hidden;
           text-overflow: ellipsis;
@@ -600,7 +604,7 @@ export const CoveragePanel: React.FC<CoveragePanelProps> = ({
         
         .file-percent {
           font-weight: 600;
-          font-size: var(--fs-5);
+          font-size: var(--fs-3);
         }
         
         .expand-icon {
@@ -609,7 +613,7 @@ export const CoveragePanel: React.FC<CoveragePanelProps> = ({
         }
         
         .file-coverage-detail {
-          padding: 16px;
+          padding: 12px;
           border-top: 1px solid var(--border);
           background: var(--bg-hover);
         }

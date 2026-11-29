@@ -70,7 +70,9 @@ module.exports = async function runRuntimePreviewChecks(context) {
     assert.equal(path.resolve(result.root).toLowerCase(), directory.toLowerCase());
     await reload();
     await waitFor('!!document.querySelector(".rail")', 'runtime workspace restored');
-    await click('.rail button[aria-label="文件"]');
+    await click('.rail button[aria-label="新标签页"]');
+    await waitFor('!!document.querySelector(".newtab-page")', 'new tab for files');
+    await click('[data-newtab-action="files"]');
     await waitFor('!!document.querySelector(".file-tree")', 'runtime workspace files');
   }
   async function nativePage() {

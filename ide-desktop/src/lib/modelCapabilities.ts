@@ -20,6 +20,21 @@ export function modelReasoningCapability(provider: ProviderConfig | undefined): 
   const model = (provider?.model ?? '').toLowerCase();
   const vendor = provider?.vendor ?? inferVendor(provider);
   const format = provider?.apiFormat ?? 'openai-chat';
+  const catalogModel = provider?.models?.find((entry) => entry.id === provider.model);
+  if (catalogModel?.reasoningEfforts && catalogModel.reasoningEfforts.length > 0) {
+    const nativeField: ReasoningNativeField = vendor === 'google' || format === 'gemini-generative'
+      ? 'thinkingConfig'
+      : vendor === 'anthropic' || format === 'anthropic-messages'
+        ? 'thinking'
+        : 'reasoning_effort';
+    return {
+      mode: 'tiers',
+      supported: true,
+      options: [...catalogModel.reasoningEfforts],
+      nativeField,
+      description: '使用模型目录中保存的推理等级，不再依赖厂商名称猜测。',
+    };
+  }
 
   if (vendor === 'google' || format === 'gemini-generative' || model.includes('gemini')) {
     return { mode: 'budget', supported: true, options: ['auto', 'high', 'medium', 'low', 'off'], nativeField: 'thinkingConfig', description: 'Gemini 使用 thinking budget；不同型号预算上限不同。' };

@@ -78,13 +78,20 @@ export type ApiFormat = 'openai' | 'anthropic' | 'openai-chat' | 'openai-respons
 
 export type ProviderVendor = 'openai' | 'anthropic' | 'google' | 'xai' | 'zhipu' | 'moonshot' | 'deepseek' | 'custom';
 
-// One model entry within a provider. contextWindow is display-only metadata
-// (the "660K" badge in the model list). Price fields use $/1M tokens (the
-// standard unit in API pricing); omitted or 0 means "not configured".
+// One model entry within a provider. contextWindow persists by model ID and
+// drives runtime context budgets and the usage badge. Legacy price fields
+// remain compatible with saved catalogs but are not edited in model settings.
 // callMode indicates the supported invocation pattern (default: streaming).
+export type CustomModelInputType = 'text' | 'image' | 'video' | 'pdf';
+export type CustomModelCapability = 'structuredOutput' | 'nativeWebSearch' | 'systemMessages';
 export type CustomModel = {
   id: string;
   contextWindow?: number;
+  maxOutputTokens?: number;
+  inputTypes?: CustomModelInputType[];
+  capabilities?: Partial<Record<CustomModelCapability, boolean>>;
+  reasoningEfforts?: ReasoningEffort[];
+  reasoningParameterMapping?: Record<string, unknown>;
   inputPricePerM?: number;
   outputPricePerM?: number;
   cacheReadPricePerM?: number;
@@ -113,10 +120,18 @@ export type ThemeMode = 'system' | 'light' | 'dark';
 // per field; typed keys below document the ones with real effect today.
 export type DesktopPreferences = {
   theme?: ThemeMode;
+  /** Control spacing independent of the selected UI font size. */
+  uiDensity?: 'compact' | 'comfortable';
+  /** Width of the left session sidebar in CSS pixels. */
+  sidebarWidth?: number;
+  /** Names of workspace command plugins enabled for new CLI sessions. */
+  workspacePluginTools?: string[];
   reasoningEffort?: ReasoningEffort;
   reasoningEffortByModel?: Record<string, ReasoningEffort>;
   toolScope?: ToolScope;
   taskExecutionMode?: 'auto' | 'plan';
+  /** Preferred response language, materialized into workspace persona.md. */
+  'gen.responseLanguage'?: 'auto' | 'zh' | 'en';
   /**
    * Auto-review risky actions with a second model call instead of prompting the
    * user. Reaches the CLI as --auto-review.
@@ -200,6 +215,10 @@ export type SessionRecord = {
   messages: SessionMessage[];
   toolCalls?: unknown[];
   finalAnswers?: string[];
+  /** Last provider context/cache snapshot persisted by the CLI bridge. */
+  contextStats?: ContextStats;
+  /** Last persisted snapshot with a real provider cache hit. */
+  lastCacheStats?: ContextStats;
 };
 
 export type TreeNode = {
@@ -259,12 +278,42 @@ export type AgentEvent = {
   [key: string]: unknown;
 };
 
+export type WorkStage = 'discover' | 'research' | 'route' | 'execute' | 'verify';
+
+/**
+ * One structured decision in the tool-failure recovery chain. The original
+ * error remains on tool_result; these fields explain the route decision that
+ * followed it so the desktop can show recovery without parsing prose.
+ */
+export type ToolRecoveryEvent = {
+  tool: string;
+  toolCallId?: string;
+  phase: 'failure' | 'route' | 'resolved' | 'blocked';
+  action: 'await_model' | 'retry_same' | 'switch_route' | 'continue' | 'stop';
+  attempt: number;
+  totalFailures?: number;
+  outcome?: string;
+  reason: string;
+  previousTool?: string;
+  nextTool?: string;
+  hint?: string;
+  transient?: boolean;
+  terminal?: boolean;
+  stage?: WorkStage;
+};
+
 export type ToolChatItem = {
   cancelled?: boolean;
+  /** Ended without tool_result/thinking_end; a non-running status does not imply success. */
+  incomplete?: boolean;
   id: string;
   kind: 'tool';
+  /** Provider tool-call identity used to keep concurrent same-name calls separate. */
+  toolCallId?: string;
   status: 'running' | 'done' | 'failed';
   tool: string;
+  /** Workflow stage inferred from or emitted with the tool event. */
+  stage?: WorkStage;
   input?: unknown;
   output?: string;
   ok?: boolean;
@@ -279,7 +328,7 @@ export type ToolChatItem = {
 };
 
 export type ChatItem =
-  | { id: string; kind: 'user'; text: string; ts?: number }
+  | { id: string; kind: 'user'; text: string; ts?: number; internalTask?: boolean }
   | { id: string; kind: 'assistant'; text: string }
   // UX-3 fix: dedicated 'error' kind so system errors (API key missing, bridge
   // crash, etc.) render with a distinct error style rather than as AI replies.
@@ -301,6 +350,11 @@ export type ChatItem =
       kind: 'turn';
       startedAt: number;
       endedAt?: number;
+      /** Union of approval/input waits; overlapping requests pause only once. */
+      pausedAt?: number;
+      pausedMs?: number;
+      pendingApprovals?: string[];
+      pendingInputs?: string[];
       cancelled?: boolean;
       /** A turn rebuilt from a saved session. Its step timestamps are only the
        *  moments messages were written, so the real working duration is gone;
@@ -469,10 +523,13 @@ export type QueuedMessage = {
 export type WorkLogEntry = {
   id: string;
   ts: number;
-  type: 'model' | 'thinking' | 'tool' | 'info' | 'approval' | 'task' | 'error';
+  type: 'model' | 'thinking' | 'tool' | 'recovery' | 'info' | 'approval' | 'task' | 'error';
   phase: 'started' | 'running' | 'done' | 'failed' | 'info';  title: string;
+  stage?: WorkStage;
   detail?: string;
   tool?: string;
+  /** Provider tool-call identity used to update the correct live activity row. */
+  toolCallId?: string;
   durationMs?: number;
   data?: unknown;
 };
@@ -494,6 +551,8 @@ export type AppState = {
   contextCompaction: ContextCompactionState | null;
   /** Right-side preview sidebar state. */
   preview: PreviewState;
+  /** Left session sidebar width in CSS pixels. */
+  sidebarWidth: number;
   /** Pending file diffs waiting for user accept/reject */
   pendingDiffs: PendingDiff[];
   /** Side chat panel state */
@@ -505,6 +564,8 @@ export type AppState = {
   workLog: WorkLogEntry[];
   workPanelOpen: boolean;
   workPhase: 'idle' | 'thinking' | 'exploring' | 'executing' | 'done' | 'failed';
+  /** The workflow stage currently being advanced by the foreground turn. */
+  activeWorkStage: WorkStage | null;
   taskBoard: TaskBoard | null;
   taskExecutionMode: 'auto' | 'plan';
   /**
@@ -531,7 +592,13 @@ export type AppState = {
   queuePausedSessions?: string[];
   readySessions: string[];
   guardRequests: GuardConfirmation[];
+  /** Renderer-owned session views; arrays/objects share the reducer's immutable references. */
+  sessionSnapshots: Record<string, SessionRuntimeSnapshot>;
 };
+
+export type SessionRuntimeSnapshot = Pick<AppState,
+  'chat' | 'agentStatus' | 'contextStats' | 'taskSummary' | 'contextCompaction'
+  | 'pendingDiffs' | 'workLog' | 'workPhase' | 'activeWorkStage' | 'taskBoard' | 'supervisor'>;
 
 export type GuardConfirmation = {
   requestId: string;
@@ -553,7 +620,7 @@ export type PendingDiff = {
 
 // ─── Preview sidebar types ────────────────────────────────────────────────────
 
-export type PreviewKind = 'image' | 'pdf' | 'docx' | 'xlsx' | 'pptx' | 'doc_unsupported' | 'html' | 'text' | 'web';
+export type PreviewKind = 'image' | 'pdf' | 'docx' | 'xlsx' | 'pptx' | 'doc_unsupported' | 'html' | 'text' | 'web' | 'browser' | 'audio' | 'video' | 'live';
 
 export type PreviewFileDescriptor = {
   absolutePath: string;
@@ -563,6 +630,7 @@ export type PreviewFileDescriptor = {
   kind: PreviewKind;
   size: number;
   token: string;
+  source?: 'picked' | 'artifact';
 };
 
 export type ProjectDescriptor = {
@@ -585,8 +653,16 @@ export type PreviewTab = {
   title: string;
   kind: PreviewKind;
   descriptor: PreviewFileDescriptor | ProjectDescriptor;
-  /** For web/html: the loopback URL being served */
+  sessionId?: string;
+  liveBrowser?: { sessionId: string; browserId: string; workspaceRoot: string };
+  liveClosed?: boolean;
   webUrl?: string;
+  currentUrl?: string;
+  nativePage?: 'waiting' | 'retry' | 'error' | 'crashed' | 'stopped' | null;
+  retryAttempt?: number;
+  retryDelay?: number;
+  pageColors?: { top: string; bottom: string } | null;
+  favicon?: string | null;
   /** Allowed port for navigation policy */
   allowedPort?: number;
   status: 'loading' | 'ready' | 'error' | 'installing' | 'starting';
@@ -609,14 +685,19 @@ export type PreviewTab = {
   revision?: number;
 };
 
-/**
- * How the panes are laid out inside the sidebar.
- *
- * Only affects the panes that render in the DOM (docx, image, xlsx, pptx).
- * PDF and web panes are native `WebContentsView`s, and only one of those can be
- * shown at a time — see PreviewSidebar for what happens when a grid contains one.
- */
 export type PreviewLayout = 'single' | 'grid';
+
+export type BrowserAnnotation = {
+  kind: 'element' | 'region';
+  url: string;
+  title: string;
+  tag: string;
+  selector?: string;
+  text?: string;
+  rect: { x: number; y: number; width: number; height: number };
+  color?: string;
+  font?: string;
+};
 
 export type PreviewState = {
   open: boolean;

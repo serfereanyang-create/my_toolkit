@@ -2,12 +2,11 @@ import { useState } from 'react';
 import { SettingsCard, SettingRow, Toggle, Segmented, TextField, TextArea, SectionHeader } from './controls';
 import { prefStr, prefBool, type Prefs, type SavePref } from './prefs';
 
-/* Git page. Behavior config persists immediately through preferences and is
-   materialized into .aicode/persona.md (see electron/persona.cjs) so the agent
-   follows branch/PR/commit guidance on the next turn. The two guide textareas
-   keep local draft state and persist on 保存 (so half-typed text isn't written
-   every keystroke). Desktop GitPanel + /git slash commands use the same prefs
-   where relevant (e.g. force-with-lease on push). */
+/* Git page. Preferences are materialized into .aicode/persona.md and read by
+   the CLI on each turn. GitPanel also consumes the branch prefix, merge
+   method, force-push and draft-PR defaults for its real Git actions. The two
+   guide textareas keep local draft state and persist on 保存 so half-typed
+   text is not written every keystroke. */
 export function GitSettings({ prefs, savePref }: { prefs: Prefs; savePref: SavePref }) {
   const branchPrefix = prefStr(prefs, 'gitBranchPrefix', 'yoycode/');
   const mergeMethod = prefStr(prefs, 'gitMergeMethod', 'merge') as 'merge' | 'squash' | 'rebase';
@@ -35,8 +34,8 @@ export function GitSettings({ prefs, savePref }: { prefs: Prefs; savePref: SaveP
           control={<TextField label="分支前缀" value={branchPrefix} onChange={setBranchPrefix} placeholder="yoycode/" />}
         />
         <SettingRow
-          title="拉取请求合并方法"
-          description="选择 YOYcode 合并拉取请求的方式"
+          title="拉取请求合并方式"
+          description="作为助手执行或建议合并 PR 时的 Git 工作流指引"
           control={<Segmented
             value={mergeMethod}
             onChange={setMergeMethod}
@@ -59,7 +58,7 @@ export function GitSettings({ prefs, savePref }: { prefs: Prefs; savePref: SaveP
         />
         <SettingRow
           title="代码审查发送方式"
-          description="在当前聊天或独立聊天中进行审查"
+          description="点击工具区的审查时，在当前聊天或独立聊天中运行"
           control={<Segmented
             value={reviewMode}
             onChange={setReviewMode}

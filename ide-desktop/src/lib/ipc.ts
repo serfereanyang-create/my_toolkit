@@ -1,5 +1,6 @@
-import type { AgentEvent, AutomationRun, AutomationTask, DesktopSettings, TreeNode, SessionMeta, SessionRecord, ReasoningEffort, ToolScope } from '../types';
+import type { AgentEvent, AutomationRun, AutomationTask, BrowserAnnotation, DesktopSettings, TreeNode, SessionMeta, SessionRecord, ReasoningEffort, ToolScope } from '../types';
 import type { SettingsPatch } from './settingsPatch';
+import type { HookConfig } from './hooks';
 
 export type LanguageRange = { line: number; column: number; endLine: number; endColumn: number };
 
@@ -39,6 +40,31 @@ export type AttachedFile = {
   name: string;
   size: number;
   mediaType?: string;
+};
+
+export type SshConnection = {
+  id: string;
+  label: string;
+  host: string;
+  user: string;
+  port: number;
+  identityFile: string;
+  source: 'saved' | 'ssh-config';
+  editable: boolean;
+  createdAt?: string;
+};
+
+export type EnvironmentEntry = {
+  id: string;
+  path: string;
+  name: string;
+  kind: 'node' | 'python' | 'go' | 'rust' | 'folder' | string;
+  packageManager: string | null;
+  scripts: string[];
+  addedAt: string;
+  lastOpenedAt: string | null;
+  exists: boolean;
+  error?: string | null;
 };
 
 /** Immutable workspace snapshot pinned by a hidden git ref (see checkpoints.cjs). */
@@ -281,7 +307,15 @@ export type ParsedDeck = {
   truncated?: boolean;
 };
 
+export type WindowMenuId = 'file' | 'edit' | 'view' | 'help';
+export type WindowMenuAction = 'new-chat' | 'new-tab' | 'open-workspace' | 'quick-open' | 'settings' | 'toggle-sidebar' | 'toggle-terminal' | 'toggle-browser' | 'search' | 'palette' | 'shortcuts' | 'show-about';
+
 type ZCodeDesktopApi = {
+  bootAppearance?: { theme: 'dark' | 'light' | 'system'; resolvedTheme: 'dark' | 'light'; sidebarWidth: number; uiDensity: 'compact' | 'comfortable'; uiFontSize: number; platform?: string } | null;
+  windowMenu: {
+    open(menu: WindowMenuId, point: { x: number; y: number }): Promise<{ ok: boolean }>;
+    onAction(handler: (action: WindowMenuAction) => void): () => void;
+  };
   workspace: {
     open(): Promise<{ canceled: boolean; root?: string }>;
     setRoot(root: string): Promise<{ root: string }>;
@@ -315,6 +349,27 @@ type ZCodeDesktopApi = {
   settings: {
     get(): Promise<DesktopSettings>;
     set(next: SettingsPatch): Promise<DesktopSettings>;
+  };
+  settingsIntegrations: {
+    connections: {
+      list(): Promise<SshConnection[]>;
+      add(input: { label: string; host: string; user?: string; port?: number; identityFile?: string }): Promise<SshConnection>;
+      remove(id: string): Promise<{ ok: boolean; id: string }>;
+      test(id: string): Promise<{ ok: boolean; message: string; elapsedMs?: number }>;
+    };
+    environments: {
+      pick(): Promise<{ canceled: boolean; path?: string }>;
+      list(): Promise<{ currentPath: string; entries: EnvironmentEntry[] }>;
+      add(projectPath: string): Promise<EnvironmentEntry>;
+      refresh(id: string): Promise<EnvironmentEntry>;
+      open(id: string): Promise<{ root: string }>;
+      remove(id: string): Promise<{ ok: boolean; id: string }>;
+    };
+  };
+  hooks: {
+    get(): Promise<HookConfig>;
+    set(config: HookConfig): Promise<HookConfig>;
+    validate(config: HookConfig): Promise<{ ok: boolean; errors: string[]; config: HookConfig }>;
   };
   appearance: {
     pickBackground(): Promise<{ ok: boolean; canceled?: boolean; version?: number; error?: string }>;
@@ -438,6 +493,7 @@ type ZCodeDesktopApi = {
     /** turnId 由 CLI 在 undo_done 事件中回显，是撤销结果归属的权威标识。 */
     undo(checkpointIds: string[], turnId?: string, sessionId?: string): Promise<{ ok: boolean }>;
     onEvent(handler: (event: AgentEvent) => void): () => void;
+    onNotificationClick(handler: (sessionId?: string) => void): () => void;
   };
   /**
    * Independent side-chat channel: its own bridge child and session, events on
@@ -495,13 +551,18 @@ type ZCodeDesktopApi = {
     getVersion(): Promise<{ version: string }>;
   };
   terminal: {
-    create(options?: { cwd?: string }): Promise<{ id: string; cwd: string; shell: string }>;
+    create(options?: { cwd?: string; connectionId?: string }): Promise<{ id: string; cwd: string; shell: string; title?: string; remote?: boolean }>;
     write(id: string, data: string): Promise<{ ok: boolean }>;
     resize(id: string, cols: number, rows: number): Promise<{ ok: boolean }>;
     kill(id: string): Promise<{ ok: boolean }>;
     onEvent(handler: (event: TerminalEvent) => void): () => void;
   };
   preview: {
+    onPresentation(handler: (event: WorkAreaPresentation) => void): () => void;
+    watchBrowser(request: { requestId: string; sessionId: string; browserId: string; workspaceRoot: string }): Promise<{ ok: boolean; error?: string }>;
+    unwatchBrowser(requestId: string): Promise<{ ok: boolean }>;
+    restorePresentation(sessionId: string): Promise<{ ok: boolean; restored?: boolean; error?: string }>;
+    onLiveFrame(handler: (frame: WorkAreaFrame) => void): () => void;
     describe(relativePath: string): Promise<import('../types').PreviewFileDescriptor>;
     inspectProject(relativePath: string): Promise<import('../types').ProjectDescriptor | null>;
     startStatic(relativePath: string, token: string): Promise<{ ok: boolean; port?: number; error?: string }>;
@@ -510,12 +571,25 @@ type ZCodeDesktopApi = {
     installDeps(relativePath: string, pkgManager: string): Promise<{ ok: boolean; canceled?: boolean; exitCode?: number }>;
     setBounds(bounds: { x: number; y: number; width: number; height: number }): Promise<{ ok: boolean }>;
     show(url: string, allowedPort?: number): Promise<{ ok: boolean }>;
+    showPane(id: string, url: string, allowedPort?: number | 'browser' | null): Promise<{ ok: boolean; error?: string }>;
+    setPaneBounds(id: string, bounds: { x: number; y: number; width: number; height: number }): Promise<{ ok: boolean }>;
+    hidePane(id: string): Promise<{ ok: boolean }>;
+    closePane(id: string): Promise<{ ok: boolean }>;
+    stopPane(id: string): Promise<{ ok: boolean; error?: string }>;
+    backPane(id: string): Promise<{ ok: boolean }>;
+    forwardPane(id: string): Promise<{ ok: boolean }>;
+    reloadPane(id: string): Promise<{ ok: boolean }>;
+    annotationPane(id: string, action: 'start' | 'stop' | 'state'): Promise<{ ok: boolean; active?: boolean; latest?: BrowserAnnotation | null; updatedAt?: number; error?: string }>;
+    annotationStatePane(id: string): Promise<{ ok: boolean; active?: boolean; latest?: BrowserAnnotation | null; updatedAt?: number; error?: string }>;
     hide(): Promise<{ ok: boolean }>;
     back(): Promise<{ ok: boolean }>;
     forward(): Promise<{ ok: boolean }>;
     reload(): Promise<{ ok: boolean }>;
+    annotation(action: 'start' | 'stop' | 'state'): Promise<{ ok: boolean; active?: boolean; latest?: BrowserAnnotation | null; updatedAt?: number; error?: string }>;
+    annotationState(): Promise<{ ok: boolean; active?: boolean; latest?: BrowserAnnotation | null; updatedAt?: number; error?: string }>;
     canNavigate(): Promise<{ canGoBack: boolean; canGoForward: boolean }>;
-    openExternal(url: string): Promise<{ ok: boolean }>;
+    openExternal(url: string): Promise<{ ok: boolean; error?: string }>;
+    pick(category: 'word' | 'excel' | 'powerpoint' | 'video' | 'audio' | 'file'): Promise<{ ok: boolean; canceled?: boolean; files?: import('../types').PreviewFileDescriptor[]; error?: string }>;
     readDocx(relativePath: string, token: string): Promise<{ ok: boolean; buffer?: ArrayBuffer; byteOffset?: number; byteLength?: number; error?: string }>;
     readXlsx(relativePath: string, token: string): Promise<{ ok: boolean; workbook?: ParsedWorkbook; size?: number; error?: string }>;
     readPptx(relativePath: string, token: string): Promise<{ ok: boolean; deck?: ParsedDeck; size?: number; error?: string }>;
@@ -551,6 +625,7 @@ type ZCodeDesktopApi = {
   plugins: {
     catalog(): Promise<import('./plugins').PluginDef[]>;
     status(): Promise<import('./plugins').PluginStatus>;
+    workspace(): Promise<import('./plugins').WorkspacePluginDef[]>;
   };
   snippets: {
     list(): Promise<Snippet[]>;
@@ -605,6 +680,7 @@ type ZCodeDesktopApi = {
     /** `git init` for a folder that is not a repository yet. */
     init(options?: { branch?: string }): Promise<GitInitResult>;
     branches(): Promise<GitBranchList>;
+    worktrees(): Promise<GitWorktreesResult>;
     log(n?: number): Promise<GitLogResult>;
     graph(n?: number): Promise<GitGraphResult>;
     diff(staged?: boolean): Promise<{ ok: boolean; diff?: string; error?: string }>;
@@ -623,7 +699,15 @@ type ZCodeDesktopApi = {
     createBranch(name: string): Promise<{ ok: boolean; branch?: string; error?: string }>;
     deleteBranch(name: string, force?: boolean): Promise<{ ok: boolean; branch?: string; error?: string }>;
     createPr(opts: { title: string; body?: string; draft?: boolean; base?: string }): Promise<{ ok: boolean; url?: string; number?: number | null; title?: string; output?: string; error?: string }>;
+    mergePr(target: string | number, method: 'merge' | 'squash' | 'rebase'): Promise<{ ok: boolean; target?: string; method?: 'merge' | 'squash' | 'rebase'; output?: string; error?: string; code?: string }>;
     prReadiness(): Promise<{ ok: boolean; code?: string; message?: string }>;
+  };
+  worktrees: {
+    list(): Promise<WorktreesResult>;
+    create(input: { name: string }): Promise<WorktreeMutationResult>;
+    archive(id: string): Promise<WorktreeMutationResult>;
+    restore(id: string): Promise<WorktreeMutationResult>;
+    reveal(id: string): Promise<{ ok: boolean; error?: string }>;
   };
 };
 
@@ -700,6 +784,49 @@ export type GitInitResult = {
   ok: boolean;
   branch?: string;
   alreadyRepo?: boolean;
+  error?: string;
+};
+
+export type GitWorktree = {
+  path: string;
+  head: string;
+  branch: string | null;
+  detached: boolean;
+  locked: boolean;
+  prunable: boolean;
+  current: boolean;
+};
+
+export type GitWorktreesResult = {
+  ok: boolean;
+  worktrees: GitWorktree[];
+  notRepo?: boolean;
+  error?: string;
+};
+
+export type WorktreeEntry = GitWorktree & {
+  id: string;
+  name: string;
+  managed: boolean;
+  status: 'active' | 'archived';
+  createdAt?: number;
+  archivedAt?: number;
+};
+
+export type WorktreesResult = {
+  ok: boolean;
+  repositoryRoot?: string;
+  currentPath?: string;
+  rootDirectory?: string;
+  worktrees: WorktreeEntry[];
+  notRepo?: boolean;
+  error?: string;
+};
+
+export type WorktreeMutationResult = {
+  ok: boolean;
+  entry?: WorktreeEntry;
+  cleanup?: { archived: string[]; skipped: Array<{ id: string; reason: string }> };
   error?: string;
 };
 
@@ -815,7 +942,7 @@ export type GitCommitDetailResult = {
  * so we cannot claim it is still working — the store reconciles that at read
  * time because a stale "running" row would mislead.
  */
-export type SubagentRunStatus = 'running' | 'done' | 'failed' | 'interrupted';
+export type SubagentRunStatus = 'running' | 'done' | 'failed' | 'interrupted' | 'cancelled' | 'timed_out';
 
 export type SubagentRun = {
   id: string;
@@ -828,6 +955,10 @@ export type SubagentRun = {
   subSessionId?: string;
   durationMs?: number;
   steps?: number;
+  segments?: number;
+  timedOut?: boolean;
+  cancelled?: boolean;
+  blockedBy?: string[];
 };
 
 export type UsageSource = 'provider-reported' | 'local-estimate';
@@ -976,13 +1107,48 @@ export type TerminalEvent =
   | { id: string; type: 'exit'; code: number; error?: string };
 
 export type PreviewGuestState = {
+  paneId?: string;
   loading?: boolean;
   url?: string;
   title?: string;
   error?: string;
+  nativePage?: 'waiting' | 'retry' | 'error' | 'crashed' | 'stopped' | null;
+  retryAttempt?: number;
+  retryDelay?: number;
+  pageColors?: { top: string; bottom: string } | null;
+  favicon?: string | null;
   externalLinkRequest?: string;
   canGoBack?: boolean;
   canGoForward?: boolean;
+};
+
+export type WorkAreaPresentation = {
+  kind: 'file' | 'browser' | 'browser-closed';
+  workspaceRoot: string;
+  sessionId: string;
+  order: number;
+  reveal?: boolean;
+  closed?: boolean;
+  appFrame?: { appId: string; windowId?: number };
+  descriptor?: import('../types').PreviewFileDescriptor;
+  browserId?: string;
+  path?: string;
+  url?: string;
+};
+
+export type WorkAreaFrame = {
+  requestId: string;
+  workspaceRoot: string;
+  sessionId: string;
+  browserId: string;
+  url?: string;
+  width?: number;
+  height?: number;
+  sequence?: number;
+  data?: string;
+  mediaType?: string;
+  closed?: boolean;
+  error?: string;
 };
 
 export type NavSymbolHit = {

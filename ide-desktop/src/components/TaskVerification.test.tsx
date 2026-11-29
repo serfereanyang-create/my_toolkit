@@ -17,6 +17,12 @@ describe('task verification evidence', () => {
     expect(markup).toContain('failed output'); expect(markup).toContain('passed output');
     expect(markup).toContain('退出码 0'); expect(markup).toContain('npm test'); expect(markup).toContain('1.23');
   });
+  it('shows verification start and finish timestamps as evidence', () => {
+    const report = { ...attempt('passed'), startedAt: '2026-10-23T01:02:03Z', finishedAt: '2026-10-23T01:03:04Z' };
+    const markup = renderToStaticMarkup(createElement(TaskVerification, { attempts: [report] }));
+    expect(markup).toContain('开始 2026-10-23 01:02:03');
+    expect(markup).toContain('结束 2026-10-23 01:03:04');
+  });
   it('shows skip, cancellation and incomplete states without claiming a pass', () => {
     for (const status of ['skipped', 'cancelled', 'incomplete'] as const) {
       const markup = renderToStaticMarkup(createElement(TaskVerification, { attempts: [attempt(status)] }));

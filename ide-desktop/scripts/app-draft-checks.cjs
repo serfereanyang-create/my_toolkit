@@ -26,7 +26,9 @@ module.exports = async function runDraftChecks(context) {
   })()`);
   await settle();
   const preserved = await check('Unsent draft survives leaving chat and returning from files', async () => {
-    await click('.rail button[aria-label="文件"]');
+    await click('.rail button[aria-label="新标签页"]');
+    await waitFor('!!document.querySelector(".newtab-page")', 'new tab for files');
+    await click('[data-newtab-action="files"]');
     await waitFor('!document.querySelector(".composer-input-row textarea")', 'composer unmounted');
     await click('.rail button[aria-label="对话"]');
     await waitFor('!!document.querySelector(".composer-input-row textarea")', 'composer remounted');
@@ -180,7 +182,9 @@ module.exports = async function runDraftChecks(context) {
       assert.equal(await currentDraft(), 'DRAFT_ALPHA @session.ts');
       assert.equal(await evaluate('document.querySelectorAll(".file-attachment-card").length'), 1);
       assert.match(await evaluate('document.querySelector(".mention-chip").textContent'), /session.ts/);
-      await click('.rail button[aria-label="文件"]');
+      await click('.rail button[aria-label="新标签页"]');
+      await waitFor('!!document.querySelector(".newtab-page")', 'new tab for files');
+      await click('[data-newtab-action="files"]');
       await click('.rail button[aria-label="对话"]');
       assert.equal(await currentDraft(), 'DRAFT_ALPHA @session.ts');
       assert.equal(await evaluate('document.querySelectorAll(".file-attachment-card").length'), 1);
@@ -205,7 +209,9 @@ module.exports = async function runDraftChecks(context) {
       assert.match(content, /DRAFT_ATTACHMENT_ALPHA/);
       assert.match(content, /src[\\/]+session.ts/);
       assert.doesNotMatch(content, /DRAFT_BETA/);
-      await click('.rail button[aria-label="文件"]');
+      await click('.rail button[aria-label="新标签页"]');
+      await waitFor('!!document.querySelector(".newtab-page")', 'new tab for files');
+      await click('[data-newtab-action="files"]');
       await click('.rail button[aria-label="对话"]');
       assert.equal(await currentDraft(), '');
       assert.equal(await evaluate('document.querySelectorAll(".file-attachment-card, .mention-chip").length'), 0);
@@ -218,7 +224,9 @@ module.exports = async function runDraftChecks(context) {
       await evaluate(`[...document.querySelectorAll('.msg-user-group')].find(group => group.querySelector('.msg-user').textContent.includes('DRAFT_SESSION_ALPHA')).querySelector('button[title="编辑"]').click()`);
       await waitFor('document.querySelector(".composer-input-row textarea").value === "DRAFT_SESSION_ALPHA"', 'edit action prefills text');
       await writeDraft('DRAFT_EDITED_BY_USER');
-      await click('.rail button[aria-label="文件"]');
+      await click('.rail button[aria-label="新标签页"]');
+      await waitFor('!!document.querySelector(".newtab-page")', 'new tab for files');
+      await click('[data-newtab-action="files"]');
       await click('.rail button[aria-label="对话"]');
       assert.equal(await currentDraft(), 'DRAFT_EDITED_BY_USER');
     });

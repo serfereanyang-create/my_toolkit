@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { AlertTriangle, ArrowLeft, Activity, Bot, ChevronRight, FileCode2, FileDiff, GitBranch, GitCommitHorizontal, ListTodo, Loader2, PanelRightClose, X } from 'lucide-react';
+import { AlertTriangle, ArrowLeft, Activity, Bot, ChevronRight, FileCode2, FileDiff, Gauge, GitBranch, GitCommitHorizontal, Info, ListTodo, Loader2, PanelRightClose, X } from 'lucide-react';
 import { desktop } from '../lib/ipc';
 import type { GitCommitDetail, GitFileStat, GitGraphCommit, GitStatus } from '../lib/ipc';
 import type { AppState } from '../types';
@@ -13,6 +13,9 @@ import {
   type InspectorLevel, type InspectorStack,
 } from '../lib/inspectorNav';
 import { formatAgo } from '../lib/recentFiles';
+import { ContextUsagePanel } from './ContextUsagePanel';
+import { panelFailureText } from '../lib/runtimeDiagnostics';
+import { cleanIpcError } from '../lib/actionFailure';
 
 /*
  * InspectorSidebar — the right column of the three-pane layout.
@@ -44,10 +47,10 @@ function shortPath(path: string): { dir: string; name: string } {
 
 // ── Shared bits ──────────────────────────────────────────────────────────────
 
-function ErrorNote({ message, onRetry }: { message: string; onRetry?: () => void }) {
+function ErrorNote({ message, onRetry, quiet = false }: { message: string; onRetry?: () => void; quiet?: boolean }) {
   return (
-    <div className="insp-error" role="alert">
-      <AlertTriangle size={13} />
+    <div className={quiet ? 'insp-status' : 'insp-error'} role={quiet ? 'status' : 'alert'}>
+      {quiet ? <Info size={13} /> : <AlertTriangle size={13} />}
       <span>{message}</span>
       {onRetry && <button type="button" className="panel-retry" onClick={onRetry}>重试</button>}
     </div>
@@ -141,6 +144,17 @@ function OverviewLevel({ state, push, gitStatus }: {
         />
       )}
       <DrillRow
+        icon={<Gauge size={14} />}
+        name="上下文"
+        detail={state.contextStats
+          ? <span className="insp-muted">{state.contextStats.contextWindow
+            ? `${Math.round(((state.contextStats.inputTokens + state.contextStats.cacheReadTokens) / state.contextStats.contextWindow) * 100)}%`
+            : '窗口未知'}</span>
+          : <span className="insp-muted">暂无数据</span>}
+        onClick={() => push({ kind: 'context' })}
+        title="查看本轮真实上下文占用、缓存与压缩状态"
+      />
+      <DrillRow
         icon={<Bot size={14} />}
         name="子智能体"
         onClick={() => push({ kind: 'subagents' })}
@@ -173,10 +187,10 @@ function ChangesLevel({ state, push }: { state: AppState; push: (level: Inspecto
     setError(null);
     try {
       const res = await desktop.git.fileStats();
-      if (res.ok === false) { setError(res.error ?? '无法读取文件变更'); setFiles([]); }
-      else setFiles(Array.isArray(res.files) ? res.files : []);
+      if (res.ok === false) setError(panelFailureText(res.error, '文件变更暂时无法读取，请点击重试。'));
+      else { setFiles(Array.isArray(res.files) ? res.files : []); setError(null); }
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(panelFailureText(err, '文件变更暂时无法读取，请点击重试。'));
     } finally {
       setLoading(false);
     }
@@ -184,7 +198,7 @@ function ChangesLevel({ state, push }: { state: AppState; push: (level: Inspecto
 
   useEffect(() => { void refresh(); }, [refresh]);
 
-  if (error && sessionFiles.length === 0) return <ErrorNote message={error} onRetry={() => { void refresh(); }} />;
+  if (error && sessionFiles.length === 0) return <ErrorNote message={error} quiet onRetry={() => { void refresh(); }} />;
   if (loading && files.length === 0 && sessionFiles.length === 0) {
     return <div className="insp-loading"><Loader2 size={14} className="insp-spin" />读取变更…</div>;
   }
@@ -264,8 +278,8 @@ function BranchesLevel({ onCheckedOut }: { onCheckedOut: () => void }) {
 
   useEffect(() => {
     desktop.git.branches()
-      .then((res) => { if (res.ok === false) setError(res.error ?? '无法读取分支'); else setBranches(res); })
-      .catch((err) => setError(err instanceof Error ? err.message : String(err)));
+      .then((res) => { if (res.ok === false) setError(panelFailureText(res.error, '分支列表暂时无法读取，请重新打开。')); else { setBranches(res); setError(null); } })
+      .catch((err) => setError(panelFailureText(err, '分支列表暂时无法读取，请重新打开。')));
   }, []);
 
   const checkout = async (name: string) => {
@@ -274,13 +288,20 @@ function BranchesLevel({ onCheckedOut }: { onCheckedOut: () => void }) {
     try {
       const res = await desktop.git.checkout(name);
       if (res.ok === false) setError(res.error ?? '无法切换分支');
-      else { onCheckedOut(); setBranches(await desktop.git.branches()); }
+      else {
+        onCheckedOut();
+        const next = await desktop.git.branches();
+        if (next.ok === false) setError(next.error ?? '切换后无法读取分支');
+        else { setBranches(next); setError(null); }
+      }
+    } catch (err) {
+      setError(`切换分支失败：${cleanIpcError(err)}`);
     } finally {
       setBusy(null);
     }
   };
 
-  if (error && !branches) return <ErrorNote message={error} />;
+  if (error && !branches) return <ErrorNote message={error} quiet />;
   if (!branches) return <div className="insp-loading"><Loader2 size={14} className="insp-spin" />读取分支…</div>;
 
   return (
@@ -320,13 +341,13 @@ function GraphLevel({ push }: { push: (level: InspectorLevel) => void }) {
   useEffect(() => {
     let cancelled = false;
     desktop.git.graph(60)
-      .then((res) => { if (cancelled) return; if (res.ok === false) setError(res.error ?? '无法读取提交历史'); else setCommits(res.commits ?? []); })
-      .catch((err) => { if (!cancelled) setError(err instanceof Error ? err.message : String(err)); })
+      .then((res) => { if (cancelled) return; if (res.ok === false) setError(panelFailureText(res.error, '提交历史暂时无法读取，请重新打开。')); else { setCommits(res.commits ?? []); setError(null); } })
+      .catch((err) => { if (!cancelled) setError(panelFailureText(err, '提交历史暂时无法读取，请重新打开。')); })
       .finally(() => { if (!cancelled) setLoading(false); });
     return () => { cancelled = true; };
   }, []);
 
-  if (error) return <ErrorNote message={error} />;
+  if (error) return <ErrorNote message={error} quiet />;
   if (loading) return <div className="insp-loading"><Loader2 size={14} className="insp-spin" />读取提交历史…</div>;
   if (commits.length === 0) return <Empty icon={<GitCommitHorizontal size={20} />} title="还没有提交记录" />;
 
@@ -380,13 +401,13 @@ function CommitLevel({ hash, push }: { hash: string; push: (level: InspectorLeve
   useEffect(() => {
     let cancelled = false;
     desktop.git.commitDetail(hash)
-      .then((res) => { if (cancelled) return; if (res.ok === false) setError(res.error ?? '无法读取提交详情'); else setDetail(res.commit ?? null); })
-      .catch((err) => { if (!cancelled) setError(err instanceof Error ? err.message : String(err)); })
+      .then((res) => { if (cancelled) return; if (res.ok === false) setError(panelFailureText(res.error, '提交详情暂时无法读取，请重新打开。')); else { setDetail(res.commit ?? null); setError(null); } })
+      .catch((err) => { if (!cancelled) setError(panelFailureText(err, '提交详情暂时无法读取，请重新打开。')); })
       .finally(() => { if (!cancelled) setLoading(false); });
     return () => { cancelled = true; };
   }, [hash]);
 
-  if (error) return <ErrorNote message={error} />;
+  if (error) return <ErrorNote message={error} quiet />;
   if (loading) return <div className="insp-loading"><Loader2 size={14} className="insp-spin" />读取提交详情…</div>;
   if (!detail) return <Empty icon={<GitCommitHorizontal size={20} />} title="找不到该提交" />;
 
@@ -499,14 +520,14 @@ function SubagentsLevel({ sessionId }: { sessionId?: string }) {
   useEffect(() => {
     let cancelled = false;
     const load = () => desktop.subagents.list(sessionId)
-      .then((res) => { if (!cancelled) { setRunning(res.running ?? []); setFinished(res.finished ?? []); } })
-      .catch((err) => { if (!cancelled) setError(err instanceof Error ? err.message : String(err)); });
+      .then((res) => { if (!cancelled) { setRunning(res.running ?? []); setFinished(res.finished ?? []); setError(null); } })
+      .catch((err) => { if (!cancelled) setError(panelFailureText(err, '子智能体状态暂时无法读取，请稍后重试。')); });
     void load();
     const timer = window.setInterval(load, 4000);
     return () => { cancelled = true; window.clearInterval(timer); };
   }, [sessionId]);
 
-  if (error) return <ErrorNote message={error} />;
+  if (error) return <ErrorNote message={error} quiet />;
   if (running.length === 0 && finished.length === 0) {
     return <Empty icon={<Bot size={20} />} title="还没有子智能体" hint="主智能体派发子任务后这里会显示运行记录。" />;
   }
@@ -618,7 +639,9 @@ export function InspectorSidebar({
       // every mouse move over the app, not just during a drag.
       if (!drag) return;
       const next = drag.startWidth - (event.clientX - drag.startX);
-      onWidthChange(Math.max(320, Math.min(900, next)));
+       // The inspector is a reading sidebar. Keep the drag useful for long
+       // paths and diffs, but cap it before it can swallow the conversation.
+       onWidthChange(Math.max(320, Math.min(480, next)));
     };
     const onUp = () => { dragRef.current = null; document.body.style.userSelect = ''; };
     window.addEventListener('pointermove', onMove);
@@ -717,6 +740,7 @@ export function InspectorSidebar({
         {current.level.kind === 'graph' && <GraphLevel push={push} />}
         {current.level.kind === 'commit' && <CommitLevel hash={current.level.hash} push={push} />}
         {current.level.kind === 'plan' && <PlanLevel state={state} />}
+        {current.level.kind === 'context' && <ContextUsagePanel stats={state.contextStats} compaction={state.contextCompaction} />}
         {current.level.kind === 'subagents' && <SubagentsLevel sessionId={state.activeSessionId ?? undefined} />}
         {current.level.kind === 'trajectory' && <ModelTrajectoryPanel sessionId={state.activeSessionId ?? undefined} />}
       </div>

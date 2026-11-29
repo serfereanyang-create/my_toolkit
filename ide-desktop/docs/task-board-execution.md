@@ -18,7 +18,7 @@
 
 任务板操作明确携带当前会话 ID：渲染层调用 `desktop.agent.taskBoardAction(action, taskId, activeSessionId)`（`src/components/ConversationStream.tsx:208`），主进程按会话取桥接（`electron/main.cjs:522-530`）。不带会话 ID 时只有在恰好一个桥接存活时才会命中，多个桥接同时存活时直接报错而不是猜（`electron/bridge-registry.cjs` 的 `get()`）。
 
-侧栏 Git 卡片的暂停/继续/确认/重新打开按钮调用同一接口时**不传会话 ID**（`src/components/GitPanel.tsx:393-395`）；只有一个桥接时不受影响，同时开着多个会话时这些按钮会失败。
+侧栏 Git 卡片的暂停/继续/确认/重新打开按钮调用同一接口时会传当前会话 ID（`src/components/GitPanel.tsx:400-409`）；主进程按该 ID 选择桥接（`electron/main.cjs:549-557`），因此多个会话同时运行时不会依赖单桥接回退。`src/components/GitPanel.silent-failure.test.tsx` 固定了会话传递与失败提示。
 
 重新打开聊天或刷新界面时，会从现有桥接快照或保存的任务板恢复状态（桥接启动时按 `session.taskRuntime.boardId` 重新加载并推送，`cli/src/cli/desktopBridge.ts:199-203`；渲染层也从 `agent.start` 返回值恢复，`src/App.tsx:900,1501`）；暂停中的任务不会自动继续。
 

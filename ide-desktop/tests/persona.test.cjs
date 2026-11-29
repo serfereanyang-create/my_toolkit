@@ -51,6 +51,29 @@ test('buildPersonaMarkdown reads dotted persona keys from the settings UI', () =
   assert.match(md, /用中文/);
 });
 
+test('buildPersonaMarkdown honors the dotted persona enabled toggle', () => {
+  const md = buildPersonaMarkdown({
+    'persona.nickname': '不会出现',
+    'persona.instructions': '也不会出现',
+    'persona.enabled': false,
+  });
+  assert.doesNotMatch(md, /不会出现/);
+  assert.match(md, /Git 工作流偏好/);
+});
+
+test('buildPersonaMarkdown materializes the assistant response language preference', () => {
+  const chinese = buildPersonaMarkdown({ 'gen.responseLanguage': 'zh' });
+  assert.match(chinese, /回答语言/);
+  assert.match(chinese, /简体中文/);
+
+  const english = buildPersonaMarkdown({ 'gen.responseLanguage': 'en' });
+  assert.match(english, /Respond to the user in English/);
+
+  const automatic = buildPersonaMarkdown({ 'gen.responseLanguage': 'auto' });
+  assert.doesNotMatch(automatic, /回答语言/);
+  assert.doesNotMatch(automatic, /Respond to the user in English/);
+});
+
 test('buildPersonaMarkdown injects git prefs and guides', () => {
   const md = buildPersonaMarkdown({
     gitBranchPrefix: 'yoy/',

@@ -1,10 +1,9 @@
-import { useEffect, useState } from 'react';
-import { Wrench, ShieldAlert, CheckCircle2, XCircle, Loader, FileEdit, Terminal, Globe, Check, Copy, Square } from 'lucide-react';
+import { useEffect } from 'react';
+import { Wrench, ShieldAlert, CheckCircle2, XCircle, Loader, FileEdit, Terminal, Globe, Square } from 'lucide-react';
 import type { ChatItem, PendingDiff } from '../types';
-import { JsonViewer } from './JsonViewer';
-import { tryParseJson } from '../lib/jsonTree';
+import { ToolOutput } from './ToolOutput';
 import { displayPath } from '../lib/paths';
-import { copyText } from '../lib/clipboard';
+import { WORK_STAGE_META } from '../lib/workStage';
 
 // Risk level → color + icon + label
 // Colours here are drawn as *text* on the card surface, so they must be the
@@ -62,6 +61,15 @@ function splitLines(content: string): string[] {
   return lines;
 }
 
+function toolFailureLabel(output?: string): string | null {
+  if (!output) return null;
+  if (/schema validation failed|invalid[_ -]?input|expected .+, got |参数校验|输入参数/i.test(output)) return '参数校验失败';
+  if (/permission|approval|blocked by policy|被安全策略|需要审批|已拒绝|权限/i.test(output)) return '权限/审批';
+  if (/prompt[_ -]?too[_ -]?long|context[_ -]?(?:length|window|limit)|tool result cleared|上下文|压缩/i.test(output)) return '上下文恢复';
+  if (/unknown tool|no such tool|工具不可用|未知工具/i.test(output)) return '工具不可用';
+  return '执行失败';
+}
+
 function ApprovalDiffPreview({ diff }: { diff: PendingDiff }) {
   const before = splitLines(diff.originalContent);
   const after = splitLines(diff.modifiedContent);
@@ -92,10 +100,6 @@ export function ToolCard({ item, onApprove }: {
 }) {
   const isPendingApproval = item.kind === 'approval' && !item.decided;
   const pendingRequestId = item.kind === 'approval' ? item.requestId : '';
-  // Iteration 11: structured-vs-raw toggle state for tool output. Declared
-  // before any conditional return so hook order stays stable across renders.
-  const [rawMode, setRawMode] = useState(false);
-  const [copied, setCopied] = useState(false);
 
   // approval_overlay.rs single-key shortcuts: y = approve, a = allow session,
   // n/esc = deny. Only while this card is the live pending approval.
@@ -183,7 +187,7 @@ export function ToolCard({ item, onApprove }: {
     );
   }
 
-  const icon = item.cancelled ? <Square size={15} /> : item.status === 'running'
+  const icon = item.cancelled ? <Square size={15} /> : item.incomplete ? <Wrench size={15} /> : item.status === 'running'
     ? <Loader size={15} className="tool-spin" />
     : item.status === 'failed'
       ? <XCircle size={15} />
@@ -191,53 +195,21 @@ export function ToolCard({ item, onApprove }: {
 
   const inputText = formatInput(item.tool, item.input)
     ?? (item.input !== undefined ? JSON.stringify(item.input) : null);
-  const outputText = item.output && item.output.length > 4000
-    ? item.output.slice(0, 4000) + '\n…（已截断）'
-    : item.output;
-
-  // Iteration 11: structured tool output (CLI returns JSON envelopes) gets
-  // the collapsible tree; raw text keeps the plain <pre>.
-  const outputIsJson = Boolean(outputText) && tryParseJson(outputText!).ok;
-  const showRaw = rawMode || !outputIsJson;
+  const failureLabel = !item.cancelled && item.status === 'failed' ? toolFailureLabel(item.output) : null;
 
   return (
-    <section className={`tool-card tool-detail ${item.cancelled ? 'cancelled' : item.status}`}>
+    <section className={`tool-card tool-detail ${item.cancelled ? 'cancelled' : item.incomplete ? 'incomplete' : item.status}`}>
       <div className="tool-title">
         {icon} {item.tool}
-        {outputIsJson && (
-          <button
-            type="button"
-            className="tool-view-toggle"
-            title={rawMode ? '切换为结构化视图' : '切换为原始文本'}
-            onClick={() => setRawMode((v) => !v)}
-          >{rawMode ? '树视图' : '原文'}</button>
-        )}
-        {outputText && (
-          // The tree view has its own copy button; a plain-text result had
-          // none, so copying a command's output meant selecting inside a
-          // scrolling <pre>. Copy the full output, not the truncated preview.
-          <button
-            type="button"
-            className="tool-copy"
-            title={copied ? '已复制' : '复制输出'}
-            aria-label={copied ? '已复制' : '复制输出'}
-            onClick={() => {
-              void copyText(item.output ?? '').then((ok) => {
-                if (!ok) return;
-                setCopied(true);
-                window.setTimeout(() => setCopied(false), 1400);
-              });
-            }}
-          >{copied ? <Check size={12} /> : <Copy size={12} />}</button>
-        )}
+        {item.stage && <span className={`tool-stage-badge tool-stage-${item.stage}`}>{WORK_STAGE_META[item.stage].shortLabel}</span>}
+        {item.incomplete && <span className="tool-incomplete-label">未返回结果</span>}
+        {failureLabel && <span className="tool-failure-label" data-tool-failure-kind={failureLabel}>{failureLabel}</span>}
       </div>
       {inputText && <pre>{inputText}</pre>}
       {item.screenshot && (
         <img className="tool-screenshot" src={item.screenshot} alt={`${item.tool} 截图`} />
       )}
-      {outputText && (showRaw
-        ? <pre>{outputText}</pre>
-        : <JsonViewer text={outputText!} height={280} />)}
+      {item.output && <ToolOutput text={item.output} />}
     </section>
   );
 }

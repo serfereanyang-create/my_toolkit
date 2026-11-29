@@ -3,8 +3,6 @@ import { useEffect, useState, type ReactNode } from 'react';
 import { Toggle } from './controls';
 import { prefBool, prefStrArray, type Prefs, type SavePref } from './prefs';
 import { desktop } from '../../lib/ipc';
-import { BackgroundBrowserPanel } from '../BackgroundBrowserPanel';
-import { BackgroundAppPanel } from '../BackgroundAppPanel';
 import { ConfirmDialog } from '../ConfirmDialog';
 
 /*
@@ -60,20 +58,28 @@ export function ComputerSettings({ prefs, savePref }: { prefs: Prefs; savePref: 
   const [newApp, setNewApp] = useState('');
   // Real browser extension detection from Chrome/Edge profile directories.
   const [extensionState, setExtensionState] = useState<ExtensionState | null>(null);
+  const [extensionProbeError, setExtensionProbeError] = useState('');
+  const [extensionProbeTick, setExtensionProbeTick] = useState(0);
+  const [extensionActionError, setExtensionActionError] = useState('');
 
   useEffect(() => {
     let live = true;
+    setExtensionState(null);
+    setExtensionProbeError('');
     desktop.computer?.detectBrowserExtension?.().then((state) => {
       if (live) setExtensionState(state);
-    }).catch(() => { if (live) setExtensionState({ installed: false, extensions: [] }); });
+    }).catch((error: unknown) => {
+      if (live) setExtensionProbeError(error instanceof Error ? error.message : String(error ?? '读取浏览器扩展状态失败'));
+    });
     return () => { live = false; };
-  }, []);
+  }, [extensionProbeTick]);
 
   function extStatus(browser: 'chrome' | 'edge'): ReactNode {
     // The check is async, so this line is the only thing on screen between the
     // page mounting and the answer arriving. Wrap it in a live region so the
     // wait is spoken; the settled states are plain text and are read in place.
     if (extensionState === null) {
+      if (extensionProbeError) return <><span className="status-dot status-dot-off" />检测失败</>;
       return (
         <span role="status" aria-live="polite">
           <span className="status-dot status-dot-off" />检测中…
@@ -98,13 +104,22 @@ export function ComputerSettings({ prefs, savePref }: { prefs: Prefs; savePref: 
   }
 
   function openExt(url: string) {
-    void desktop.preview.openExternal(url);
+    setExtensionActionError('');
+    void desktop.preview.openExternal(url).then((result) => {
+      if (!result.ok) setExtensionActionError(result.error || '无法打开扩展商店');
+    }).catch((error: unknown) => {
+      setExtensionActionError(error instanceof Error ? error.message : String(error ?? '无法打开扩展商店'));
+    });
+  }
+
+  function extensionInstalled(browser: 'chrome' | 'edge'): boolean {
+    return extensionState?.extensions.some((entry) => entry.browser === browser) === true;
   }
 
   return (
     <div className="settings-page">
       <h1 className="settings-page-title">电脑操控</h1>
-      <p className="settings-page-subtitle">在独立后台环境检查网页和支持的应用，不占用你的鼠标、键盘或前台窗口。</p>
+      <p className="settings-page-subtitle">Agent 会按任务自动选择命令行、脚本、API、隐藏浏览器、后台应用或桌面控制通道；这里仅配置执行权限。</p>
 
       <section className="settings-group">
         <h3 className="settings-group-heading">执行方式</h3>
@@ -120,9 +135,6 @@ export function ComputerSettings({ prefs, savePref }: { prefs: Prefs; savePref: 
           />
         </div>
       </section>
-      <BackgroundAppPanel />
-      <BackgroundBrowserPanel />
-
       <section className="settings-group">
         <h3 className="settings-group-heading">控制</h3>
         <div className="settings-card">
@@ -144,9 +156,10 @@ export function ComputerSettings({ prefs, savePref }: { prefs: Prefs; savePref: 
               <button
                 type="button"
                 className="settings-action-btn"
+                disabled={extensionState === null || !!extensionProbeError || extensionInstalled('chrome')}
                 onClick={() => openExt(CHROME_EXT_URL)}
               >
-                安装
+                {extensionState === null ? '等待检测' : extensionInstalled('chrome') ? '已安装' : '安装'}
               </button>
             }
           />
@@ -158,9 +171,10 @@ export function ComputerSettings({ prefs, savePref }: { prefs: Prefs; savePref: 
               <button
                 type="button"
                 className="settings-action-btn"
+                disabled={extensionState === null || !!extensionProbeError || extensionInstalled('edge')}
                 onClick={() => openExt(EDGE_EXT_URL)}
               >
-                安装
+                {extensionState === null ? '等待检测' : extensionInstalled('edge') ? '已安装' : '安装'}
               </button>
             }
           />
@@ -175,6 +189,13 @@ export function ComputerSettings({ prefs, savePref }: { prefs: Prefs; savePref: 
             control={<Toggle checked={excel} onChange={setExcel} label="Microsoft Excel" />}
           />
         </div>
+        {extensionProbeError && (
+          <div className="settings-error-row" role="alert">
+            <span>无法读取浏览器扩展状态：{extensionProbeError}</span>
+            <button type="button" onClick={() => setExtensionProbeTick((tick) => tick + 1)}>重试</button>
+          </div>
+        )}
+        {extensionActionError && <div className="settings-error-row" role="alert"><span>{extensionActionError}</span><button type="button" onClick={() => setExtensionActionError('')}>关闭</button></div>}
       </section>
 
       <section className="settings-group">
@@ -203,7 +224,7 @@ export function ComputerSettings({ prefs, savePref }: { prefs: Prefs; savePref: 
             ))
           )}
           {/* Add new app */}
-          <div className="setting-row" style={{ gap: 8, borderTop: '1px solid var(--border)', marginTop: 4, paddingTop: 8 }}>
+          <div className="setting-row" style={{ gap: 8, borderTop: '1px solid color-mix(in srgb, var(--fg) 58%, var(--bg-elevated))', marginTop: 4, paddingTop: 8 }}>
             <input
               className="settings-text-field"
               style={{ flex: 1 }}

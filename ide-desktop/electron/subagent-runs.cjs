@@ -86,7 +86,9 @@ function createSubagentRunStore(getRoot) {
           id,
           goal: cleanText(event?.goal, 400),
           expert: cleanText(event?.expert, 40) || 'general',
-          status: phase === 'done' ? (event?.ok === false ? 'failed' : 'done') : 'running',
+          status: phase === 'done'
+            ? (event?.cancelled === true ? 'cancelled' : event?.timedOut === true ? 'timed_out' : event?.ok === false ? 'failed' : 'done')
+            : 'running',
           startedAt: base?.startedAt ?? new Date().toISOString(),
           finishedAt: phase === 'done' ? new Date().toISOString() : base?.finishedAt,
           // A finished row keeps the answer; a running row has none yet.
@@ -94,6 +96,10 @@ function createSubagentRunStore(getRoot) {
           subSessionId: cleanText(event?.subSessionId, 80) || base?.subSessionId || '',
           durationMs: phase === 'done' ? Number(event?.durationMs) || 0 : base?.durationMs,
           steps: phase === 'done' ? Number(event?.steps) || 0 : base?.steps,
+          segments: phase === 'done' ? Number(event?.segments) || base?.segments : base?.segments,
+          timedOut: phase === 'done' ? event?.timedOut === true : base?.timedOut,
+          cancelled: phase === 'done' ? event?.cancelled === true : base?.cancelled,
+          blockedBy: phase === 'done' && Array.isArray(event?.blockedBy) ? event.blockedBy : base?.blockedBy,
         };
 
         if (at >= 0) runs[at] = next;

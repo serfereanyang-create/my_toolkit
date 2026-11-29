@@ -13,9 +13,15 @@ const { listShellProfiles } = require('./terminal-profile.cjs');
  * args BEFORE any output is produced, which is the only reliable fix.
  */
 
-function defaultShell() {
+function defaultShell(remoteConnection) {
+  if (remoteConnection) {
+    const args = ['-tt', '-p', String(remoteConnection.port)];
+    if (remoteConnection.identityFile) args.push('-i', remoteConnection.identityFile);
+    args.push(remoteConnection.user ? `${remoteConnection.user}@${remoteConnection.host}` : remoteConnection.host);
+    return { file: process.platform === 'win32' ? 'ssh.exe' : 'ssh', args, title: remoteConnection.label || remoteConnection.host };
+  }
   if (process.platform !== 'win32') {
-    return { file: process.env.SHELL || '/bin/bash', args: ['-i'] };
+    return { file: process.env.SHELL || '/bin/bash', args: ['-i'], title: null };
   }
   // PowerShell: set UTF-8 encoding as very first thing, then stay interactive.
   // -Command runs the encoding setup; the trailing `& powershell` keeps a
@@ -32,6 +38,7 @@ function defaultShell() {
       '$OutputEncoding=[System.Text.Encoding]::UTF8;' +
       'powershell.exe -NoLogo -NoProfile',
     ],
+    title: null,
   };
 }
 
@@ -51,9 +58,9 @@ class TerminalManager extends EventEmitter {
     this.seq = 0;
   }
 
-  create({ cwd } = {}) {
+  create({ cwd, remoteConnection } = {}) {
     const id = `term-${++this.seq}`;
-    const shell = defaultShell();
+    const shell = defaultShell(remoteConnection);
     const workingDir = cwd && typeof cwd === 'string' ? cwd : os.homedir();
 
     let child;
@@ -81,7 +88,7 @@ class TerminalManager extends EventEmitter {
     });
 
     this.sessions.set(id, child);
-    return { id, cwd: workingDir, shell: shell.file };
+    return { id, cwd: workingDir, shell: shell.file, title: shell.title || undefined, remote: Boolean(remoteConnection) };
   }
 
   write(id, data) {

@@ -1,5 +1,5 @@
 import { useEffect, useRef } from 'react';
-import type { ContextStats, ProviderConfig } from '../types';
+import type { ContextCompactionState, ContextStats, ProviderConfig } from '../types';
 import { usePopoverFocus } from '../lib/usePopoverFocus';
 
 const CATEGORY_ROWS: { key: keyof ContextStats['categories']; label: string; color: string }[] = [
@@ -28,9 +28,10 @@ function contextWindowFor(provider: ProviderConfig | undefined, model: string): 
   return match?.contextWindow;
 }
 
-export function ContextStatsMenu({ stats, provider, onClose }: {
+export function ContextStatsMenu({ stats, provider, compaction, onClose }: {
   stats: ContextStats | null;
   provider?: ProviderConfig;
+  compaction?: ContextCompactionState | null;
   onClose: () => void;
 }) {
   const ref = useRef<HTMLDivElement | null>(null);
@@ -67,7 +68,7 @@ export function ContextStatsMenu({ stats, provider, onClose }: {
   // cache-served part. Using the net number alone understated the bar by the
   // cache-hit share.
   const totalWithCache = total + stats.cacheReadTokens;
-  const contextWindow = contextWindowFor(provider, stats.model);
+  const contextWindow = stats.contextWindow ?? contextWindowFor(provider, stats.model);
   const contextRate = contextWindow ? Math.min(100, (totalWithCache / contextWindow) * 100) : null;
   // 供应商实报命中率：cacheRead / (input + cacheRead) 是正确分母
   // total（stats.inputTokens）是净输入，不含缓存，分母要加上缓存部分
@@ -98,7 +99,28 @@ export function ContextStatsMenu({ stats, provider, onClose }: {
           ))}
         </div>
         <div className="context-footnote">词元总量来自模型 API；分类按实际提示内容字符占比折算。</div>
+        {stats.autoCompactLimit !== undefined && (
+          <div className="context-compaction-line" data-context-auto-compact-limit={stats.autoCompactLimit}>
+            <span>自动压缩阈值</span>
+            <strong>{formatTokens(stats.autoCompactLimit)}</strong>
+          </div>
+        )}
       </section>
+
+      {compaction && (
+        <section className={`context-section context-compaction-state ${compaction.tier}`} data-context-compaction-state={compaction.tier}>
+          <div className="context-title-row">
+            <span className="context-title">压缩状态</span>
+            <span className="context-value">
+              {compaction.tier === 'hard' ? '硬压缩' : compaction.tier === 'soft' ? '软压缩' : '已整理'}
+            </span>
+          </div>
+          <div className="context-compaction-detail">
+            <span>{compaction.summaryGenerated ? '已生成摘要' : '保留原始上下文'}</span>
+            <span>清理 {compaction.messagesDropped} 条消息</span>
+          </div>
+        </section>
+      )}
 
       <section className="context-section context-cache-section">
         <div className="cache-row">

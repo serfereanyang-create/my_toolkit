@@ -89,7 +89,7 @@ function serveHostToolRequests(bridgeInstance, { backgroundBrowser, backgroundAp
         signal: controller.signal,
       });
     })
-      .then(result => { if (!controller.signal.aborted) reply(result); })
+      .then(result => { if (!controller.signal.aborted) reply(service === backgroundNative ? normalizeNativeHostResult(result) : result); })
       .catch((error) => {
         // `execute` reports its own failures as `{ok:false}`, so reaching here
         // means the broker itself broke. Still answer.
@@ -98,6 +98,20 @@ function serveHostToolRequests(bridgeInstance, { backgroundBrowser, backgroundAp
     active.set(requestId, { controller, pending });
   });
   return { cancelPending };
+}
+
+function normalizeNativeHostResult(result) {
+  if (result && result.ok === true) return result;
+  const output = typeof result?.output === 'string' && result.output
+    ? result.output
+    : typeof result?.error === 'string' && result.error
+      ? result.error
+      : '原生窗口后台操作失败。';
+  return {
+    ok: false,
+    output,
+    ...(result && result.data !== undefined ? { data: result.data } : {}),
+  };
 }
 
 module.exports = { serveHostToolRequests, BACKGROUND_BROWSER_PREFIX, BACKGROUND_NATIVE_PREFIX };

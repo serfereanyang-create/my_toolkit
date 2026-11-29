@@ -1,0 +1,217 @@
+/* Workbench visual system. Widths and modal behavior stay in workspaceLayout. */
+.desktop-window {
+  --wb-canvas: var(--bg-app);
+  --wb-panel: var(--bg-side);
+  --wb-raised: var(--bg-elevated);
+  --wb-line: var(--border-subtle);
+  --wb-ink: var(--fg);
+  --wb-muted: var(--fg-muted);
+  --window-toolbar-height: 42px;
+}
+
+/* Reference palette: cool white canvas, blue-gray navigation surfaces and
+   white floating cards. Keep this scoped to the redesigned workbench so the
+   existing settings and editor surfaces keep their own theme contract. */
+:root:not([data-theme='dark']) .desktop-window {
+  --bg-app-solid: #fbfcfd;
+  --bg-side-solid: #f4f7f8;
+  --bg-elevated-solid: #ffffff;
+  --bg-input-solid: #ffffff;
+  --bg-app: #fbfcfd;
+  --bg-side: #f4f7f8;
+  --bg-hover: rgba(55, 86, 106, 0.055);
+  --bg-sel: rgba(55, 86, 106, 0.09);
+  --bg-elevated: #ffffff;
+  --bg-input: #ffffff;
+  --border: #dfe8ed;
+  --border-strong: #cbd8e0;
+  --border-subtle: #eaf0f3;
+  --fg: #24323c;
+  --fg-muted: #71808c;
+  --fg-dim: #a0adb6;
+  --accent: #26343f;
+  --accent-hover: #354653;
+  --accent-fg: #ffffff;
+  --blue: #5b8fb2;
+  --blue-ink: #4a7d9f;
+}
+
+/* A quiet desktop frame, with a real draggable title bar. */
+.desktop-window .window-toolbar {
+  height: var(--window-toolbar-height);
+  padding-left: 12px;
+  background: var(--wb-panel);
+  border-bottom-color: var(--wb-line);
+}
+
+/* Keep the whole workbench on the reference cool-white surface. Several
+   legacy shells paint their own backgrounds, so the redesigned frame pins
+   those surfaces explicitly instead of relying only on inherited tokens. */
+:root:not([data-theme='dark']) .desktop-window .desktop-window-body,
+:root:not([data-theme='dark']) .desktop-window .chat-shell,
+:root:not([data-theme='dark']) .desktop-window .main,
+:root:not([data-theme='dark']) .desktop-window .main-header,
+:root:not([data-theme='dark']) .desktop-window .rail,
+:root:not([data-theme='dark']) .desktop-window .preview-sidebar {
+  background: var(--wb-canvas);
+}
+
+:root:not([data-theme='dark']) .desktop-window .rail,
+:root:not([data-theme='dark']) .desktop-window .window-toolbar,
+:root:not([data-theme='dark']) .desktop-window .preview-sidebar {
+  background: var(--wb-panel);
+}
+.desktop-window .window-toolbar[data-platform='darwin'] { padding-left: 78px; padding-right: 8px; }
+.desktop-window .window-navigation { gap: 3px; margin-right: 18px; }
+.desktop-window .window-navigation button { width: 28px; height: 28px; border-radius: 7px; }
+.desktop-window .window-menus button { height: 28px; padding-inline: 11px; font-size: var(--fs-2); color: var(--wb-muted); }
+.desktop-window .window-menus button:hover { color: var(--wb-ink); }
+
+/* Task heading replaces the one-line workspace toolbar. */
+.desktop-window .chat-shell .main {
+  background: var(--wb-canvas);
+  grid-template-rows: minmax(88px, auto) minmax(0, 1fr) auto;
+}
+.desktop-window .main-header { background: var(--wb-canvas); }
+.desktop-window .chat-shell .main-topbar {
+  min-height: 88px;
+  padding: 16px var(--shell-gutter);
+  gap: 12px;
+  align-items: center;
+  background: transparent;
+  border-bottom: 1px solid var(--wb-line);
+}
+.desktop-window .main-heading { flex: 1 1 180px; min-width: 0; }
+.desktop-window .workspace-breadcrumb {
+  display: flex; align-items: center; gap: 7px;
+  margin-bottom: 7px; color: var(--wb-muted);
+  font-size: var(--fs-2); line-height: 1.4; white-space: nowrap;
+}
+.desktop-window .workspace-breadcrumb > svg { flex: none; }
+.desktop-window .workspace-breadcrumb > span:first-of-type { overflow: hidden; text-overflow: ellipsis; max-width: 240px; }
+.desktop-window .workspace-breadcrumb-divider { color: var(--fg-dim); opacity: .7; }
+.desktop-window .chat-shell .main-title {
+  display: flex; min-width: 0; max-width: none; gap: 8px; margin: 0;
+  font-size: calc(var(--fs-base) + 5px); line-height: 1.4;
+  font-weight: 600; letter-spacing: -.035em;
+}
+.desktop-window .main-title > span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.desktop-window .main-topbar-spacer { display: none; }
+.desktop-window .main-topbar .task-card-wrapper { flex: 0 1 150px; }
+.desktop-window .main-topbar .task-card { border: 1px solid var(--wb-line); background: var(--wb-panel); padding: 6px 8px; }
+.desktop-window .main-topbar .git-capsule { background: var(--wb-panel); border: 1px solid var(--wb-line); border-radius: 8px; }
+.desktop-window .main-topbar .git-capsule-seg { padding-inline: 8px; height: 30px; }
+.desktop-window .task-files-trigger { background: var(--wb-panel); border-color: var(--wb-line); height: 32px; }
+.desktop-window .main-topbar-background { font-size: var(--fs-2); white-space: nowrap; }
+
+/* Reading canvas: requests, execution timeline, and replies have distinct roles. */
+.desktop-window .chat-shell .stream { padding-inline: var(--shell-gutter); background: transparent; }
+.desktop-window .chat-shell .stream-inner { gap: 26px; padding-top: 30px; padding-bottom: 32px; }
+.desktop-window .chat-shell .msg-user-group {
+  display: flex; flex-direction: column; gap: 9px;
+  align-self: stretch; padding: 18px 20px 10px;
+  border: 1px solid var(--wb-line); border-radius: 12px;
+  background: var(--wb-panel);
+}
+.desktop-window .request-caption {
+  color: var(--wb-muted); font-size: var(--fs-2); line-height: 1.5; font-weight: 500;
+}
+.desktop-window .chat-shell .msg-user {
+  align-self: stretch; max-width: 100%; padding: 0;
+  border: 0; border-radius: 0; background: transparent;
+  font-weight: 500; line-height: 1.75;
+}
+.desktop-window .msg-user-group .msg-user-meta { align-self: flex-end; margin-top: 0; min-height: 20px; }
+.desktop-window .reply-caption {
+  display: flex; align-items: center; gap: 8px; margin-bottom: 16px;
+  color: var(--wb-muted); font-size: var(--fs-2); line-height: 1.5;
+}
+.desktop-window .reply-caption > span:first-child { font-size: 21px; line-height: 1; color: var(--wb-ink); }
+.desktop-window .msg-assistant .md h1 { font-size: calc(var(--fs-base) + 12px); letter-spacing: -.035em; margin-top: 0; }
+.desktop-window .msg-assistant .md h2 { font-size: calc(var(--fs-base) + 6px); letter-spacing: -.02em; }
+.desktop-window .msg-assistant .md h3 { font-size: calc(var(--fs-base) + 2px); }
+.desktop-window .msg-assistant .md p { line-height: 1.85; }
+.desktop-window .msg-assistant .md table { border-radius: 8px; overflow: hidden; font-size: var(--fs-3); }
+.desktop-window .msg-assistant .md th { background: var(--wb-panel); font-weight: 550; }
+.desktop-window .msg-assistant .code-block-with-actions { border: 1px solid var(--wb-line); border-radius: 10px; overflow: hidden; }
+.desktop-window .msg-assistant .code-block-header { background: var(--wb-panel); border-bottom-color: var(--wb-line); }
+.desktop-window .chat-shell .turn-summary { border: 0; border-left: 1px solid var(--border); border-radius: 0; padding: 0 0 0 12px; background: transparent; }
+.desktop-window .turn-summary .turn-head { border-radius: 6px; padding: 7px 8px; }
+.desktop-window .turn-summary .turn-head:hover { background: var(--bg-hover); }
+.desktop-window .turn-summary .activity-row { border-radius: 5px; }
+.desktop-window .final-message-separator { gap: 14px; margin-block: 2px; font-size: var(--fs-2); }
+.desktop-window .final-message-separator::before { flex: 0 0 22px; }
+.desktop-window .task-status-wrap { padding-top: 4px; }
+.desktop-window .task-status { border-top: 1px solid var(--wb-line); padding-top: 12px; }
+.desktop-window .task-status-details { margin-top: 7px; }
+
+/* Empty task is a starting surface, not another dashboard. */
+.desktop-window .chat-shell .chat-welcome {
+  width: min(100%, 680px); min-height: 0; margin: clamp(36px, 8vh, 90px) auto 32px;
+  padding: 0; align-items: flex-start; text-align: left;
+}
+.desktop-window .welcome-eyebrow { display: flex; align-items: center; gap: 9px; margin-bottom: 20px; color: var(--wb-muted); font-size: var(--fs-3); }
+.desktop-window .welcome-eyebrow > span { font-size: 24px; color: var(--wb-ink); }
+.desktop-window .chat-shell .chat-welcome-title { margin: 0 0 12px; font-size: clamp(30px, 3.2vw, 44px); line-height: 1.25; letter-spacing: -.055em; font-weight: 550; }
+.desktop-window .chat-shell .chat-welcome-hint { margin: 0 0 38px; font-size: var(--fs-base); color: var(--wb-muted); }
+.desktop-window .welcome-section-label { margin-bottom: 10px; color: var(--wb-muted); font-size: var(--fs-2); }
+.desktop-window .chat-shell .chat-welcome-chips { display: flex; flex-direction: column; gap: 0; width: 100%; max-width: none; border-top: 1px solid var(--wb-line); }
+.desktop-window .chat-shell .chat-welcome-chip {
+  display: grid; grid-template-columns: 26px 22px minmax(110px, 1fr) minmax(90px, 1fr) 18px;
+  width: 100%; min-height: 60px; gap: 10px; align-items: center;
+  padding: 12px 8px; border: 0; border-bottom: 1px solid var(--wb-line);
+  border-radius: 0; background: transparent; box-shadow: none; text-align: left;
+}
+.desktop-window .chat-shell .chat-welcome-chip:hover { background: var(--bg-hover); box-shadow: none; }
+.desktop-window .chat-welcome-chip > .welcome-suggestion-index { color: var(--fg-dim); font: var(--fs-2) var(--font-mono); font-weight: 400; }
+.desktop-window .chat-shell .chat-welcome-chip > svg { grid-row: auto; align-self: center; margin: 0; }
+.desktop-window .chat-shell .chat-welcome-chip > small { grid-column: auto; font-size: var(--fs-2); }
+.desktop-window .chat-welcome-chip > .welcome-suggestion-arrow { color: var(--fg-dim); font-size: 17px; }
+
+/* Output workbench: document tabs and a separate, stable content canvas. */
+.desktop-window .chat-shell .preview-sidebar { container: output-panel / inline-size; background: var(--wb-panel); border-left: 1px solid var(--wb-line); }
+.desktop-window .chat-shell .sidebar-apps-header { min-height: 88px; padding: 16px 20px; gap: 11px; background: var(--wb-panel); border-bottom: 1px solid var(--wb-line); }
+.desktop-window .sidebar-apps-header > .output-panel-mark { display: grid; place-items: center; flex: none; width: 34px; height: 36px; border: 1px solid var(--border); border-radius: 9px; background: var(--wb-raised); color: var(--wb-muted); }
+.desktop-window .output-panel-eyebrow { color: var(--wb-muted); font-size: var(--fs-2); line-height: 1.5; }
+.desktop-window .chat-shell .sidebar-apps-header strong { font-size: var(--fs-3); font-weight: 550; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; line-height: 1.6; }
+.desktop-window .output-panel-count { flex: none; display: grid; place-items: center; min-width: 24px; height: 24px; padding-inline: 5px; border: 1px solid var(--border); border-radius: 6px; color: var(--wb-muted); font-size: var(--fs-2); font-variant-numeric: tabular-nums; }
+.desktop-window .chat-shell .preview-sidebar .preview-tabbar { height: 44px; min-height: 44px; padding: 0 10px; gap: 3px; background: var(--wb-panel); border-bottom: 1px solid var(--border); }
+.desktop-window .chat-shell .preview-sidebar .preview-tab { height: 36px; max-width: 240px; margin-top: 8px; padding: 0 11px; border: 1px solid transparent; border-radius: 8px 8px 0 0; box-shadow: none; font-size: var(--fs-2); }
+.desktop-window .chat-shell .preview-sidebar .preview-tab.active { color: var(--wb-ink); background: var(--wb-canvas); border-color: var(--border); border-bottom-color: transparent; }
+.desktop-window .chat-shell .preview-sidebar .preview-tab.active .preview-tab-close { opacity: 1; }
+.desktop-window .chat-shell .preview-sidebar .sidebar-pane { background: var(--wb-canvas); }
+.desktop-window .chat-shell .preview-sidebar .preview-toolbar { padding: 7px 12px; min-height: 44px; border-bottom: 1px solid var(--wb-line); }
+.desktop-window .preview-sidebar .sidebar-external-button { font-size: var(--fs-2); border: 1px solid var(--border); background: transparent; }
+.desktop-window .preview-sidebar .task-text-preview { padding: 28px; line-height: 1.9; }
+.desktop-window .preview-sidebar .sidebar-launcher { padding: 32px 24px; background: var(--wb-canvas); }
+.desktop-window .sidebar-launcher-intro { margin-bottom: 28px; }
+.desktop-window .sidebar-launcher-glyph { border-radius: 12px; background: var(--wb-panel); padding: 13px; box-shadow: none; }
+.desktop-window .sidebar-launcher-intro h2 { margin-top: 18px; font-size: calc(var(--fs-base) + 8px); letter-spacing: -.035em; font-weight: 550; }
+.desktop-window .sidebar-launcher-intro p { margin-top: 9px; }
+.desktop-window .sidebar-url-form > div { border-radius: 8px; }
+.desktop-window .sidebar-launcher-actions { gap: 10px; }
+.desktop-window .preview-sidebar .preview-grid { gap: 12px; padding: 12px; background: var(--wb-panel); }
+.desktop-window .preview-grid-pane { border-radius: 10px; border: 1px solid var(--border); overflow: hidden; background: var(--wb-canvas); }
+
+@container conversation (max-width: 820px) {
+  .desktop-window .main-topbar .task-card-wrapper { display: none; }
+  .desktop-window .main-topbar .git-capsule-label, .desktop-window .main-topbar .git-capsule-elapsed { display: none; }
+}
+@container conversation (max-width: 600px) {
+  .desktop-window .chat-shell .main-topbar { gap: 8px; padding-block: 12px; }
+  .desktop-window .main-heading { flex-basis: 170px; }
+  .desktop-window .chat-shell .main-title { max-width: none; font-size: calc(var(--fs-base) + 3px); }
+  .desktop-window .workspace-breadcrumb { font-size: var(--fs-1); }
+  .desktop-window .chat-shell .msg-user-group { padding: 14px 14px 8px; }
+  .desktop-window .chat-shell .chat-welcome-chip { grid-template-columns: 24px 20px minmax(0, 1fr) 18px; gap: 8px; }
+  .desktop-window .chat-shell .chat-welcome-chip > small { display: none; }
+}
+@container output-panel (max-width: 390px) {
+  .desktop-window .chat-shell .sidebar-apps-header { padding-inline: 14px; }
+  .desktop-window .preview-sidebar .task-text-preview { padding: 18px; }
+  .desktop-window .preview-sidebar .sidebar-launcher { padding: 24px 16px; }
+}
+@media (max-height: 660px) {
+  .desktop-window .chat-shell .chat-welcome { margin-top: 24px; }
+  .desktop-window .chat-shell .chat-welcome-hint { margin-bottom: 20px; }
+}

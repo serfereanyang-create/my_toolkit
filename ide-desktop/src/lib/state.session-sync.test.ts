@@ -160,7 +160,12 @@ describe('guard confirmation ownership', () => {
       ['sess-b', 'guard-1-shared-time'],
       ['sess-a', 'guard-next'],
     ]);
-    expect(next.chat).toBe(state.chat);
+    // Resolving the guard also unpauses the open turn, so its wait metadata is
+    // updated. The queued prompt remains the only pending input for this turn.
+    const turn = next.chat.find((item) => item.kind === 'turn' && item.endedAt === undefined);
+    expect(turn?.kind).toBe('turn');
+    if (!turn || turn.kind !== 'turn') throw new Error('expected an open turn');
+    expect(turn.pendingInputs).toEqual(['guard-next']);
     expect(next.agentStatus).toBe('running');
   });
 

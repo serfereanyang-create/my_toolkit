@@ -3,7 +3,6 @@ import { PlayCircle, AlertCircle, Loader, PackagePlus, RefreshCw } from 'lucide-
 import type { PreviewTab, ProjectDescriptor } from '../../types';
 import type { AppAction } from '../../lib/state';
 import { desktop } from '../../lib/ipc';
-import { scrollBehavior } from '../../lib/reduceMotion';
 import { runtimeFailureMessage, runtimeRetryMode } from '../../lib/runtimePreview';
 
 type Props = { tab: PreviewTab; dispatch: React.Dispatch<AppAction>; workspaceRoot: string };
@@ -13,18 +12,36 @@ export function RuntimeStatus({ tab, dispatch, workspaceRoot }: Props) {
   const retryMode = tab.runtimeAction ?? runtimeRetryMode(desc);
   const [logs, setLogs] = useState<string[]>([]);
   const logsEndRef = React.useRef<HTMLDivElement>(null);
+  const logsContainerRef = React.useRef<HTMLDivElement>(null);
+  const pendingLogs = React.useRef<string[]>([]);
+  const flushFrame = React.useRef<number | null>(null);
+  const nearBottom = React.useRef(true);
   const inFlight = React.useRef(false);
 
   useEffect(() => {
     return desktop.preview.onLog(({ token, line }) => {
       if (token === desc.token || token === 'install') {
-        setLogs((prev) => [...prev.slice(-200), line]);
+        pendingLogs.current.push(line);
+        if (flushFrame.current !== null) return;
+        flushFrame.current = window.requestAnimationFrame(() => {
+          flushFrame.current = null;
+          const next = pendingLogs.current.splice(0);
+          if (next.length) setLogs((prev) => [...prev, ...next].slice(-200));
+        });
       }
     });
   }, [desc.token]);
 
+  useEffect(() => () => {
+    if (flushFrame.current !== null) window.cancelAnimationFrame(flushFrame.current);
+    flushFrame.current = null;
+    pendingLogs.current = [];
+  }, []);
+
   useEffect(() => {
-    logsEndRef.current?.scrollIntoView({ behavior: scrollBehavior() });
+    if (!nearBottom.current) return;
+    const frame = window.requestAnimationFrame(() => logsEndRef.current?.scrollIntoView({ behavior: 'auto', block: 'nearest' }));
+    return () => window.cancelAnimationFrame(frame);
   }, [logs]);
 
   // Auto-start static sites that already have a built index.html
@@ -38,6 +55,7 @@ export function RuntimeStatus({ tab, dispatch, workspaceRoot }: Props) {
   async function run(action: 'static' | 'dev' | 'install') {
     if (inFlight.current) return;
     inFlight.current = true;
+    pendingLogs.current = [];
     setLogs([]);
     const update = (patch: Partial<PreviewTab>) => dispatch({ type: 'preview/update', id: tab.id, patch });
     let mode = action;
@@ -59,7 +77,7 @@ export function RuntimeStatus({ tab, dispatch, workspaceRoot }: Props) {
       if (!result.ok || !Number.isInteger(result.port) || !result.port || result.port < 1 || result.port > 65535) {
         throw new Error(result.error || (mode === 'static' ? '静态预览启动失败' : '开发服务器启动失败'));
       }
-      update({ status: 'loading', webUrl: `http://127.0.0.1:${result.port}/`, allowedPort: result.port });
+      update({ status: 'loading', webUrl: `http://127.0.0.1:${result.port}/`, allowedPort: result.port, revision: (tab.revision ?? 0) + 1 });
     } catch (cause) {
       update({ status: 'error', error: runtimeFailureMessage(cause) });
     } finally {
@@ -84,7 +102,10 @@ export function RuntimeStatus({ tab, dispatch, workspaceRoot }: Props) {
           <Loader size={20} className="spin" />
           <span>{tab.status === 'installing' ? '安装依赖…' : retryMode === 'static' ? '启动静态预览…' : '启动开发服务器…'}</span>
           {logs.length > 0 && (
-            <div className="runtime-logs">
+            <div className="runtime-logs" ref={logsContainerRef} onScroll={(event) => {
+              const node = event.currentTarget;
+              nearBottom.current = node.scrollHeight - node.scrollTop - node.clientHeight < 48;
+            }}>
               {logs.map((line, i) => <div key={i} className="runtime-log-line">{line}</div>)}
               <div ref={logsEndRef} />
             </div>

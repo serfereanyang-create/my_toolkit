@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   ArrowLeft, Search, Settings as SettingsIcon, Sun,
   Sparkles, Keyboard, Puzzle, Globe, MousePointer2,
@@ -23,6 +23,7 @@ import { ModelSettings } from './ModelSettings';
 import { UsageSettings } from './UsageSettings';
 import { searchNavIds } from '../../lib/settingsSearch';
 import { UI_FONT_SIZE_DEFAULT, clampCodeFontSize, clampUiFontSize } from '../../lib/uiFontSize';
+import { cleanIpcError } from '../../lib/actionFailure';
 
 const CHINESE_FONT_DEFAULT = 'Microsoft YaHei UI, Microsoft YaHei, PingFang SC, Noto Sans CJK SC, sans-serif';
 const ENGLISH_FONT_DEFAULT = 'Inter, Segoe UI, system-ui, -apple-system, BlinkMacSystemFont, sans-serif';
@@ -76,23 +77,89 @@ const NAV_GROUPS: NavGroup[] = [
   },
 ];
 
-export function SettingsView({ settings, onBack, onSave, onSaveKey, initialPage, sessionId }: {
+export function SettingsView({ settings, onBack, onSave, onSaveKey, initialPage, sessionId, workspaceRoot, onOpenWorktree, onOpenWorkspace, onOpenConnection }: {
   settings: DesktopSettings;
   onBack: () => void;
-  onSave: (settings: DesktopSettings) => void;
+  onSave: (settings: DesktopSettings) => Promise<unknown> | void;
   onSaveKey: (providerId: string, apiKey: string) => Promise<void>;
   initialPage?: SettingsNavId;
   /** Active session, so session-scoped panels read the right one. */
   sessionId?: string;
+  workspaceRoot?: string;
+  onOpenWorktree?: (path: string) => Promise<void>;
+  onOpenWorkspace?: (path: string) => Promise<void>;
+  onOpenConnection?: (id: string) => void;
 }) {
   const [active, setActive] = useState<NavId>(initialPage ?? 'general');
   const [query, setQuery] = useState('');
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const [failedSave, setFailedSave] = useState<DesktopSettings | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [saved, setSaved] = useState(false);
+  const saveRevision = useRef(0);
+  const pendingWrites = useRef(0);
+  const savedNoticeTimer = useRef<number | null>(null);
+  const lastPropSettings = useRef(settings);
+  const latestSettings = useRef(settings);
+  const [draftSettings, setDraftSettings] = useState(settings);
+
+  useEffect(() => () => {
+    if (savedNoticeTimer.current !== null) window.clearTimeout(savedNoticeTimer.current);
+  }, []);
+
+  // Keep the settings form responsive while IPC writes are in flight. The
+  // parent receives each successful write asynchronously, so using only the
+  // prop here let a fast second change rebuild its payload from the previous
+  // snapshot and silently erase the first change.
+  useEffect(() => {
+    if (lastPropSettings.current === settings) return;
+    lastPropSettings.current = settings;
+    if (pendingWrites.current === 0) {
+      latestSettings.current = settings;
+      setDraftSettings(settings);
+    }
+  }, [settings]);
 
   // Every page persists through the open `preferences` record. savePref merges
-  // a partial patch so pages only pass the keys they own.
-  const prefs = settings.preferences ?? {};
-  const savePref = (patch: DesktopPreferences) =>
-    onSave({ ...settings, preferences: { ...settings.preferences, ...patch } });
+  // a partial patch so pages only pass the keys they own. All settings pages
+  // use this wrapper so a rejected settings.set cannot become a silent click.
+  const prefs = draftSettings.preferences ?? {};
+  const persistSettings = async (next: DesktopSettings) => {
+    const revision = ++saveRevision.current;
+    latestSettings.current = next;
+    setDraftSettings(next);
+    pendingWrites.current += 1;
+    setSaving(true);
+    setSaved(false);
+    if (savedNoticeTimer.current !== null) {
+      window.clearTimeout(savedNoticeTimer.current);
+      savedNoticeTimer.current = null;
+    }
+    setSaveError(null);
+    try {
+      await onSave(next);
+      if (revision === saveRevision.current) {
+        setFailedSave(null);
+        setSaved(true);
+        savedNoticeTimer.current = window.setTimeout(() => {
+          if (revision === saveRevision.current) setSaved(false);
+          savedNoticeTimer.current = null;
+        }, 1800);
+      }
+    } catch (error) {
+      if (revision === saveRevision.current) {
+        setFailedSave(next);
+        setSaveError(cleanIpcError(error));
+      }
+    } finally {
+      pendingWrites.current = Math.max(0, pendingWrites.current - 1);
+      if (revision === saveRevision.current) setSaving(false);
+    }
+  };
+  const savePref = (patch: DesktopPreferences) => {
+    const base = latestSettings.current;
+    void persistSettings({ ...base, preferences: { ...base.preferences, ...patch } });
+  };
 
   // Iteration 15: fuzzy + bilingual keyword nav search (lib/settingsSearch)
   // instead of the old label-substring-only filter. Matched ids keep the
@@ -104,6 +171,12 @@ export function SettingsView({ settings, onBack, onSave, onSaveKey, initialPage,
         items: group.items.filter((item) => matchedIds.includes(item.id)),
       })).filter((group) => group.items.length > 0)
     : NAV_GROUPS;
+
+  useEffect(() => {
+    if (!query.trim() || matchedIds.includes(active)) return;
+    const next = matchedIds[0] as NavId | undefined;
+    if (next) setActive(next);
+  }, [active, matchedIds, query]);
 
   return (
     <div className="settings-view">
@@ -143,44 +216,51 @@ export function SettingsView({ settings, onBack, onSave, onSaveKey, initialPage,
       </nav>
 
       <div className="settings-content">
+        {(saving || saveError || saved) && (
+          <div className={saveError ? 'settings-error-row' : 'settings-notice-row'} role={saveError ? 'alert' : 'status'} aria-live="polite">
+            <span>{saveError ? `设置保存失败：${saveError}` : saving ? '正在保存设置…' : '设置已保存'}</span>
+            {saveError && failedSave && <button type="button" onClick={() => void persistSettings(failedSave)}>重试</button>}
+            {saveError && <button type="button" onClick={() => { setSaveError(null); setFailedSave(null); }}>关闭</button>}
+          </div>
+        )}
         {active === 'general' && (
           <GeneralSettings
             prefs={prefs}
             savePref={savePref}
-            approval={settings.approval}
-            onApprovalChange={(approval) => onSave({ ...settings, approval })}
+            approval={draftSettings.approval}
+            onApprovalChange={(approval) => void persistSettings({ ...latestSettings.current, approval })}
           />
         )}
         {active === 'appearance' && (
           <AppearanceSettings
-            theme={settings.preferences?.theme ?? 'system'}
+            theme={draftSettings.preferences?.theme ?? 'dark'}
             onThemeChange={(theme) => savePref({ theme })}
-            uiFontSize={clampUiFontSize(settings.preferences?.uiFontSize) ?? UI_FONT_SIZE_DEFAULT}
-            codeFontSize={clampCodeFontSize(settings.preferences?.codeFontSize) ?? 12}
-            chineseFont={String(settings.preferences?.uiChineseFont || CHINESE_FONT_DEFAULT)}
-            englishFont={String(settings.preferences?.uiEnglishFont || ENGLISH_FONT_DEFAULT)}
+            uiFontSize={clampUiFontSize(draftSettings.preferences?.uiFontSize) ?? UI_FONT_SIZE_DEFAULT}
+            codeFontSize={clampCodeFontSize(draftSettings.preferences?.codeFontSize) ?? 12}
+            chineseFont={String(draftSettings.preferences?.uiChineseFont || CHINESE_FONT_DEFAULT)}
+            englishFont={String(draftSettings.preferences?.uiEnglishFont || ENGLISH_FONT_DEFAULT)}
             onFontSizeChange={(next) => savePref(next)}
             onFontChange={(next) => savePref(next)}
-            editorTabSize={Number(settings.preferences?.editorTabSize) || 2}
-            editorMinimap={settings.preferences?.editorMinimap === true}
-            editorWordWrap={settings.preferences?.editorWordWrap === true}
+            editorTabSize={Number(draftSettings.preferences?.editorTabSize) || 2}
+            editorMinimap={draftSettings.preferences?.editorMinimap === true}
+            editorWordWrap={draftSettings.preferences?.editorWordWrap === true}
             onEditorPrefChange={(next) => savePref(next)}
             prefs={prefs}
             savePref={savePref}
           />
         )}
-        {active === 'model' && <ModelSettings settings={settings} onSave={onSave} onSaveKey={onSaveKey} />}
-        {active === 'usage' && <UsageSettings activeProviderId={settings.activeProviderId} />}
+        {active === 'model' && <ModelSettings settings={draftSettings} onSave={(next) => void persistSettings(next)} onSaveKey={onSaveKey} />}
+        {active === 'usage' && <UsageSettings activeProviderId={draftSettings.activeProviderId} />}
         {active === 'personalize' && <PersonalizeSettings prefs={prefs} savePref={savePref} />}
         {active === 'shortcuts' && <ShortcutsSettings />}
         {active === 'plugins' && <PluginsSettings prefs={prefs} savePref={savePref} />}
-        {active === 'browser' && <BrowserSettings prefs={prefs} savePref={savePref} />}
+        {active === 'browser' && <BrowserSettings />}
         {active === 'computer' && <ComputerSettings prefs={prefs} savePref={savePref} />}
-        {active === 'hooks' && <HooksSettings />}
-        {active === 'connections' && <ConnectionsSettings />}
+        {active === 'hooks' && <HooksSettings workspaceRoot={workspaceRoot} />}
+        {active === 'connections' && <ConnectionsSettings onOpenConnection={onOpenConnection} />}
         {active === 'git' && <GitSettings prefs={prefs} savePref={savePref} />}
-        {active === 'environment' && <EnvironmentSettings />}
-        {active === 'worktrees' && <WorktreesSettings prefs={prefs} savePref={savePref} />}
+        {active === 'environment' && <EnvironmentSettings onOpenWorkspace={onOpenWorkspace} />}
+        {active === 'worktrees' && <WorktreesSettings prefs={prefs} savePref={savePref} workspaceRoot={workspaceRoot} onOpenWorktree={onOpenWorktree} />}
         {active === 'archived' && <ArchivedSettings />}
       </div>
     </div>

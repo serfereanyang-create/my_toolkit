@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { FileSpreadsheet } from 'lucide-react';
+import { FileSpreadsheet, RefreshCw } from 'lucide-react';
 import type { PreviewTab } from '../../types';
 import type { AppAction } from '../../lib/state';
 import type { ParsedWorkbook } from '../../lib/ipc';
@@ -68,6 +68,11 @@ export function XlsxPreview({ tab, dispatch }: Props) {
         <FileSpreadsheet size={36} opacity={0.3} />
         <p>无法读取表格</p>
         <p className="preview-error-detail">{error}</p>
+        <button type="button" className="btn-secondary preview-retry" onClick={() => {
+          setError(null);
+          setWorkbook(null);
+          dispatch({ type: 'preview/update', id: tab.id, patch: { status: 'loading', error: undefined, revision: revision + 1 } });
+        }}><RefreshCw size={13} />重试预览</button>
       </div>
     );
   }

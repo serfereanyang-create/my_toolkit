@@ -17,6 +17,13 @@ test('defaultShell picks the first available profile on this platform', () => {
   assert.ok(Array.isArray(shell.args));
 });
 
+test('defaultShell builds an argument-safe interactive SSH command', () => {
+  const shell = defaultShell({ label: 'staging', host: 'example.com', user: 'deploy', port: 2222, identityFile: 'C:/keys/id_ed25519' });
+  assert.match(shell.file, /ssh/);
+  assert.deepEqual(shell.args, ['-tt', '-p', '2222', '-i', 'C:/keys/id_ed25519', 'deploy@example.com']);
+  assert.equal(shell.title, 'staging');
+});
+
 test('kill terminates the shell process and is idempotent afterwards', async () => {
   const manager = new TerminalManager();
   const session = manager.create({ cwd: os.tmpdir() });

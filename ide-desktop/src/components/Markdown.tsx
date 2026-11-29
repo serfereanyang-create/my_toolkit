@@ -1,6 +1,7 @@
-import { Fragment } from 'react';
+import { Fragment, memo } from 'react';
 import type { ReactNode } from 'react';
 import { slugifyHeading } from '../lib/markdownOutline';
+import { closesFence, openingFence } from '../lib/markdownSyntax';
 
 /*
  * Minimal, dependency-free markdown renderer for assistant messages.
@@ -28,6 +29,7 @@ type ListBlock =
 
 type Block =
   | { kind: 'code'; lang: string; text: string }
+  | { kind: 'hr' }
   | { kind: 'heading'; level: number; text: string }
   | ListBlock
   /** `>` quote. `blocks` is the body re-parsed after one marker level was
@@ -37,7 +39,7 @@ type Block =
   /** `mono` keeps the source line breaks: column-aligned output (a table the
    *  model typed with spaces, a file listing) collapses into one unreadable
    *  run if it is joined into a paragraph. */
-  | { kind: 'p'; text: string; mono?: boolean }
+  | { kind: 'p'; text: string; mono?: boolean; inlineSource?: string }
   | { kind: 'table'; header: string[]; align: Array<'left' | 'center' | 'right' | null>; rows: string[][] };
 
 /** Split a GFM table row on unescaped pipes. */
@@ -108,6 +110,7 @@ function collectHeadingTexts(blocks: Block[], into: string[] = []): string[] {
 
 /** Item line: indent, marker (`-`/`*`/`+` or `1.`), then the text. */
 const LIST_ITEM = /^([ \t]*)([-*+]|\d+\.)[ \t]+(.*)$/;
+const THEMATIC_BREAK = /^ {0,3}(?:(?:-\s*){3,}|(?:\*\s*){3,}|(?:_\s*){3,})$/;
 
 /** Visible list levels: depth 0, 1, 2. Deeper input renders at the third. */
 const MAX_LIST_LEVELS = 3;
@@ -208,13 +211,14 @@ export function parseBlocks(src: string, quoteDepth = 0): Block[] {
     const line = lines[i];
 
     // Fenced code block
-    const fence = line.match(/^```(.*)$/);
+    const fence = openingFence(line);
     if (fence) {
-      const lang = fence[1].trim();
+      const lang = fence.lang;
+      const deindent = new RegExp(`^ {0,${fence.indent}}`);
       const body: string[] = [];
       i++;
-      while (i < lines.length && !/^```/.test(lines[i])) {
-        body.push(lines[i]);
+      while (i < lines.length && !closesFence(lines[i], fence.marker)) {
+        body.push(fence.indent ? lines[i].replace(deindent, '') : lines[i]);
         i++;
       }
       // An unterminated fence is a code block still being streamed, not prose.
@@ -232,6 +236,8 @@ export function parseBlocks(src: string, quoteDepth = 0): Block[] {
       i++;
       continue;
     }
+
+    if (THEMATIC_BREAK.test(line)) { blocks.push({ kind: 'hr' }); i++; continue; }
 
     // Heading
     const heading = line.match(/^(#{1,6})\s+(.*)$/);
@@ -267,7 +273,7 @@ export function parseBlocks(src: string, quoteDepth = 0): Block[] {
     // GFM table: a row containing pipes followed by a delimiter row.
     if (line.includes('|') && i + 1 < lines.length) {
       const align = tableAlignments(lines[i + 1]);
-      if (align) {
+      if (align && splitTableRow(line).length === align.length) {
         const header = splitTableRow(line);
         const rows: string[][] = [];
         i += 2;
@@ -297,11 +303,12 @@ export function parseBlocks(src: string, quoteDepth = 0): Block[] {
     while (
       i < lines.length &&
       lines[i].trim() &&
-      !/^```/.test(lines[i]) &&
+      !openingFence(lines[i]) &&
       !/^(#{1,6})\s+/.test(lines[i]) &&
       !LIST_ITEM.test(lines[i]) &&
+      !THEMATIC_BREAK.test(lines[i]) &&
       !/^ {0,3}>/.test(lines[i]) &&
-      !(lines[i].includes('|') && i + 1 < lines.length && tableAlignments(lines[i + 1]))
+      !(lines[i].includes('|') && i + 1 < lines.length && tableAlignments(lines[i + 1])?.length === splitTableRow(lines[i]).length)
     ) {
       para.push(lines[i]);
       i++;
@@ -310,7 +317,8 @@ export function parseBlocks(src: string, quoteDepth = 0): Block[] {
     // output does not — keep the line breaks and render it monospace.
     blocks.push(looksColumnar(para)
       ? { kind: 'p', text: para.join('\n'), mono: true }
-      : { kind: 'p', text: para.join(' ') });
+      : { kind: 'p', text: para.join(' '), ...(para.some((part, index) => index < para.length - 1
+        && (part.endsWith('  ') || part.endsWith('\\'))) ? { inlineSource: para.join('\n') } : {}) });
   }
 
   return blocks;
@@ -319,17 +327,57 @@ export function parseBlocks(src: string, quoteDepth = 0): Block[] {
 // Render inline spans: `code`, **bold**, *italic*, [text](url).
 function renderInline(text: string, keyPrefix: string): ReactNode[] {
   const nodes: ReactNode[] = [];
-  // Split on inline code first so we never format inside it.
-  const parts = text.split(/(`[^`]+`)/g);
-  parts.forEach((part, idx) => {
+  // Match equal backtick runs. A double-backtick span can contain single
+  // backticks, and an unmatched opener stays literal. Indexing the next run
+  // of each length avoids scanning the rest of a long line for every opener.
+  const runs = [...text.matchAll(/`+/g)];
+  const next = new Map<number, number>();
+  const closers: Array<number | undefined> = [];
+  for (let i = runs.length - 1; i >= 0; i--) {
+    closers[i] = next.get(runs[i][0].length);
+    next.set(runs[i][0].length, i);
+  }
+  const parts: Array<{ text: string; code?: boolean }> = [];
+  let from = 0;
+  for (let i = 0; i < runs.length; i++) {
+    const close = closers[i];
+    if (close === undefined) continue;
+    parts.push({ text: text.slice(from, runs[i].index) });
+    let code = text.slice(runs[i].index! + runs[i][0].length, runs[close].index).replace(/\n/g, ' ');
+    if (code.startsWith(' ') && code.endsWith(' ') && /\S/.test(code)) code = code.slice(1, -1);
+    parts.push({ text: code, code: true });
+    from = runs[close].index! + runs[close][0].length;
+    i = close;
+  }
+  parts.push({ text: text.slice(from) });
+  parts.forEach(({ text: part, code }, idx) => {
     if (!part) return;
-    if (part.startsWith('`') && part.endsWith('`') && part.length >= 2) {
-      nodes.push(<code key={`${keyPrefix}-c${idx}`} className="md-code-inline">{part.slice(1, -1)}</code>);
+    if (code) {
+      nodes.push(<code key={`${keyPrefix}-c${idx}`} className="md-code-inline">{part}</code>);
       return;
     }
-    nodes.push(...renderEmphasis(part, `${keyPrefix}-e${idx}`));
+    const strikes = part.split(/(~~[^~]+~~)/g);
+    strikes.forEach((segment, si) => {
+      if (segment.startsWith('~~') && segment.endsWith('~~')) nodes.push(<del key={`${keyPrefix}-d${idx}-${si}`}>{renderEmphasis(segment.slice(2, -2), `${keyPrefix}-ds${idx}-${si}`)}</del>);
+      else nodes.push(...renderEmphasis(segment, `${keyPrefix}-e${idx}-${si}`));
+    });
   });
   return nodes;
+}
+
+/** Process breaks only after code spans have been isolated. Count a trailing
+ * backslash run backwards instead of retrying a greedy regex at every offset. */
+function renderTextBreaks(text: string, keyPrefix: string): ReactNode[] {
+  const lines = text.split('\n');
+  return lines.flatMap((line, index) => {
+    if (index === lines.length - 1) return [line];
+    if (line.endsWith('  ')) return [line.trimEnd(), <br key={`${keyPrefix}-br${index}`} />];
+    let end = line.length;
+    while (end > 0 && line[end - 1] === '\\') end--;
+    return (line.length - end) % 2 === 1
+      ? [line.slice(0, -1), <br key={`${keyPrefix}-br${index}`} />]
+      : [line + ' '];
+  });
 }
 
 function renderEmphasis(text: string, keyPrefix: string): ReactNode[] {
@@ -343,27 +391,27 @@ function renderEmphasis(text: string, keyPrefix: string): ReactNode[] {
       const href = link[2];
       // Only allow http(s) links; otherwise render as text.
       if (/^https?:\/\//i.test(href)) {
-        nodes.push(<a key={`${keyPrefix}-l${li}`} href={href} target="_blank" rel="noreferrer">{link[1]}</a>);
+        nodes.push(<a key={`${keyPrefix}-l${li}`} href={href} target="_blank" rel="noreferrer">{renderTextBreaks(link[1], `${keyPrefix}-label${li}`)}</a>);
       } else {
         nodes.push(<Fragment key={`${keyPrefix}-l${li}`}>{chunk}</Fragment>);
       }
       return;
     }
     // Bold then italic
-    const boldSplit = chunk.split(/(\*\*[^*]+\*\*)/g);
+    const boldSplit = chunk.split(/(\*\*[^*]+\*\*|__[^_]+__)/g);
     boldSplit.forEach((b, bi) => {
       if (!b) return;
-      if (b.startsWith('**') && b.endsWith('**') && b.length >= 4) {
-        nodes.push(<strong key={`${keyPrefix}-b${li}-${bi}`}>{b.slice(2, -2)}</strong>);
+      if (((b.startsWith('**') && b.endsWith('**')) || (b.startsWith('__') && b.endsWith('__'))) && b.length >= 4) {
+        nodes.push(<strong key={`${keyPrefix}-b${li}-${bi}`}>{renderTextBreaks(b.slice(2, -2), `${keyPrefix}-bold${li}-${bi}`)}</strong>);
         return;
       }
       const italicSplit = b.split(/(\*[^*]+\*)/g);
       italicSplit.forEach((it, ii) => {
         if (!it) return;
         if (it.startsWith('*') && it.endsWith('*') && it.length >= 2) {
-          nodes.push(<em key={`${keyPrefix}-i${li}-${bi}-${ii}`}>{it.slice(1, -1)}</em>);
+          nodes.push(<em key={`${keyPrefix}-i${li}-${bi}-${ii}`}>{renderTextBreaks(it.slice(1, -1), `${keyPrefix}-italic${li}-${bi}-${ii}`)}</em>);
         } else {
-          nodes.push(<Fragment key={`${keyPrefix}-t${li}-${bi}-${ii}`}>{it}</Fragment>);
+          nodes.push(<Fragment key={`${keyPrefix}-t${li}-${bi}-${ii}`}>{renderTextBreaks(it, `${keyPrefix}-${li}-${bi}-${ii}`)}</Fragment>);
         }
       });
     });
@@ -397,17 +445,53 @@ function renderBlocks(
   keyPrefix: string,
   anchorPrefix: string | undefined,
   anchors: string[],
-  cursor: { at: number },
+  cursor: { at: number; code: number },
+  renderCode?: (block: { lang: string; text: string; index: number }) => ReactNode,
 ): ReactNode[] {
   return blocks.map((block, idx) => {
     const key = `${keyPrefix}-${idx}`;
+    const headingCount = collectHeadingTexts([block]).length;
+    const blockAnchors = anchors.slice(cursor.at, cursor.at + headingCount);
+    const codeIndex = cursor.code;
+    cursor.at += headingCount;
+    cursor.code += countCodeBlocks(block);
+    return <MemoBlock key={key} block={block} blockKey={key} anchorPrefix={anchorPrefix} anchors={blockAnchors} codeIndex={codeIndex} renderCode={renderCode} />;
+  });
+}
+
+function countCodeBlocks(block: Block): number {
+  return block.kind === 'code' ? 1 : block.kind === 'quote' ? block.blocks.reduce((sum, child) => sum + countCodeBlocks(child), 0) : 0;
+}
+
+// AST nodes are plain data with bounded list/quote depth. Comparing their data
+// is cheaper than rebuilding and reconciling every completed table/list/code
+// subtree when only the last paragraph has received another streaming delta.
+function sameData(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false;
+  if (Array.isArray(a) || Array.isArray(b)) return Array.isArray(a) && Array.isArray(b)
+    && a.length === b.length && a.every((value, index) => sameData(value, b[index]));
+  const left = a as Record<string, unknown>, right = b as Record<string, unknown>;
+  const keys = Object.keys(left);
+  return keys.length === Object.keys(right).length && keys.every(key => Object.hasOwn(right, key) && sameData(left[key], right[key]));
+}
+
+type BlockProps = {
+  block: Block; blockKey: string; anchorPrefix?: string; anchors: string[]; codeIndex: number;
+  renderCode?: (block: { lang: string; text: string; index: number }) => ReactNode;
+};
+
+const MemoBlock = memo(function MarkdownBlock({ block, blockKey: key, anchorPrefix, anchors, codeIndex, renderCode }: BlockProps) {
+    const cursor = { at: 0, code: codeIndex };
     switch (block.kind) {
       case 'code':
+        if (renderCode) return <Fragment key={key}>{renderCode({ lang: block.lang, text: block.text, index: cursor.code++ })}</Fragment>;
         return (
           <pre key={key} className="md-code-block" data-lang={block.lang || undefined}>
             <code>{block.text}</code>
           </pre>
         );
+      case 'hr': return <hr key={key} className="md-rule" />;
       case 'heading': {
         // The tag keeps the shift the renderer has always applied (source h1
         // lands on <h3>, so a reply cannot out-rank the app's own titles) and
@@ -415,7 +499,7 @@ function renderBlocks(
         // source levels share the <h6> tag and a tag rule cannot tell them
         // apart.
         const Tag = (`h${Math.min(block.level + 2, 6)}`) as keyof JSX.IntrinsicElements;
-        const base = anchors[cursor.at++] ?? `heading-${idx}`;
+        const base = anchors[cursor.at++] ?? `heading-${key}`;
         const id = anchorPrefix ? `${anchorPrefix}--${base}` : base;
         const levelClass = `md-h${Math.min(Math.max(block.level, 1), 6)}`;
         return (
@@ -430,7 +514,7 @@ function renderBlocks(
       case 'quote':
         return (
           <blockquote key={key} className="md-quote">
-            {renderBlocks(block.blocks, key, anchorPrefix, anchors, cursor)}
+            {renderBlocks(block.blocks, key, anchorPrefix, anchors, cursor, renderCode)}
           </blockquote>
         );
       case 'table':
@@ -441,7 +525,7 @@ function renderBlocks(
                 <tr>
                   {block.header.map((cell, j) => (
                     <th key={j} style={block.align[j] ? { textAlign: block.align[j]! } : undefined}>
-                      {renderInline(cell, `th${idx}-${j}`)}
+                      {renderInline(cell, `th${key}-${j}`)}
                     </th>
                   ))}
                 </tr>
@@ -451,7 +535,7 @@ function renderBlocks(
                   <tr key={r}>
                     {row.map((cell, j) => (
                       <td key={j} style={block.align[j] ? { textAlign: block.align[j]! } : undefined}>
-                        {renderInline(cell, `td${idx}-${r}-${j}`)}
+                        {renderInline(cell, `td${key}-${r}-${j}`)}
                       </td>
                     ))}
                   </tr>
@@ -463,17 +547,18 @@ function renderBlocks(
       default:
         return block.mono
           ? <pre key={key} className="md-pre-text">{block.text}</pre>
-          : <p key={key} className="md-p">{renderInline(block.text, key)}</p>;
+          : <p key={key} className="md-p">{renderInline(block.inlineSource ?? block.text, key)}</p>;
     }
-  });
-}
+}, (previous, next) => previous.blockKey === next.blockKey && previous.anchorPrefix === next.anchorPrefix
+  && previous.codeIndex === next.codeIndex && previous.renderCode === next.renderCode
+  && sameData(previous.anchors, next.anchors) && sameData(previous.block, next.block));
 
-export function Markdown({ text, anchorPrefix }: { text: string; anchorPrefix?: string }) {
+export function Markdown({ text, anchorPrefix, renderCode }: { text: string; anchorPrefix?: string; renderCode?: (block: { lang: string; text: string; index: number }) => ReactNode }) {
   const blocks = parseBlocks(text);
   // Precompute stable anchor ids for headings (iteration 12) so the outline
   // sidebar can deep-link into a rendered document. anchorPrefix keeps ids
   // unique across multiple Markdown instances in one transcript.
   const anchors = headingAnchors(collectHeadingTexts(blocks));
-  const cursor = { at: 0 };
-  return <div className="md">{renderBlocks(blocks, 'md', anchorPrefix, anchors, cursor)}</div>;
+  const cursor = { at: 0, code: 0 };
+  return <div className="md">{renderBlocks(blocks, 'md', anchorPrefix, anchors, cursor, renderCode)}</div>;
 }

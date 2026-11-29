@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<title>YOYcode 隐藏浏览器真实输入验收</title>
+<style>
+  body { margin: 0; min-height: 760px; background: #13161d; color: #f4f6fb; font: 18px system-ui, sans-serif; }
+  main { padding: 32px; }
+  input, button { box-sizing: border-box; font: inherit; border-radius: 8px; padding: 10px; }
+  input { display: block; width: 360px; margin: 12px 0; background: #252b36; color: #fff; border: 1px solid #778295; }
+  #surface { display: block; width: 480px; height: 180px; margin-top: 22px; background: #493037; border: 2px solid #8090a7; border-radius: 12px; }
+  #covered { position: absolute; left: 32px; top: 470px; width: 240px; }
+  #cover { position: absolute; left: 32px; top: 470px; width: 240px; height: 52px; background: #657080; border-radius: 8px; z-index: 2; }
+  #disabled { margin-top: 20px; }
+  #state { white-space: pre-wrap; line-height: 1.6; color: #bdd0e9; }
+</style>
+<main>
+  <h1>真实 Chromium 输入</h1>
+  <form id="form">
+    <label>第一个输入框 <input id="first" value="initial"></label>
+    <label>第二个输入框 <input id="second"></label>
+    <button id="submit" type="submit">提交</button>
+  </form>
+  <select id="choice"><option value="one">一</option><option value="two">二</option></select>
+  <canvas id="surface" width="480" height="180" tabindex="0"></canvas>
+  <a id="next" href="/next">打开下一页</a>
+  <button id="disabled" disabled>禁用按钮</button>
+  <button id="covered">被遮挡按钮</button>
+  <div id="cover">覆盖层</div>
+  <pre id="state"></pre>
+</main>
+<script>
+  const state = { pointers: 0, doubleClicks: 0, rightClicks: 0, submitted: 0, trustedInputs: 0, active: '', first: document.querySelector('#first').value, second: '', choice: 'one' };
+  const first = document.querySelector('#first');
+  const second = document.querySelector('#second');
+  const surface = document.querySelector('#surface');
+  const render = () => {
+    state.active = document.activeElement?.id || '';
+    state.first = first.value;
+    state.second = second.value;
+    state.choice = document.querySelector('#choice').value;
+    document.querySelector('#state').textContent = 'STATE:' + JSON.stringify(state);
+  };
+  const draw = () => {
+    const context = surface.getContext('2d');
+    context.fillStyle = state.pointers ? '#24573f' : '#493037';
+    context.fillRect(0, 0, 480, 180);
+    context.fillStyle = '#fff';
+    context.font = '24px sans-serif';
+    context.fillText('Trusted Chromium input', 28, 90);
+  };
+  document.addEventListener('input', event => { if (event.isTrusted) state.trustedInputs += 1; render(); });
+  document.addEventListener('change', render);
+  document.addEventListener('focusin', render);
+  surface.addEventListener('pointerdown', event => { if (event.isTrusted) { state.pointers += 1; draw(); render(); } });
+  surface.addEventListener('dblclick', event => { if (event.isTrusted) { state.doubleClicks += 1; render(); } });
+  surface.addEventListener('contextmenu', event => { event.preventDefault(); if (event.isTrusted) { state.rightClicks += 1; render(); } });
+  document.querySelector('#form').addEventListener('submit', event => { event.preventDefault(); if (event.isTrusted) state.submitted += 1; render(); });
+  window.injected = false;
+  draw();
+  render();
+</script>
+</html>

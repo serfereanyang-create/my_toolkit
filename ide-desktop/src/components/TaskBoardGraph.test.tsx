@@ -24,6 +24,12 @@ describe('task graph recovery UI', () => {
     const dense = Array.from({ length: 80 }, (_entry, index) => ({ id: `d${index}`, title: String(index), status: 'pending', dependsOn: Array.from({ length: index }, (_parent, parent) => `d${parent}`) }));
     expect(inspectTaskGraph(dense).levels.get('d79')).toBe(80); expect(dense[79].dependsOn).toHaveLength(79);
   });
+
+  it('renders a visible error card instead of crashing on a corrupt task list', () => {
+    const markup = render(board(null as unknown as TaskBoard['tasks']));
+    expect(markup).toContain('任务列表格式无效');
+    expect(markup).toContain('任务依赖需要处理');
+  });
   it('bad task records show a local error while the plan card remains usable', () => {
     for (const tasks of [null, [null], [{ id: 'a', title: 'A', status: 'pending', dependsOn: 'wrong' }], [{ id: 'a', title: 'A', status: 'pending', dependsOn: [] }, { id: 'a', title: 'Duplicate', status: 'pending', dependsOn: [] }]]) {
       const markup = render(board(tasks as TaskBoard['tasks'])); expect(markup).toContain('任务依赖需要处理'); expect(markup).not.toContain('继续任务计划');

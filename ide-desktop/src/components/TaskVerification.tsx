@@ -11,6 +11,12 @@ function reasonText(reason?: string) {
   return reason;
 }
 
+function formatStamp(value: string) {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return value;
+  return date.toISOString().slice(0, 19).replace('T', ' ');
+}
+
 export function TaskVerification({ attempts }: { attempts: TaskVerificationAttempt[] }) {
   if (!attempts.length) return null;
   return <section className="task-verification" aria-label="验证记录">
@@ -20,6 +26,10 @@ export function TaskVerification({ attempts }: { attempts: TaskVerificationAttem
       {attempt.status === 'skipped' && <p>本轮没有实际执行验证命令，请结合任务验收标准确认结果。</p>}
       {attempt.status === 'incomplete' && <p>此前失败的检查没有重新通过，任务仍需处理。</p>}
       {!attempt.results.length && attempt.status === 'cancelled' && <p>命令启动前已中断。</p>}
+      {(attempt.startedAt || attempt.finishedAt) && <div className="task-verification-meta task-verification-attempt-time">
+        {attempt.startedAt && <span>开始 {formatStamp(attempt.startedAt)}</span>}
+        {attempt.finishedAt && <span>结束 {formatStamp(attempt.finishedAt)}</span>}
+      </div>}
       {attempt.results.map((check, checkIndex) => <details className={`task-verification-check check-${check.status}`} key={`${check.name}-${checkIndex}`} open={check.status === 'failed'}>
         <summary><span>{verificationCheckLabels[check.name]} · {checkLabels[check.status]}</span><code>{check.command}</code></summary>
         <div className="task-verification-meta"><span>耗时 {(check.durationMs / 1000).toFixed(2)} 秒</span>{typeof check.exitCode === 'number' && <span>退出码 {check.exitCode}</span>}</div>

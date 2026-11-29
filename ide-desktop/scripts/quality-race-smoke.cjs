@@ -115,7 +115,7 @@ async function assertDashboardResults(start, successful = dashboardTools.map(too
   assert.deepEqual(view.cards.sort(), dashboardTools.filter(tool => successful.includes(tool.name)).map(tool => tool.card).sort());
   for (const tool of dashboardTools) {
     const index = start + calls.findIndex(call => call.name === tool.name);
-    const marker = new RegExp(`\\bQUALITY_RESULT_${index}\\b`);
+    const marker = new RegExp(`QUALITY_RESULT_${index}(?!\\d)`);
     if (successful.includes(tool.name)) assert.match(view.tabs[tool.name], marker, `${tool.name} must retain this round's result`);
     else assert.doesNotMatch(view.text, marker, `${tool.name} must not expose a failed result`);
   }

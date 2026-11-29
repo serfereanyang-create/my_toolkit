@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { FileSliders } from 'lucide-react';
+import { FileSliders, RefreshCw } from 'lucide-react';
 import type { PreviewTab } from '../../types';
 import type { AppAction } from '../../lib/state';
 import type { ParsedDeck } from '../../lib/ipc';
@@ -55,6 +55,11 @@ export function PptxPreview({ tab, dispatch }: Props) {
         <FileSliders size={36} opacity={0.3} />
         <p>无法读取演示文稿</p>
         <p className="preview-error-detail">{error}</p>
+        <button type="button" className="btn-secondary preview-retry" onClick={() => {
+          setError(null);
+          setDeck(null);
+          dispatch({ type: 'preview/update', id: tab.id, patch: { status: 'loading', error: undefined, revision: revision + 1 } });
+        }}><RefreshCw size={13} />重试预览</button>
       </div>
     );
   }

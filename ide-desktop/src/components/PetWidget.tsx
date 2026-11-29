@@ -1,7 +1,7 @@
 import { AlertCircle, Bot, Check, ChevronDown, EyeOff, LoaderCircle, Minus, Pause, Plus, RotateCcw, Sparkles } from 'lucide-react';
-import { useEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent } from 'react';
 import type { AppState } from '../types';
-import { clampPetOpacity, clampPetPosition, clampPetScale, type PetSettings } from '../lib/pet';
+import { clampPetOpacity, clampPetPosition, clampPetScale, petPositionOutsideInput, type PetObstacle, type PetSettings } from '../lib/pet';
 import idlePetFrame from '../assets/pet-frames/idle.webp';
 import donePetFrame from '../assets/pet-frames/done.webp';
 import failedPetFrame from '../assets/pet-frames/failed.webp';
@@ -32,6 +32,7 @@ import wave3 from '../assets/pet-frames/wave-3.webp';
 export type PetSignal = { kind: 'done' | 'failed'; nonce: number } | null;
 
 type PetWidgetProps = {
+  chatActive?: boolean;
   settings: PetSettings;
   agentStatus: AppState['agentStatus'];
   needsApproval: boolean;
@@ -45,13 +46,13 @@ type PetMode = 'idle' | 'starting' | 'running' | 'waiting' | 'review' | 'done' |
 
 const MODE_COPY: Record<PetMode, { label: string; hint: string }> = {
   idle: { label: '待命中', hint: '我在这里陪你写代码' },
-  starting: { label: '连接中', hint: '正在连接智能体' },
+  starting: { label: '准备中', hint: '正在准备工作' },
   running: { label: '工作中', hint: '智能体正在执行任务' },
   waiting: { label: '等你确认', hint: '有一步操作需要你的决定' },
   review: { label: '等审查', hint: '改动已经准备好，等你查看' },
   done: { label: '完成啦', hint: '这一轮任务已经结束' },
   failed: { label: '遇到问题', hint: '这一轮执行失败了' },
-  offline: { label: '待机', hint: '发送消息后我会回来工作' },
+  offline: { label: '待命', hint: '发送消息后开始工作' },
 };
 
 const STATUS_FRAMES: Record<PetMode, string> = {
@@ -88,10 +89,11 @@ function ModeIcon({ mode }: { mode: PetMode }) {
   return <Bot size={14} />;
 }
 
-export function PetWidget({ settings, agentStatus, needsApproval, needsReview, signal, onChange, onFocusChat }: PetWidgetProps) {
+export function PetWidget({ settings, agentStatus, needsApproval, needsReview, signal, onChange, onFocusChat, chatActive = true }: PetWidgetProps) {
   const [expanded, setExpanded] = useState(false);
   const [activeSignal, setActiveSignal] = useState<PetSignal>(null);
   const [dragging, setDragging] = useState(false);
+  const [displayPosition, setDisplayPosition] = useState({ right: settings.right, bottom: settings.bottom });
   const widgetRef = useRef<HTMLDivElement>(null);
   const dragRef = useRef<{ x: number; y: number; lastX: number; right: number; bottom: number; moved: boolean } | null>(null);
   const gestureTimer = useRef<number | null>(null);
@@ -106,6 +108,26 @@ export function PetWidget({ settings, agentStatus, needsApproval, needsReview, s
     return [STATUS_FRAMES[mode]];
   }, [dragging, gesture, mode, walkDirection]);
   const petFrameUrl = frameSources[spriteFrame % frameSources.length];
+
+  useLayoutEffect(() => {
+    const measure = () => {
+      const rect = widgetRef.current?.getBoundingClientRect();
+      const selectors = ['.preview-sidebar', '.inspector', '.side-chat-panel', '.browser-panel', '.context-sidebar'];
+      if (chatActive && !dragging) selectors.push('.composer', '.stream-inner', '.work-details-panel');
+      if (chatActive && !dragging) selectors.push('.task-board-card', '.turn-summary');
+      const obstacles = selectors.flatMap(selector => Array.from(document.querySelectorAll<HTMLElement>(selector))).map(element => element.getBoundingClientRect()).filter(bounds => bounds.width > 0 && bounds.height > 0).map<PetObstacle>(bounds => ({ left: bounds.left, top: bounds.top, right: bounds.right, bottom: bounds.bottom }));
+      const next = petPositionOutsideInput(settings, window.innerWidth, window.innerHeight, rect?.width || 96, rect?.height || 140, obstacles);
+      setDisplayPosition(previous => previous.right === next.right && previous.bottom === next.bottom ? previous : next);
+    };
+    const observer = typeof ResizeObserver === 'function' ? new ResizeObserver(measure) : null;
+    for (const target of [widgetRef.current, document.querySelector('.composer'), document.querySelector('.stream-inner'), document.querySelector('.task-board-card'), document.querySelector('.main')]) if (target) observer?.observe(target);
+    const mutationObserver = typeof MutationObserver === 'function' ? new MutationObserver(measure) : null;
+    const main = document.querySelector('.main');
+    if (main) mutationObserver?.observe(main, { childList: true, subtree: true });
+    window.addEventListener('resize', measure);
+    measure();
+    return () => { observer?.disconnect(); mutationObserver?.disconnect(); window.removeEventListener('resize', measure); };
+  }, [settings.right, settings.bottom, settings.scale, dragging, expanded, chatActive]);
 
   useEffect(() => {
     setActiveSignal(signal);
@@ -181,7 +203,8 @@ export function PetWidget({ settings, agentStatus, needsApproval, needsReview, s
     if (gestureTimer.current !== null) window.clearTimeout(gestureTimer.current);
     setGesture('none');
     setWalkDirection('right');
-    dragRef.current = { x: event.clientX, y: event.clientY, lastX: event.clientX, right: settings.right, bottom: settings.bottom, moved: false };
+    onChange(displayPosition);
+    dragRef.current = { x: event.clientX, y: event.clientY, lastX: event.clientX, right: displayPosition.right, bottom: displayPosition.bottom, moved: false };
     setDragging(true);
   }
 
@@ -205,7 +228,7 @@ export function PetWidget({ settings, agentStatus, needsApproval, needsReview, s
     <div
       ref={widgetRef}
       className={`pet-widget pet-mode-${mode}${dragging ? ' is-dragging' : ''}${expanded ? ' is-expanded' : ''}${gesture === 'waving' ? ' is-waving' : ''}${walkDirection === 'left' ? ' pet-walk-left' : ' pet-walk-right'}`}
-      style={{ right: `${settings.right}px`, bottom: `${settings.bottom}px`, opacity: settings.opacity, '--pet-scale': settings.scale } as CSSProperties}
+      style={{ right: `${displayPosition.right}px`, bottom: `${displayPosition.bottom}px`, opacity: settings.opacity, '--pet-scale': settings.scale } as CSSProperties}
       data-testid="pet-widget"
     >
       {expanded && (

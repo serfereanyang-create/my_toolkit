@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { ContextStatsMenu } from './ContextStatsMenu';
-import type { ContextStats } from '../types';
+import type { ContextCompactionState, ContextStats } from '../types';
 
 const stats = (overrides: Partial<ContextStats> = {}): ContextStats => ({
   provider: 'openai',
@@ -20,9 +20,10 @@ const stats = (overrides: Partial<ContextStats> = {}): ContextStats => ({
   ...overrides,
 });
 
-function render(overrides: Partial<ContextStats> = {}) {
+function render(overrides: Partial<ContextStats> = {}, compaction?: ContextCompactionState) {
   return renderToStaticMarkup(createElement(ContextStatsMenu, {
     stats: stats(overrides),
+    compaction,
     onClose: () => {},
   }));
 }
@@ -43,5 +44,13 @@ describe('ContextStatsMenu', () => {
     expect(html).toContain('未提供');
     expect(html).toContain('data-cache-hit-rate=""');
     expect(html).toContain('没有返回 cache_read');
+  });
+
+  it('显示真实自动压缩阈值和最近压缩结果', () => {
+    const html = render({}, { tier: 'hard', budgetChars: 100_000, usedChars: 120_000, messagesDropped: 8, summaryGenerated: true });
+    expect(html).toContain('自动压缩阈值');
+    expect(html).toContain('压缩状态');
+    expect(html).toContain('硬压缩');
+    expect(html).toContain('清理 8 条消息');
   });
 });

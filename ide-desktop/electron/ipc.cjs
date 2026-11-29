@@ -9,6 +9,7 @@ const { settingsNeedAgentRestart } = require('./settings-restart.cjs');
 const { readTextFile, validateTextWrite } = require('./editor-policy.cjs');
 const { createFileWatchRegistry } = require('./file-watch-registry.cjs');
 const { createDocumentPreviewService } = require('./document-preview.cjs');
+const { createSidebarFileService } = require('./sidebar-files.cjs');
 const { createQualityGateway } = require('./quality-gateway.cjs');
 const { createQualityRevisionService } = require('./quality-revision.cjs');
 const { createGuiControlService } = require('./gui-control.cjs');
@@ -40,7 +41,7 @@ function withDeadline(promise, timeoutMs, message) {
   });
 }
 
-function registerIpc({ mainWindow, workspace, settings, secrets, connectivity, usage, messageQueues, composerDrafts, automation, agentManager, terminalManager, previewService, previewRuntime, backgroundBrowser, backgroundApp, guiControl, ensureFimServer, ensureCompletionService, ensureLanguageServer, snippets, bookmarks, fileHistory, notes, sessionTags, keybindings, subagentRuns }) {
+function registerIpc({ mainWindow, workspace, settings, settingsIntegrations, hooks, worktrees, secrets, connectivity, usage, messageQueues, composerDrafts, automation, agentManager, terminalManager, previewService, previewRuntime, backgroundBrowser, backgroundApp, guiControl, workArea, ensureFimServer, ensureCompletionService, ensureLanguageServer, snippets, bookmarks, fileHistory, notes, sessionTags, keybindings, subagentRuns }) {
   const queueScopes = new Set();
   const queueRoot = root => { if (typeof root !== 'string' || !path.isAbsolute(root)) throw new Error('需要绝对工作区路径。'); return path.resolve(root); };
   ipcMain.handle('messageQueue.load', async (_event, root) => {
@@ -93,6 +94,7 @@ function registerIpc({ mainWindow, workspace, settings, secrets, connectivity, u
     if (result.canceled || result.filePaths.length === 0) return { canceled: true };
     await activateWorkspace();
     const root = workspace.setRoot(result.filePaths[0]);
+    workArea?.activateWorkspace();
     await settings.addRecentWorkspace(root);
     await automation.setWorkspace(root);
     await materializePersona(root);
@@ -111,6 +113,7 @@ function registerIpc({ mainWindow, workspace, settings, secrets, connectivity, u
     const pick = await selectWorkspaceCandidate({ recents, home: os.homedir() });
     if (!pick.root) return { root: null, restored: false, reason: pick.reason };
     const root = workspace.setRoot(pick.root);
+    workArea?.activateWorkspace();
     await automation.setWorkspace(root);
     await materializePersona(root);
     return { root, restored: true };
@@ -119,6 +122,7 @@ function registerIpc({ mainWindow, workspace, settings, secrets, connectivity, u
   ipcMain.handle('workspace.setRoot', async (_event, root) => {
     await activateWorkspace();
     const resolved = workspace.setRoot(root);
+    workArea?.activateWorkspace();
     await settings.addRecentWorkspace(resolved);
     await automation.setWorkspace(resolved);
     await materializePersona(resolved);
@@ -134,6 +138,7 @@ function registerIpc({ mainWindow, workspace, settings, secrets, connectivity, u
    * the renderer picks the fresh bridge_ready/session up asynchronously.
    */
   async function activateWorkspace() {
+    workArea?.clear();
     await automation.disposeAll();
     await agentManager.switchWorkspace();
     await backgroundBrowser?.disposeAll();
@@ -579,6 +584,7 @@ function registerIpc({ mainWindow, workspace, settings, secrets, connectivity, u
   ipcMain.handle('settings.set', async (_event, next) => {
     const previous = await settings.get();
     const merged = await settings.set(next);
+    mainWindow.emit('appearance-preferences', merged.preferences);
     // The approval mode is baked into the CLI child at spawn time; switching
     // it mid-session must invalidate the live bridge so the next prompt
     // re-starts with the new mode (otherwise "变更前确认" silently stays auto).
@@ -601,6 +607,33 @@ function registerIpc({ mainWindow, workspace, settings, secrets, connectivity, u
     }
     return merged;
   });
+  ipcMain.handle('settingsIntegrations.connections.list', async () => await settingsIntegrations.listConnections());
+  ipcMain.handle('settingsIntegrations.connections.add', async (_event, input) => await settingsIntegrations.addConnection(input));
+  ipcMain.handle('settingsIntegrations.connections.remove', async (_event, id) => await settingsIntegrations.removeConnection(id));
+  ipcMain.handle('settingsIntegrations.connections.test', async (_event, id) => await settingsIntegrations.testConnection(id));
+  ipcMain.handle('settingsIntegrations.environments.pick', async () => {
+    const result = await dialog.showOpenDialog(mainWindow, {
+      title: '添加项目环境',
+      properties: ['openDirectory'],
+      defaultPath: workspace.getRoot() || os.homedir(),
+    });
+    if (result.canceled || result.filePaths.length === 0) return { canceled: true };
+    return { canceled: false, path: result.filePaths[0] };
+  });
+  ipcMain.handle('settingsIntegrations.environments.list', async () => await settingsIntegrations.listEnvironments());
+  ipcMain.handle('settingsIntegrations.environments.add', async (_event, projectPath) => await settingsIntegrations.addEnvironment(projectPath));
+  ipcMain.handle('settingsIntegrations.environments.refresh', async (_event, id) => await settingsIntegrations.refreshEnvironment(id));
+  ipcMain.handle('settingsIntegrations.environments.open', async (_event, id) => {
+    const listed = await settingsIntegrations.listEnvironments();
+    const entry = listed.entries.find((item) => item.id === id);
+    if (!entry || entry.exists === false) throw new Error('项目目录不可用');
+    await settingsIntegrations.markEnvironmentOpened(id);
+    return { root: workspace.setRoot(entry.path) };
+  });
+  ipcMain.handle('settingsIntegrations.environments.remove', async (_event, id) => await settingsIntegrations.removeEnvironment(id));
+  ipcMain.handle('hooks.get', async () => await hooks.get());
+  ipcMain.handle('hooks.set', async (_event, input) => await hooks.set(input));
+  ipcMain.handle('hooks.validate', async (_event, input) => hooks.validate(input));
   ipcMain.handle('secrets.setApiKey', async (_event, providerId, apiKey) => await secrets.setApiKey(providerId, apiKey));
   ipcMain.handle('secrets.hasApiKey', async (_event, providerId) => await secrets.hasApiKey(providerId));
   // Connectivity test: resolve the provider config and its stored key on the
@@ -948,7 +981,13 @@ Edited code:`;
         cwd = root;
       }
     }
-    return terminalManager.create({ ...(options || {}), cwd });
+    let remoteConnection;
+    if (options && typeof options.connectionId === 'string' && options.connectionId.trim()) {
+      const connections = await settingsIntegrations.connections.list();
+      remoteConnection = connections.find((item) => item.id === options.connectionId);
+      if (!remoteConnection) throw new Error('SSH 连接不存在或已被删除');
+    }
+    return terminalManager.create({ cwd, remoteConnection });
   });
   ipcMain.handle('terminal.write', async (_event, id, data) => terminalManager.write(id, data));
   ipcMain.handle('terminal.resize', async (_event, id, cols, rows) => terminalManager.resize(id, cols, rows));
@@ -968,6 +1007,50 @@ Edited code:`;
   });
 
   // ── Preview IPC ─────────────────────────────────────────────────────────────
+  const sidebarFiles = workArea?.files ?? createSidebarFileService({
+    workspaceRoot: () => workspace.getRoot(),
+    previewService,
+    showOpenDialog: (options) => dialog.showOpenDialog(mainWindow, options),
+    openPath: (target) => shell.openPath(target),
+    openExternal: (target) => shell.openExternal(target),
+  });
+  ipcMain.handle('preview.watchBrowser', async (_event, request) => {
+    try {
+      if (!workArea) throw new Error('结果栏不可用');
+      await workArea.watch(request, frame => { if (!mainWindow.isDestroyed()) mainWindow.webContents.send('preview.liveFrame', frame); });
+      return { ok: true };
+    } catch (error) { return { ok: false, error: error.message }; }
+  });
+  ipcMain.handle('preview.unwatchBrowser', (_event, requestId) => { workArea?.unwatch(requestId); return { ok: true }; });
+  ipcMain.handle('preview.restorePresentation', async (_event, sessionId) => workArea ? await workArea.restore(sessionId) : { ok: false });
+  ipcMain.handle('preview.showPane', async (_event, id, url, allowedPort) => {
+    try {
+      if (!previewService) throw new Error('内嵌视图不可用');
+      await previewService.showPane(id, url, allowedPort ?? null);
+      return { ok: true };
+    } catch (error) { return { ok: false, error: error.message }; }
+  });
+  ipcMain.handle('preview.setPaneBounds', (_event, id, bounds) => { previewService?.setPaneBounds(id, bounds); return { ok: true }; });
+  ipcMain.handle('preview.hidePane', (_event, id) => { previewService?.hidePane(id); return { ok: true }; });
+  ipcMain.handle('preview.closePane', (_event, id) => { previewService?.closePane(id); return { ok: true }; });
+  ipcMain.handle('preview.stopPane', async (_event, id) => {
+    try { if (!previewService) throw new Error('内嵌视图不可用'); await previewService.stopPane(id); return { ok: true }; }
+    catch (error) { return { ok: false, error: error.message }; }
+  });
+  ipcMain.handle('preview.backPane', (_event, id) => { previewService?.backPane(id); return { ok: true }; });
+  ipcMain.handle('preview.forwardPane', (_event, id) => { previewService?.forwardPane(id); return { ok: true }; });
+  ipcMain.handle('preview.reloadPane', async (_event, id) => {
+    try { await previewService?.reloadPane(id); return { ok: true }; }
+    catch (error) { return { ok: false, error: error.message }; }
+  });
+  ipcMain.handle('preview.annotationPane', async (_event, id, action) => {
+    try { return await previewService?.annotationPane(id, action) ?? { ok: false, error: '内嵌视图不可用' }; }
+    catch (error) { return { ok: false, error: error instanceof Error ? error.message : String(error) }; }
+  });
+  ipcMain.handle('preview.annotationStatePane', async (_event, id) => {
+    try { return await previewService?.annotationStatePane(id) ?? { ok: true, active: false, latest: null, updatedAt: 0 }; }
+    catch (error) { return { ok: false, error: error instanceof Error ? error.message : String(error) }; }
+  });
   ipcMain.handle('preview.describe', async (_event, relativePath) => {
     const root = workspace.getRoot();
     const { path: abs } = await resolveWorkspacePath(relativePath, root);
@@ -1056,9 +1139,14 @@ Edited code:`;
     return { ok: true };
   });
 
-  ipcMain.handle('preview.show', (_event, url, allowedPort) => {
-    if (previewService) previewService.loadUrl(url, allowedPort ?? null);
-    return { ok: true };
+  ipcMain.handle('preview.show', async (_event, url, allowedPort) => {
+    try {
+      if (!previewService) throw new Error('内嵌视图不可用');
+      await previewService.loadUrlAsync(url, allowedPort ?? null);
+      return { ok: true };
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : String(error) };
+    }
   });
 
   ipcMain.handle('preview.hide', () => {
@@ -1069,14 +1157,33 @@ Edited code:`;
   ipcMain.handle('preview.back',    () => { previewService?.back();    return { ok: true }; });
   ipcMain.handle('preview.forward', () => { previewService?.forward(); return { ok: true }; });
   ipcMain.handle('preview.reload',  () => { previewService?.reload();  return { ok: true }; });
+  ipcMain.handle('preview.annotation', async (_event, action) => {
+    try { return await previewService?.annotation(action) ?? { ok: false, error: '内嵌视图不可用' }; }
+    catch (error) { return { ok: false, error: error instanceof Error ? error.message : String(error) }; }
+  });
+  ipcMain.handle('preview.annotationState', async () => {
+    try { return await previewService?.annotation('state') ?? { ok: true, active: false, latest: null, updatedAt: 0 }; }
+    catch (error) { return { ok: false, error: error instanceof Error ? error.message : String(error) }; }
+  });
   ipcMain.handle('preview.canNavigate', () => ({
     canGoBack:    previewService?.canGoBack()    ?? false,
     canGoForward: previewService?.canGoForward() ?? false,
   }));
 
-  ipcMain.handle('preview.openExternal', (_event, url) => {
-    previewService?.openExternal(url);
-    return { ok: true };
+  ipcMain.handle('preview.openExternal', async (_event, url) => {
+    try { return await sidebarFiles.open(url); }
+    catch (error) { return { ok: false, error: describePathError(error) }; }
+  });
+
+  ipcMain.handle('preview.pick', async (_event, category) => {
+    try {
+      const result = await sidebarFiles.pick(category);
+      if (result.canceled) return { ok: false, canceled: true, files: [] };
+      if (result.error) return { ok: false, error: result.error, files: [] };
+      return { ok: true, files: result.files ?? [] };
+    } catch (error) {
+      return { ok: false, error: describePathError(error), files: [] };
+    }
   });
 
   // Office documents (docx/xlsx/pptx) for the preview panes. The token check,
@@ -1087,6 +1194,7 @@ Edited code:`;
   const documentPreview = createDocumentPreviewService({
     validateToken: (token, expectation) => previewService?.validateToken?.(token, expectation) === true,
     workspaceRoot: () => workspace.getRoot(),
+    selectedEntry: (token, relativePath) => sidebarFiles.selectedEntry(token, relativePath),
     assertInsideRoot,
     resolveAbsolutePath: async (relativePath) => {
       try {
@@ -1267,6 +1375,25 @@ Edited code:`;
     const { status } = require('./plugin-registry.cjs');
     return status(workspace.getRoot());
   });
+  ipcMain.handle('plugins.workspace', async () => {
+    const root = workspace.getRoot();
+    if (!root) return [];
+    try {
+      const manifest = JSON.parse(await fs.readFile(path.join(root, '.aicode', 'plugins.json'), 'utf8'));
+      return Array.isArray(manifest?.tools)
+        ? manifest.tools
+          .filter((tool) => tool && typeof tool.name === 'string' && /^plugin_[a-z0-9_]+$/i.test(tool.name))
+          .map((tool) => ({
+            name: tool.name,
+            description: typeof tool.description === 'string' ? tool.description : '',
+            risk: tool.risk === 'write' || tool.risk === 'shell' ? tool.risk : 'shell',
+          }))
+        : [];
+    } catch (error) {
+      if (error?.code === 'ENOENT') return [];
+      throw error;
+    }
+  });
 
   // ── File save history timeline (iteration 7) ─────────────────────────────
   ipcMain.handle('history.list', async (_event, relativePath) => {
@@ -1434,6 +1561,7 @@ Edited code:`;
   // commits anything — it only creates .git.
   ipcMain.handle('git.init',          async (_e, options) => git.initRepo(workspace.getRoot(), options || {}));
   ipcMain.handle('git.branches',      async () => git.getBranches(workspace.getRoot()));
+  ipcMain.handle('git.worktrees',     async () => git.getWorktrees(workspace.getRoot()));
   ipcMain.handle('git.log',           async (_e, n) => git.getLog(workspace.getRoot(), n));
   // Commit DAG with parents, for the graph view (git log --graph is ASCII).
   ipcMain.handle('git.graph',         async (_e, n) => git.getGraph(workspace.getRoot(), n));
@@ -1457,7 +1585,15 @@ Edited code:`;
   ipcMain.handle('git.createBranch',  async (_e, name) => git.createBranch(workspace.getRoot(), name));
   ipcMain.handle('git.deleteBranch',  async (_e, name, force) => git.deleteBranch(workspace.getRoot(), name, force));
   ipcMain.handle('git.createPr',      async (_e, opts) => git.createPr(workspace.getRoot(), opts || {}));
+  ipcMain.handle('git.mergePr',       async (_e, target, method) => git.mergePr(workspace.getRoot(), target, method));
   ipcMain.handle('git.prReadiness',   async () => git.prReadiness(workspace.getRoot()));
+
+  // ── Managed worktrees IPC ────────────────────────────────────────────────
+  ipcMain.handle('worktrees.list',    async () => worktrees.list());
+  ipcMain.handle('worktrees.create',  async (_event, input) => worktrees.create(input));
+  ipcMain.handle('worktrees.archive', async (_event, id) => worktrees.archive(id));
+  ipcMain.handle('worktrees.restore', async (_event, id) => worktrees.restore(id));
+  ipcMain.handle('worktrees.reveal',  async (_event, id) => worktrees.reveal(id));
 }
 
 module.exports = { registerIpc };

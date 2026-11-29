@@ -1,4 +1,7 @@
-import type { AgentEvent, AppState, ChatItem, ContextStats, DesktopSettings, GuardConfirmation, PendingDiff, PreviewLayout, PreviewTab, QueuedMessage, ReviewFinding, SupervisorSnapshot, ToolChatItem, TreeNode, TurnFileChange, WorkLogEntry, TaskBoard } from '../types';
+import type { AgentEvent, AppState, ChatItem, ContextStats, DesktopSettings, GuardConfirmation, PendingDiff, PreviewLayout, PreviewTab, QueuedMessage, ReviewFinding, SessionRuntimeSnapshot, SupervisorSnapshot, ToolChatItem, TreeNode, TurnFileChange, WorkLogEntry, TaskBoard } from '../types';
+import { isHiddenAgentError, isRuntimeDiagnostic, isTransientModelFollowupFailure, stripRuntimeDiagnostics } from './runtimeDiagnostics';
+import { elapsedTurnMs } from './workProgress';
+import { inferWorkStage } from './workStage';
 
 export type AppAction =
   | { type: 'settings/loaded'; settings: DesktopSettings }
@@ -9,10 +12,10 @@ export type AppAction =
   | { type: 'chat/clear' }
   | { type: 'agent/bind'; sessionId: string }
   | { type: 'guard/decided'; requestId: string; sessionId: string }
-  | { type: 'chat/load'; sessionId: string; chat: ChatItem[] }
+  | { type: 'chat/load'; sessionId: string; chat: ChatItem[]; contextStats?: ContextStats | null }
   | { type: 'agent/status'; status: AppState['agentStatus'] }
   | { type: 'agent/event'; event: AgentEvent }
-  | { type: 'approval/decided'; requestId: string; decision: 'allow_once' | 'allow_session' | 'deny' }
+  | { type: 'approval/decided'; requestId: string; sessionId?: string; decision: 'allow_once' | 'allow_session' | 'deny' }
   // Message queue: submissions made while the agent was busy.
   | { type: 'queue/add'; message: QueuedMessage }
   | { type: 'queue/restore'; messages: QueuedMessage[] }
@@ -32,6 +35,8 @@ export type AppAction =
   | { type: 'context/compaction'; tier: 'passthrough' | 'soft' | 'hard'; budgetChars: number; usedChars: number; messagesDropped: number; summaryGenerated: boolean }
   // Preview sidebar actions
   | { type: 'preview/open'; tab: PreviewTab }
+  | { type: 'preview/present'; tab: PreviewTab; reveal?: boolean }
+  | { type: 'preview/browserClosed'; sessionId: string; browserId: string }
   | { type: 'preview/activate'; id: string }
   | { type: 'preview/close'; id: string }
   | { type: 'preview/update'; id: string; patch: Partial<PreviewTab> }
@@ -51,9 +56,26 @@ export type AppAction =
   | { type: 'browser/toggle' }
   | { type: 'browser/setWidth'; width: number }
   | { type: 'browser/open'; url?: string }
+  | { type: 'sidebar/setWidth'; width: number }
   | { type: 'work/toggle' };
 
 const DEFAULT_PREVIEW_WIDTH = 420;
+export const DEFAULT_SIDEBAR_WIDTH = 232;
+export const MIN_SIDEBAR_WIDTH = 200;
+export const MAX_SIDEBAR_WIDTH = 480;
+export const MAX_COMPLETED_SESSION_SNAPSHOTS = 20;
+
+export function clampSidebarWidth(value: unknown): number {
+  const parsed = typeof value === 'number' ? value : Number(value);
+  if (!Number.isFinite(parsed)) return DEFAULT_SIDEBAR_WIDTH;
+  return Math.round(Math.max(MIN_SIDEBAR_WIDTH, Math.min(MAX_SIDEBAR_WIDTH, parsed)));
+}
+
+function previewForSession(preview: AppState['preview'], sessionId: string | null): AppState['preview'] {
+  const tabs = preview.tabs.filter(tab => !tab.sessionId || tab.sessionId === sessionId);
+  const activeTabId = tabs.some(tab => tab.id === preview.activeTabId) ? preview.activeTabId : tabs.at(-1)?.id ?? null;
+  return { ...preview, tabs, activeTabId, open: preview.open && tabs.length > 0 };
+}
 
 export const initialState: AppState = {
   workspaceRoot: '',
@@ -68,6 +90,7 @@ export const initialState: AppState = {
   taskSummary: null,
   contextCompaction: null,
   preview: { open: false, width: DEFAULT_PREVIEW_WIDTH, tabs: [], activeTabId: null, layout: 'single' },
+  sidebarWidth: DEFAULT_SIDEBAR_WIDTH,
   pendingDiffs: [],
   sideChatOpen: false,
   sideChatWidth: 400,
@@ -76,6 +99,7 @@ export const initialState: AppState = {
   workLog: [],
   workPanelOpen: false,
   workPhase: 'idle',
+  activeWorkStage: null,
   taskBoard: null,
   taskExecutionMode: 'plan',
   supervisor: null,
@@ -85,12 +109,94 @@ export const initialState: AppState = {
   queuePausedSessions: [],
   readySessions: [],
   guardRequests: [],
+  sessionSnapshots: {},
 };
 
+const sessionSnapshotKeys = [
+  'chat', 'agentStatus', 'contextStats', 'taskSummary', 'contextCompaction',
+  'pendingDiffs', 'workLog', 'workPhase', 'activeWorkStage', 'taskBoard', 'supervisor',
+] as const satisfies ReadonlyArray<keyof SessionRuntimeSnapshot>;
+
+function sessionSnapshot(state: AppState): SessionRuntimeSnapshot {
+  const { chat, agentStatus, contextStats, taskSummary, contextCompaction, pendingDiffs, workLog, workPhase, activeWorkStage, taskBoard, supervisor } = state;
+  return { chat, agentStatus, contextStats, taskSummary, contextCompaction, pendingDiffs, workLog, workPhase, activeWorkStage, taskBoard, supervisor };
+}
+
+function cacheSession(state: AppState, sessionId: string | null, runtime: AppState = state): AppState {
+  if (!sessionId) return state;
+  const previous = state.sessionSnapshots[sessionId];
+  if (previous && sessionSnapshotKeys.every(key => previous[key] === runtime[key])) return state;
+  // Insertion order is recency. Live or waiting sessions must never be evicted.
+  const { [sessionId]: _previous, ...older } = state.sessionSnapshots;
+  const sessionSnapshots = { ...older, [sessionId]: sessionSnapshot(runtime) };
+  if (runtime.agentStatus === 'running' || runtime.agentStatus === 'starting') return { ...state, sessionSnapshots };
+  const completed = Object.keys(sessionSnapshots).filter(id => {
+    const snapshot = sessionSnapshots[id];
+    return snapshot.agentStatus !== 'starting' && snapshot.agentStatus !== 'running' && !state.runningSessions.includes(id)
+      && !snapshot.chat.some(item => item.kind === 'turn' && item.endedAt === undefined || item.kind === 'approval' && !item.decided)
+      && !state.guardRequests.some(request => request.sessionId === id);
+  });
+  let excess = completed.length - MAX_COMPLETED_SESSION_SNAPSHOTS;
+  for (const id of completed) {
+    if (excess <= 0) break;
+    if (id !== state.activeSessionId) { delete sessionSnapshots[id]; excess -= 1; }
+  }
+  return { ...state, sessionSnapshots };
+}
+
+function approvalSession(state: AppState, action: Extract<AppAction, { type: 'approval/decided' }>): string | null {
+  if (action.sessionId) return action.sessionId;
+  const matches = (chat: ChatItem[]) => chat.some(item => item.kind === 'approval' && item.requestId === action.requestId && !item.decided);
+  if (matches(state.chat)) return state.activeSessionId;
+  const owners = Object.entries(state.sessionSnapshots).filter(([, snapshot]) => matches(snapshot.chat));
+  return owners.length === 1 ? owners[0][0] : state.activeSessionId;
+}
+
+/** All conversations use reduceAppAction; only its session view is exchanged. */
 export function appReducer(state: AppState, action: AppAction): AppState {
+  if (action.type === 'workspace/opened') return reduceAppAction(state, action);
+  const event = action.type === 'agent/event' ? action.event : null;
+  const eventSession = typeof event?.sessionId === 'string' && event.sessionId ? event.sessionId : null;
+  if (typeof event?.workspaceRoot === 'string') {
+    const normalize = (root: string) => root.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+    if (normalize(event.workspaceRoot) !== normalize(state.workspaceRoot)) return state;
+  }
+  const target = action.type === 'approval/decided' ? approvalSession(state, action)
+    : action.type === 'guard/decided' || action.type === 'chat/user' ? action.sessionId ?? null : eventSession;
+  const hidden = target && (event
+    ? event.background === true ? target !== state.activeSessionId : !belongsToVisibleChat(state, event, target)
+    : target !== state.activeSessionId);
+  if (hidden) {
+    const snapshot = state.sessionSnapshots[target] ?? sessionSnapshot(initialState);
+    const scoped = { ...state, ...snapshot, activeSessionId: target };
+    const scopedAction = action.type === 'agent/event' && event?.background === true
+      ? { ...action, event: { ...event, background: false } }
+      : action;
+    const reduced = reduceAppAction(scoped, scopedAction);
+    if (reduced === scoped) return state;
+    const restored = { ...reduced, ...sessionSnapshot(state), activeSessionId: state.activeSessionId };
+    return cacheSession(restored, target, reduced);
+  }
+  if (event?.background === true) return state;
+  if (eventSession && event?.background !== true && state.activeSessionId === null) {
+    state = { ...state, activeSessionId: eventSession };
+  }
+  if (action.type === 'chat/load' || action.type === 'chat/clear') state = cacheSession(state, state.activeSessionId);
+  const cached = action.type === 'chat/load' ? state.sessionSnapshots[action.sessionId] : undefined;
+  const next = action.type === 'chat/load' && cached
+    ? { ...state, ...cached, activeSessionId: action.sessionId, preview: previewForSession(state.preview, action.sessionId) }
+    : reduceAppAction(state, action);
+  return next === state ? state : cacheSession(next, next.activeSessionId);
+}
+
+function reduceAppAction(state: AppState, action: AppAction): AppState {
   switch (action.type) {
     case 'settings/loaded':
-      return { ...state, settings: action.settings };
+      return {
+        ...state,
+        settings: action.settings,
+        sidebarWidth: clampSidebarWidth(action.settings.preferences?.sidebarWidth ?? state.sidebarWidth),
+      };
     case 'workspace/opened':
       return {
         ...initialState,
@@ -98,6 +204,7 @@ export function appReducer(state: AppState, action: AppAction): AppState {
         activeView: state.activeView,
         workspaceRoot: action.root,
         preview: { ...initialState.preview, width: state.preview.width },
+        sidebarWidth: state.sidebarWidth,
         sideChatWidth: state.sideChatWidth,
         browserWidth: state.browserWidth,
       };
@@ -115,9 +222,20 @@ export function appReducer(state: AppState, action: AppAction): AppState {
         taskSummary: { title: extractTaskTitle(action.text), expanded: false }
       };
     case 'chat/clear':
-      return { ...state, chat: [], activeSessionId: null, agentStatus: 'offline', contextStats: null, taskSummary: null, pendingDiffs: [], contextCompaction: null, taskBoard: null, supervisor: null, workLog: [], workPhase: 'idle' };
+      // A fresh conversation must never inherit a result surface from the
+      // conversation that was just left. The old session is restored lazily
+      // when it is selected again, so keeping any preview tab here can mix two
+      // sessions while a late presentation event is still in flight.
+      return { ...state, preview: { ...state.preview, tabs: [], activeTabId: null, open: false }, chat: [], activeSessionId: null, agentStatus: 'offline', contextStats: null, taskSummary: null, pendingDiffs: [], contextCompaction: null, taskBoard: null, supervisor: null, workLog: [], workPhase: 'idle', activeWorkStage: null };
     case 'chat/load':
-      return { ...state, chat: action.chat, activeSessionId: action.sessionId, agentStatus: 'offline', contextStats: null, taskSummary: null, pendingDiffs: [], contextCompaction: null, taskBoard: null, supervisor: null, workLog: [], workPhase: 'idle' };
+      return { ...state, preview: previewForSession(state.preview, action.sessionId), chat: action.chat.flatMap<ChatItem>(item => {
+        if (item.kind === 'error') {
+          if (isTransientModelFollowupFailure(item.text)) return [];
+          const text = stripRuntimeDiagnostics(item.text).trim();
+          return text ? [{ ...item, text }] : [];
+        }
+        return item.kind === 'assistant' && isRuntimeDiagnostic(item.text) ? [] : [item];
+      }), activeSessionId: action.sessionId, agentStatus: 'offline', contextStats: action.contextStats ?? null, taskSummary: null, pendingDiffs: [], contextCompaction: null, taskBoard: null, supervisor: null, workLog: [], workPhase: 'idle', activeWorkStage: null };
     case 'agent/bind':
       return {
         ...state,
@@ -131,9 +249,9 @@ export function appReducer(state: AppState, action: AppAction): AppState {
       // Only the answered prompt is retired. The CLI keeps one guard channel
       // per child and may already have a second prompt queued behind it; the
       // modal then shows that one, which is still waiting for an answer.
-      return { ...state, guardRequests: state.guardRequests.filter((request) => request.requestId !== action.requestId || request.sessionId !== action.sessionId) };
+      return resolveGuard(state, action.requestId, action.sessionId);
     case 'agent/status':
-      return { ...state, agentStatus: action.status };
+      return { ...state, agentStatus: action.status, ...(action.status === 'offline' ? { activeWorkStage: null } : {}) };
     case 'agent/event':
       return reduceAgentEvent(state, action.event);
     case 'turn/undo-state':
@@ -148,18 +266,7 @@ export function appReducer(state: AppState, action: AppAction): AppState {
         ),
       };
     case 'approval/decided':
-      // Mark the approval card and its matching diff as decided together.
-      return {
-        ...state,
-        chat: state.chat.map((item) =>
-          item.kind === 'approval' && item.requestId === action.requestId
-            ? { ...item, decided: action.decision, diff: item.diff ? { ...item.diff, status: action.decision === 'deny' ? 'rejected' : 'accepted' } : undefined }
-            : item,
-        ),
-        pendingDiffs: state.pendingDiffs.map((diff) => diff.id === action.requestId
-          ? { ...diff, status: action.decision === 'deny' ? 'rejected' : 'accepted' }
-          : diff),
-      };
+      return decideApproval(state, action.requestId, action.decision);
     case 'queue/add':
       return { ...state, messageQueue: [...state.messageQueue, action.message] };
     case 'queue/restore': {
@@ -242,6 +349,16 @@ export function appReducer(state: AppState, action: AppAction): AppState {
         },
       };
     // ── Preview sidebar ───────────────────────────────────────────────────────
+    case 'preview/present': {
+      if (action.tab.sessionId && action.tab.sessionId !== state.activeSessionId) return state;
+      const previous = state.preview.tabs.find(tab => tab.id === action.tab.id);
+      const next = previous ? { ...previous, ...action.tab, zoom: previous.zoom, fitWidth: previous.fitWidth, revision: action.tab.kind === 'live' && previous.kind === 'live' ? previous.revision : (previous.revision ?? 0) + 1 } : action.tab;
+      const tabs = previous ? state.preview.tabs.map(tab => tab.id === next.id ? next : tab) : [...state.preview.tabs, next];
+      const reveal = action.reveal !== false;
+      return { ...state, browserOpen: reveal ? false : state.browserOpen, sideChatOpen: reveal ? false : state.sideChatOpen, preview: { ...state.preview, tabs, activeTabId: reveal ? next.id : state.preview.activeTabId, open: reveal || state.preview.open } };
+    }
+    case 'preview/browserClosed':
+      return { ...state, preview: { ...state.preview, tabs: state.preview.tabs.map(tab => tab.liveBrowser?.sessionId === action.sessionId && tab.liveBrowser?.browserId === action.browserId ? { ...tab, liveClosed: true, status: 'ready' } : tab) } };
     case 'preview/open': {
       const existing = state.preview.tabs.find((t) => t.id === action.tab.id);
       const tabs = existing
@@ -258,18 +375,26 @@ export function appReducer(state: AppState, action: AppAction): AppState {
         : state.preview.activeTabId;
       return { ...state, preview: { ...state.preview, tabs, activeTabId, open: tabs.length > 0 } };
     }
-    case 'preview/update':
-      return {
-        ...state,
-        preview: {
-          ...state.preview,
-          tabs: state.preview.tabs.map((t) => t.id === action.id ? { ...t, ...action.patch } : t),
-        },
-      };
+    case 'preview/update': {
+      let changed = false;
+      const tabs = state.preview.tabs.map(tab => {
+        if (tab.id !== action.id) return tab;
+        const keys = Object.keys(action.patch) as Array<keyof PreviewTab>;
+        if (keys.every(key => {
+          if (key === 'pageColors' && tab.pageColors && action.patch.pageColors) {
+            return tab.pageColors.top === action.patch.pageColors.top && tab.pageColors.bottom === action.patch.pageColors.bottom;
+          }
+          return Object.is(tab[key], action.patch[key]);
+        })) return tab;
+        changed = true;
+        return { ...tab, ...action.patch };
+      });
+      return changed ? { ...state, preview: { ...state.preview, tabs } } : state;
+    }
     case 'preview/toggle':
       return { ...state, preview: { ...state.preview, open: !state.preview.open } };
     case 'preview/setWidth':
-      return { ...state, preview: { ...state.preview, width: Math.max(300, Math.min(720, action.width)) } };
+      return { ...state, preview: { ...state.preview, width: Math.max(300, Math.min(1000, action.width)) } };
     case 'preview/setLayout':
       return { ...state, preview: { ...state.preview, layout: action.layout } };
     case 'preview/changed': {
@@ -315,6 +440,8 @@ export function appReducer(state: AppState, action: AppAction): AppState {
       return { ...state, browserWidth: action.width };
     case 'browser/open':
       return { ...state, browserOpen: true };
+    case 'sidebar/setWidth':
+      return { ...state, sidebarWidth: clampSidebarWidth(action.width) };
     case 'work/toggle':
       return { ...state, workPanelOpen: !state.workPanelOpen };
     
@@ -350,12 +477,16 @@ function belongsToVisibleChat(state: AppState, event: AgentEvent, eventSession: 
   if (event.background === true) return false;
   if (eventSession === null) return true;
   if (state.activeSessionId !== null) return eventSession === state.activeSessionId;
+  // A bridge_ready is the explicit handoff that a newly opened chat adopts.
+  // Check it before cached snapshots: the old session may still have a
+  // completed snapshot, but that must not block the fresh bridge announcement.
+  if (event.type === 'bridge_ready') return true;
   // No conversation on screen. A session whose bridge is up — running or just
   // idle — belongs to a chat the user left behind: its output must not appear
   // in the new, empty one. A `bridge_ready` is the announcement a chat started
   // here adopts; it is checked first because the reducer has already recorded
   // the session as ready by the time this runs.
-  if (event.type === 'bridge_ready') return true;
+  if (state.sessionSnapshots[eventSession]) return false;
   return !state.runningSessions.includes(eventSession) && !state.readySessions.includes(eventSession);
 }
 
@@ -389,7 +520,7 @@ function resetStaleSessionFacts(state: AppState, event: AgentEvent): AppState {
   const zombie = state.activeSessionId === sessionId && openTurnIndex(state) !== -1;
   if (!running && !approvals && !guards && !zombie) return state;
   const next: AppState = {
-    ...(zombie ? endTurn(state) : state),
+    ...finishTurn(state, false, true),
     runningSessions: state.runningSessions.filter((id) => id !== sessionId),
     guardRequests: state.guardRequests.filter((request) => request.sessionId !== sessionId),
   };
@@ -425,13 +556,23 @@ function reduceAgentEvent(state: AppState, event: AgentEvent): AppState {
     workLog: [...base.workLog, { ...entry, id: `work-${crypto.randomUUID()}`, ts: now }].slice(-200),
     workPhase: phase,
   });
+  const finishLatestWorkLog = (
+    base: AppState,
+    matches: (entry: WorkLogEntry) => boolean,
+    update: (entry: WorkLogEntry) => WorkLogEntry,
+  ): AppState | undefined => {
+    for (let index = base.workLog.length - 1; index >= 0; index -= 1) {
+      const entry = base.workLog[index];
+      if (!matches(entry)) continue;
+      const workLog = base.workLog.slice();
+      workLog[index] = update(entry);
+      return { ...base, workLog };
+    }
+    return undefined;
+  };
 
-  // ── Background conversations ───────────────────────────────────────────────
-  // Every bridge stamps its events with a session id. An event from a session
-  // that is not the one on screen must NOT be folded into the visible chat —
-  // that would interleave two conversations into one transcript. It still
-  // updates the cross-session facts the UI needs: which sessions are working,
-  // and which have an approval waiting.
+  // appReducer selects this session's view before reducing foreground or
+  // background events. Global request/bridge facts stay shared across views.
   const eventSession = typeof event.sessionId === 'string' && event.sessionId ? event.sessionId : null;
   if (eventSession && event.type === 'bridge_ready') {
     state = { ...state, readySessions: [...new Set([...state.readySessions, eventSession])] };
@@ -443,6 +584,7 @@ function reduceAgentEvent(state: AppState, event: AgentEvent): AppState {
     };
   }
   if (event.type === 'guard_confirmation_needed' && eventSession && typeof event.requestId === 'string') {
+    if (state.guardRequests.some(request => request.sessionId === eventSession && request.requestId === event.requestId)) return state;
     const options = Array.isArray(event.options) ? event.options.flatMap((option) => {
       if (!option || typeof option !== 'object' || typeof (option as { label?: unknown }).label !== 'string') return [];
       const entry = option as { label: string; description?: string };
@@ -455,47 +597,16 @@ function reduceAgentEvent(state: AppState, event: AgentEvent): AppState {
       question: String(event.question ?? ''),
       options,
     };
-    return {
+    const waiting = updateTurnWait({
       ...state,
-      guardRequests: [...state.guardRequests.filter((item) => item.requestId !== request.requestId || item.sessionId !== eventSession), request],
-    };
+      guardRequests: [...state.guardRequests, request],
+    }, 'input', request.requestId, true);
+    return addLog({ type: 'info', phase: 'running', title: '等待输入', detail: request.question, data: { requestId: request.requestId, waitKind: 'input' } }, state.workPhase, waiting);
   }
   if (event.type === 'guard_confirmation_resolved' && typeof event.requestId === 'string') {
     if (!eventSession) return state;
-    return { ...state, guardRequests: state.guardRequests.filter((request) => request.requestId !== event.requestId || request.sessionId !== eventSession) };
+    return resolveGuard(state, event.requestId, eventSession);
   }
-  if (eventSession && !belongsToVisibleChat(state, event, eventSession)) {
-    const running = new Set(state.runningSessions);
-    // `turn_start` always adds: the CLI clears its busy flag synchronously
-    // before the new turn begins, so a fresh start is genuine news even when
-    // the previous `turn_done` has not been reduced yet (state.ts then treats
-    // the new start as a continuation — see sessionHasOpenTurn). `turn_done`
-    // only removes, and the turn_done branch below is the last word.
-    if (event.type === 'turn_start') {
-      running.add(eventSession);
-    } else if (event.type === 'turn_done' || event.type === 'agent_offline') {
-      running.delete(eventSession);
-    }
-
-    let approvals = state.sessionApprovals;
-    if (event.type === 'approval_needed') {
-      approvals = { ...approvals, [eventSession]: (approvals[eventSession] ?? 0) + 1 };
-    } else if (event.type === 'approval_resolved' || event.type === 'turn_done' || event.type === 'agent_offline') {
-      // A finished or offline session cannot still be waiting on an answer.
-      if (approvals[eventSession]) {
-        const { [eventSession]: _cleared, ...rest } = approvals;
-        approvals = rest;
-      }
-    }
-
-    if (running.size === state.runningSessions.length
-      && [...running].every((id) => state.runningSessions.includes(id))
-      && approvals === state.sessionApprovals) {
-      return state;
-    }
-    return { ...state, runningSessions: [...running], sessionApprovals: approvals };
-  }
-
   if (event.type === 'task_board_updated') {
     const board = event as unknown as TaskBoard;
     // The bridge sends the board id as both `id` and `boardId`. Reading only one
@@ -507,7 +618,14 @@ function reduceAgentEvent(state: AppState, event: AgentEvent): AppState {
     const startedAt = boardId && state.taskBoard && state.taskBoard.id === boardId && state.taskBoard.startedAt
       ? state.taskBoard.startedAt
       : now;
-    const taskBoard = { ...board, id: boardId, startedAt };
+    const malformedTasks = !Array.isArray(board.tasks);
+    const taskBoard = {
+      ...board,
+      id: boardId,
+      tasks: malformedTasks ? [] : board.tasks,
+      ...(malformedTasks && typeof board.error !== 'string' ? { error: '任务列表格式无效，无法读取依赖关系。' } : {}),
+      startedAt,
+    };
     const detail = board.runtimeMode === 'paused' ? '任务已暂停，可从当前任务继续执行' : String(event.title ?? '');
     return { ...addLog({ type: 'task', phase: 'info', title: board.runtimeMode === 'paused' ? '任务已暂停' : '任务计划已更新', detail, data: event.tasks }, state.workPhase), taskBoard };
   }
@@ -524,6 +642,7 @@ function reduceAgentEvent(state: AppState, event: AgentEvent): AppState {
     return {
       ...addLog({ type: 'info', phase: 'info', title: '智能体已连接', detail: `${String(event.provider ?? '')} / ${String(event.model ?? '')}` }, 'idle'),
       agentStatus: 'ready',
+      activeWorkStage: null,
       // A ready bridge is the one this chat has been waiting for: adopt its
       // session so events that follow are attributed to the visible chat even
       // if `agent/bind` has not landed yet. Only reachable for a session the
@@ -531,13 +650,21 @@ function reduceAgentEvent(state: AppState, event: AgentEvent): AppState {
       ...(sessionId ? { activeSessionId: state.activeSessionId ?? sessionId, readySessions: [...new Set([...state.readySessions, sessionId])] } : {}),
     };
   }
-  if (event.type === 'model_start') return addLog({ type: 'model', phase: 'running', title: '思考中', detail: '模型正在分析当前任务' }, 'thinking');
-  if (event.type === 'model_end') return addLog({ type: 'model', phase: 'done', title: '思考完成', detail: '模型已返回下一步行动' }, state.workPhase);
+  if (event.type === 'model_start') return addLog({ type: 'model', phase: 'running', title: '思考中', detail: '模型正在分析当前任务' }, 'thinking', { ...state, activeWorkStage: null });
+  if (event.type === 'model_end') {
+    const finished = finishLatestWorkLog(state, entry => entry.type === 'model' && entry.phase === 'running', entry => ({
+      ...entry,
+      phase: 'done',
+      title: '思考中',
+      detail: '模型已返回下一步行动',
+    }));
+    return finished ?? addLog({ type: 'model', phase: 'done', title: '思考中', detail: '模型已返回下一步行动' }, state.workPhase);
+  }
   if (event.type === 'thinking_start') {
     // Surface thinking in the conversation stream itself (not just WorkDetails):
     // a running `think` step inside the open turn, expandable like tool steps.
     const withStep = addTurnStep(state, { id: `think-${crypto.randomUUID()}`, kind: 'tool', status: 'running', tool: 'think', startedAt: Date.now() });
-    return addLog({ type: 'thinking', phase: 'running', title: '思考过程', detail: String(event.text || '') }, 'thinking', withStep);
+    return addLog({ type: 'thinking', phase: 'running', title: '思考过程', detail: String(event.text || '') }, 'thinking', { ...withStep, activeWorkStage: null });
   }
   if (event.type === 'thinking_delta') {
     const stepped = appendThinkingText(state, String(event.text || ''));
@@ -550,7 +677,43 @@ function reduceAgentEvent(state: AppState, event: AgentEvent): AppState {
     const previous = [...stepped.workLog].reverse().find((entry) => entry.type === 'thinking' && entry.phase === 'running');
     return previous ? { ...stepped, workLog: stepped.workLog.map((entry) => entry.id === previous.id ? { ...entry, phase: 'done', durationMs: typeof event.durationMs === 'number' ? event.durationMs : entry.durationMs } : entry) } : stepped;
   }
-  if (event.type === 'info') return addLog({ type: 'info', phase: 'info', title: '过程提示', detail: String(event.content ?? event.message ?? '') }, state.workPhase);
+  if (event.type === 'info') {
+    const message = String(event.content ?? event.message ?? '').trim();
+    return addLog({ type: 'info', phase: 'info', title: message || '过程提示' }, state.workPhase);
+  }
+  if (event.type === 'bridge_warning') {
+    // Bridge diagnostics belong in the native log. Showing them in 工作详情
+    // makes harmless runtime noise look like a task failure and was the source
+    // of the repeated red/diagnostic rows reported from the desktop UI.
+    return state;
+  }
+  if (event.type === 'subagent_started' || event.type === 'subagent_done') {
+    const id = String(event.id ?? 'subagent');
+    const label = String(event.expert ?? event.goal ?? id).trim() || id;
+    const done = event.type === 'subagent_done';
+    const ok = event.ok !== false;
+    if (!done) {
+      return addLog({
+        type: 'info',
+        phase: 'running',
+        title: `${label}开始工作`,
+        detail: typeof event.goal === 'string' ? event.goal : undefined,
+        data: { subagentId: id, expert: event.expert, goal: event.goal },
+      }, 'executing');
+    }
+    const finished = finishLatestWorkLog(
+      state,
+      entry => entry.type === 'info' && entry.phase === 'running' && isRecord(entry.data) && entry.data.subagentId === id,
+      entry => ({
+        ...entry,
+        phase: ok ? 'done' : 'failed',
+        title: `${label}${ok ? '已完成' : '执行失败'}`,
+        detail: typeof event.answer === 'string' ? event.answer : entry.detail,
+        durationMs: typeof event.durationMs === 'number' ? event.durationMs : entry.durationMs,
+      }),
+    );
+    return finished ?? addLog({ type: 'info', phase: ok ? 'done' : 'failed', title: `${label}${ok ? '已完成' : '执行失败'}`, detail: typeof event.answer === 'string' ? event.answer : undefined }, state.workPhase);
+  }
   if (event.type === 'context_compaction') {
     // Codex-style divider row: "正在压缩上下文" while the summarization model
     // call runs, then it flips to "上下文已自动压缩" (auto) / "上下文已压缩"
@@ -651,7 +814,7 @@ function reduceAgentEvent(state: AppState, event: AgentEvent): AppState {
     // The CLI emits turn_start both from the bridge wrapper and from inside
     // runAgentTurn. A duplicate for an already-open turn must not wipe the
     // workLog the first one started filling.
-    const started = openTurnIndex(state) !== -1 ? startTurn(state) : { ...startTurn(state), workLog: [], workPhase: 'thinking' as const };
+    const started = openTurnIndex(state) !== -1 ? startTurn(state) : { ...startTurn(state), workLog: [], workPhase: 'thinking' as const, activeWorkStage: null };
     return markSessionRunning(started, state.activeSessionId, true);
   }
   if (event.type === 'turn_done') {
@@ -661,25 +824,29 @@ function reduceAgentEvent(state: AppState, event: AgentEvent): AppState {
     // "执行失败". Record the reason as the same kind:'error' item the bridge
     // errors use, so it stays readable after the toast is gone.
     const reason = event.status === 'error' ? String(event.reason ?? '').trim() : '';
-    const closed = endTurn(state, event.status === 'cancelled');
     if (event.status === 'cancelled') {
-      const last = closed.chat.at(-1);
+      const last = state.chat.find(item => item.kind === 'assistant' && item.id === 'assistant-live');
       const text = typeof event.cancelledReply === 'string' && event.cancelledReply ? event.cancelledReply : last?.kind === 'assistant' && last.id === 'assistant-live' ? `${last.text}\n\n（本轮已停止。）` : '本轮已停止，已完成的操作和输出仍保留。';
-      return { ...markSessionRunning(finalizeAssistant(closed, text), state.activeSessionId, false), agentStatus: state.readySessions.includes(state.activeSessionId ?? '') ? 'ready' : 'offline', workPhase: 'done' };
+      const closed = finishTurn(finalizeAssistant(state, text), true, false);
+      return { ...markSessionRunning(closed, state.activeSessionId, false), agentStatus: state.readySessions.includes(state.activeSessionId ?? '') ? 'ready' : 'offline' };
     }
+    const closed = finishTurn(state, false, event.status === 'error');
     // A failed turn must always say something. Previously an empty reason left
     // the turn to close silently, so the user saw a failure with no explanation
     // at all — worse than a vague one, because there was nothing to act on.
-    const text = reason || (event.status === 'error' ? '本轮执行失败，但 CLI 没有返回原因。' : '');
+    const hiddenReason = event.status === 'error' && isHiddenAgentError({ ...event, message: reason });
+    const text = event.suppressUserError === true || hiddenReason
+      ? ''
+      : reason || (event.status === 'error' ? '本轮执行失败，但 CLI 没有返回原因。' : '');
     const next = text
       ? appendChat(closed, { id: `turn-error-${crypto.randomUUID()}`, kind: 'error', text })
       : closed;
-    return { ...markSessionRunning(next, state.activeSessionId, false), agentStatus: 'ready', workPhase: 'done' };
+    return { ...markSessionRunning(next, state.activeSessionId, false), agentStatus: 'ready' };
   }
   if (event.type === 'agent_offline') {
     // Close any open turn that never received a turn_done (e.g. process crash).
     // Without this, subsequent tool_start events get appended to the zombie turn.
-    const closed = endTurn(state, event.expected === true);
+    const closed = finishTurn(state, event.expected === true, event.expected !== true || state.workPhase === 'failed');
     // Pending approvals belonged to the dead bridge: the CLI broker is gone, so
     // clicking them would hit "Unknown approval request". Per the desktop spec,
     // dismissed approvals are DENIED — mark their cards and diffs accordingly.
@@ -731,13 +898,145 @@ function reduceAgentEvent(state: AppState, event: AgentEvent): AppState {
   // Bug-10 fix: use crypto.randomUUID() to avoid millisecond ID collisions.
   if (event.type === 'tool_start') {
     const tool = String(event.tool || 'tool');
+    const toolCallId = toolCallIdFromEvent(event);
+    const stage = inferWorkStage(tool, event.input, event.stage);
     const detail = event.input && typeof event.input === 'object' ? JSON.stringify(event.input) : undefined;
-    const next = addTurnStep(state, { id: `tool-${crypto.randomUUID()}`, kind: 'tool', status: 'running', tool, input: event.input, startedAt: Date.now() });
-    return { ...addLog({ type: 'tool', phase: 'running', title: tool, tool, detail }, tool.includes('read') || tool.includes('search') ? 'exploring' : 'executing'), chat: next.chat };
+    const next = { ...addTurnStep(flushAssistant(state), { id: `tool-${crypto.randomUUID()}`, kind: 'tool', status: 'running', tool, stage, ...(toolCallId ? { toolCallId } : {}), input: event.input, startedAt: Date.now() }), activeWorkStage: stage };
+    return { ...addLog({ type: 'tool', phase: 'running', title: tool, stage, tool, ...(toolCallId ? { toolCallId } : {}), detail, data: { input: event.input, stage, ...(toolCallId ? { toolCallId } : {}) } }, stage === 'discover' || stage === 'research' ? 'exploring' : 'executing', next), chat: next.chat };
+  }
+  if (event.type === 'tool_update') {
+    const tool = String(event.tool || 'tool');
+    const toolCallId = toolCallIdFromEvent(event);
+    const stage = inferWorkStage(tool, event.input, event.stage);
+    const index = openTurnIndex(state);
+    let next: AppState = { ...state, activeWorkStage: stage };
+    if (index !== -1) {
+      const turn = state.chat[index];
+      if (turn.kind === 'turn') {
+        const steps = turn.steps.slice();
+        const stepIndex = findRunningToolStep(steps, tool, toolCallId);
+        if (stepIndex !== -1) {
+          steps[stepIndex] = { ...steps[stepIndex], ...(stage ? { stage } : {}), ...(event.input !== undefined ? { input: event.input } : {}) };
+          next = replaceChat(next, index, { ...turn, steps });
+        }
+      }
+    }
+    const detail = event.input && typeof event.input === 'object' ? JSON.stringify(event.input) : undefined;
+    const updated = finishLatestWorkLog(
+      next,
+      entry => entry.type === 'tool' && entry.phase === 'running' && matchesToolLog(entry, tool, toolCallId),
+      entry => ({
+        ...entry,
+        stage,
+        ...(detail ? { detail } : {}),
+         data: { ...(isRecord(entry.data) ? entry.data : {}), ...(stage ? { stage } : {}), ...(event.input !== undefined ? { input: event.input } : {}), ...(toolCallId ? { toolCallId } : {}) },
+      }),
+    );
+    return updated ?? next;
   }
   if (event.type === 'tool_result') {
-    const next = finishTurnStep(state, event);
-    return addLog({ type: 'tool', phase: event.ok === false ? 'failed' : 'done', title: String(event.tool || 'tool'), tool: String(event.tool || 'tool'), detail: String(event.output || ''), durationMs: typeof event.durationMs === 'number' ? event.durationMs : undefined, data: event.data }, next.workPhase, next);
+    const tool = String(event.tool || 'tool');
+    const toolCallId = toolCallIdFromEvent(event);
+    const stage = inferWorkStage(tool, event.input, event.stage);
+    const next = { ...finishTurnStep(state, event), activeWorkStage: stage };
+    const finished = finishLatestWorkLog(
+      next,
+      entry => entry.type === 'tool' && entry.phase === 'running' && matchesToolLog(entry, tool, toolCallId),
+      entry => ({
+        ...entry,
+        stage,
+        phase: event.ok === false ? 'failed' : 'done',
+        detail: String(event.output || ''),
+        durationMs: typeof event.durationMs === 'number' ? event.durationMs : entry.durationMs,
+        data: { ...(isRecord(entry.data) ? entry.data : {}), result: event.data },
+      }),
+    );
+    return finished ?? addLog({ type: 'tool', phase: event.ok === false ? 'failed' : 'done', title: tool, stage, tool, detail: String(event.output || ''), durationMs: typeof event.durationMs === 'number' ? event.durationMs : undefined, data: event.data }, next.workPhase, next);
+  }
+  if (event.type === 'tool_progress') {
+    const tool = String(event.tool || 'tool');
+    const toolCallId = toolCallIdFromEvent(event);
+    const stage = inferWorkStage(tool, event.input, event.stage);
+    const detail = String(event.detail ?? event.output ?? '').trim();
+    const index = openTurnIndex(state);
+    let next: AppState = { ...state, activeWorkStage: stage };
+    if (index !== -1) {
+      const turn = state.chat[index];
+      if (turn.kind === 'turn') {
+        const steps = turn.steps.slice();
+        for (let stepIndex = steps.length - 1; stepIndex >= 0; stepIndex -= 1) {
+          const step = steps[stepIndex];
+          if (step.status === 'running' && findRunningToolStep(steps, tool, toolCallId) === stepIndex) {
+            steps[stepIndex] = {
+              ...step,
+              stage,
+              ...(detail ? { output: detail } : {}),
+              ...(typeof event.elapsedMs === 'number' ? { durationMs: event.elapsedMs } : {}),
+            };
+            next = replaceChat(next, index, { ...turn, steps });
+            break;
+          }
+        }
+      }
+    }
+    const updated = finishLatestWorkLog(
+      next,
+      entry => entry.type === 'tool' && entry.phase === 'running' && matchesToolLog(entry, tool, toolCallId),
+      entry => ({
+        ...entry,
+        stage,
+        ...(detail ? { detail } : {}),
+        data: { ...(isRecord(entry.data) ? entry.data : {}), elapsedMs: event.elapsedMs },
+      }),
+    );
+    return updated ?? next;
+  }
+  if (event.type === 'tool_recovery') {
+    const tool = String(event.tool || 'tool');
+    const toolCallId = toolCallIdFromEvent(event);
+    const recoveryPhase = String(event.phase || 'failure');
+    const action = String(event.action || 'await_model');
+    const stage = inferWorkStage(tool, event.input, event.stage);
+    const previousTool = typeof event.previousTool === 'string' ? event.previousTool : undefined;
+    const nextTool = typeof event.nextTool === 'string' ? event.nextTool : undefined;
+    const reason = String(event.reason || '').trim();
+    const hint = String(event.hint || '').trim();
+    const title = recoveryPhase === 'blocked' || event.terminal === true
+      ? `恢复终止：${tool}`
+      : recoveryPhase === 'resolved'
+        ? `恢复完成：${nextTool || tool}`
+        : recoveryPhase === 'route'
+          ? action === 'retry_same'
+            ? `恢复：重试 ${tool}`
+            : `恢复：切换到 ${nextTool || tool}`
+          : `工具失败：${tool}`;
+    const detail = [
+      typeof event.attempt === 'number' ? `尝试 ${event.attempt}${typeof event.totalFailures === 'number' ? ` · 本轮失败 ${event.totalFailures} 次` : ''}` : '',
+      previousTool && nextTool && previousTool !== nextTool ? `路线：${previousTool} → ${nextTool}` : '',
+      reason,
+      hint ? `下一步：${hint}` : '',
+    ].filter(Boolean).join('\n');
+    const phase: WorkLogEntry['phase'] = recoveryPhase === 'blocked' || event.terminal === true ? 'failed' : 'info';
+    return addLog({
+      type: 'recovery',
+      phase,
+      title,
+      stage,
+      tool,
+      ...(toolCallId ? { toolCallId } : {}),
+      detail: detail || undefined,
+      data: {
+        phase: recoveryPhase,
+        action,
+        attempt: event.attempt,
+        totalFailures: event.totalFailures,
+        outcome: event.outcome,
+        previousTool,
+        nextTool,
+        transient: event.transient,
+        terminal: event.terminal === true,
+      },
+    }, state.workPhase, { ...state, activeWorkStage: stage });
   }
   if (event.type === 'approval_needed') {
     const requestId = String(event.requestId || `approval-${crypto.randomUUID()}`);
@@ -745,10 +1044,15 @@ function reduceAgentEvent(state: AppState, event: AgentEvent): AppState {
     // Sandbox interception: when the main process already answered the CLI
     // broker, the event arrives annotated with autoDecision/autoReason. The
     // card is born decided (with its cause) and never shows live buttons.
-    const autoDecision = event.autoDecision === 'allow_once' || event.autoDecision === 'deny'
+    const autoDecision = event.autoDecision === 'allow_once' || event.autoDecision === 'allow_session' || event.autoDecision === 'deny'
       ? event.autoDecision
       : undefined;
     const autoReason = typeof event.autoReason === 'string' ? event.autoReason : undefined;
+    const turnIndex = openTurnIndex(state);
+    const existing = state.chat.slice(Math.max(0, turnIndex)).find(item => item.kind === 'approval' && item.requestId === requestId);
+    if (existing?.kind === 'approval') {
+      return autoDecision && !existing.decided ? decideApproval(state, requestId, autoDecision) : state;
+    }
     const next = appendChat(state, { id: requestId, kind: 'approval', requestId, tool: String(event.tool || 'tool'), message: String(event.message || '需要审批'), input: event.input, risk: (event.risk as 'read' | 'write' | 'shell' | 'network' | undefined), decided: autoDecision, autoReason, diff: diff && typeof diff.path === 'string' ? { id: requestId, path: diff.path, originalContent: diff.originalContent, modifiedContent: diff.modifiedContent, status: 'pending' } : undefined });
     const withDiff = diff && typeof diff.path === 'string'
       ? { ...next, pendingDiffs: [...next.pendingDiffs.filter((d) => d.id !== requestId), { id: requestId, path: diff.path, originalContent: diff.originalContent, modifiedContent: diff.modifiedContent, status: 'pending' as const }] }
@@ -767,9 +1071,10 @@ function reduceAgentEvent(state: AppState, event: AgentEvent): AppState {
           ? { ...d, status: autoDecision === 'deny' ? 'rejected' as const : 'accepted' as const }
           : d),
       };
-      return addLog({ type: 'approval', phase: autoDecision === 'deny' ? 'failed' : 'done', title: '沙箱自动处理', detail: `${autoReason || ''}（${autoDecision === 'deny' ? '已拒绝' : '已允许'}）` }, 'executing', folded);
+      return syncApprovalCount(addLog({ type: 'approval', phase: autoDecision === 'deny' ? 'failed' : 'done', title: '沙箱自动处理', detail: `${autoReason || ''}（${autoDecision === 'deny' ? '已拒绝' : '已允许'}）` }, 'executing', folded));
     }
-    return { ...addLog({ type: 'approval', phase: 'running', title: '等待审批', detail: String(event.message || event.tool || '') }, 'executing'), chat: withDiff.chat, pendingDiffs: withDiff.pendingDiffs };
+    const waiting = updateTurnWait(withDiff, 'approval', requestId, true);
+    return syncApprovalCount(addLog({ type: 'approval', phase: 'running', title: '等待审批', detail: String(event.message || event.tool || ''), data: { requestId, waitKind: 'approval' } }, 'executing', waiting));
   }
   // UX-3 fix: errors from the bridge (API key missing, IPC failure, etc.) are
   // now stored as kind:'error' items so ConversationStream can style them
@@ -779,13 +1084,16 @@ function reduceAgentEvent(state: AppState, event: AgentEvent): AppState {
     // Fall back to a message that says the cause is unknown, not one that
     // pretends to be the cause. "Agent error" reads like an explanation and
     // tells the user nothing.
-    const text = String(event.message || '').trim() || '智能体报错，但没有提供原因。';
-    const next = appendChat(state, { id: `error-${crypto.randomUUID()}`, kind: 'error', text });
-    const closed = endTurn(state);
+    const raw = String(event.message || '').trim();
+    if (isHiddenAgentError(event)) return state;
+    const text = stripRuntimeDiagnostics(raw).trim();
+    if (raw && !text) return state;
+    const errorText = text || '智能体报错，但没有提供原因。';
+    const next = appendChat(state, { id: `error-${crypto.randomUUID()}`, kind: 'error', text: errorText });
     // Do NOT force agentStatus here: a mid-turn provider error leaves the turn
     // running, and a dead bridge emits agent_offline right after. Forcing
     // 'ready' used to let the UI prompt a bridge that was already gone.
-    return { ...addLog({ type: 'error', phase: 'failed', title: '执行失败', detail: text }, 'failed'), chat: [...closed.chat, ...next.chat.filter((item) => !closed.chat.some((existing) => existing.id === item.id))] };
+    return addLog({ type: 'error', phase: 'failed', title: '执行失败', detail: errorText }, openTurnIndex(state) === -1 ? 'failed' : state.workPhase, next);
   }
   return state;
 }
@@ -816,21 +1124,130 @@ function markSessionRunning(state: AppState, sessionId: string | null, running: 
   };
 }
 
+function syncApprovalCount(state: AppState): AppState {
+  const sessionId = state.activeSessionId;
+  if (!sessionId) return state;
+  const count = state.chat.filter(item => item.kind === 'approval' && !item.decided).length;
+  if ((state.sessionApprovals[sessionId] ?? 0) === count) return state;
+  const { [sessionId]: _old, ...rest } = state.sessionApprovals;
+  return { ...state, sessionApprovals: count ? { ...rest, [sessionId]: count } : rest };
+}
+
+function updateTurnWait(state: AppState, kind: 'approval' | 'input', requestId: string, waiting: boolean): AppState {
+  const index = openTurnIndex(state);
+  const turn = state.chat[index];
+  if (turn?.kind !== 'turn') return state;
+  const key = kind === 'approval' ? 'pendingApprovals' : 'pendingInputs';
+  const pending = turn[key] ?? [];
+  if (pending.includes(requestId) === waiting) return state;
+  const requests = waiting ? [...pending, requestId] : pending.filter(id => id !== requestId);
+  const other = kind === 'approval' ? turn.pendingInputs : turn.pendingApprovals;
+  const paused = requests.length > 0 || Boolean(other?.length);
+  const now = Date.now();
+  return replaceChat(state, index, {
+    ...turn,
+    [key]: requests,
+    pausedAt: paused ? turn.pausedAt ?? now : undefined,
+    pausedMs: (turn.pausedMs ?? 0) + (!paused && turn.pausedAt !== undefined ? Math.max(0, now - turn.pausedAt) : 0),
+  });
+}
+
+function settleWaitLog(state: AppState, kind: 'approval' | 'input', requestId: string, denied = false): AppState {
+  let changed = false;
+  const workLog = state.workLog.map(entry => {
+    if (entry.phase !== 'running' || !isRecord(entry.data) || entry.data.requestId !== requestId || entry.data.waitKind !== kind) return entry;
+    changed = true;
+    return { ...entry, phase: denied ? 'failed' as const : 'done' as const, title: kind === 'input' ? '已收到输入' : denied ? '审批已拒绝' : '审批已通过' };
+  });
+  return changed ? { ...state, workLog } : state;
+}
+
+function decideApproval(state: AppState, requestId: string, decision: 'allow_once' | 'allow_session' | 'deny'): AppState {
+  if (!state.chat.some(item => item.kind === 'approval' && item.requestId === requestId && !item.decided)) return state;
+  const next = {
+    ...state,
+    chat: state.chat.map(item => item.kind === 'approval' && item.requestId === requestId && !item.decided
+      ? { ...item, decided: decision, diff: item.diff ? { ...item.diff, status: decision === 'deny' ? 'rejected' as const : 'accepted' as const } : undefined }
+      : item),
+    pendingDiffs: state.pendingDiffs.map(diff => diff.id === requestId
+      ? { ...diff, status: decision === 'deny' ? 'rejected' as const : 'accepted' as const }
+      : diff),
+  };
+  return syncApprovalCount(settleWaitLog(updateTurnWait(next, 'approval', requestId, false), 'approval', requestId, decision === 'deny'));
+}
+
+function resolveGuard(state: AppState, requestId: string, sessionId: string): AppState {
+  if (!state.guardRequests.some(request => request.requestId === requestId && request.sessionId === sessionId)) return state;
+  const next = { ...state, guardRequests: state.guardRequests.filter(request => request.requestId !== requestId || request.sessionId !== sessionId) };
+  return settleWaitLog(updateTurnWait(next, 'input', requestId, false), 'input', requestId);
+}
+
+function clearTurnRequests(state: AppState): AppState {
+  const next = {
+    ...state,
+    chat: state.chat.map(item => item.kind === 'approval' && !item.decided
+      ? { ...item, decided: 'deny' as const, diff: item.diff ? { ...item.diff, status: 'rejected' as const } : undefined }
+      : item),
+    pendingDiffs: [],
+    guardRequests: state.guardRequests.filter(request => request.sessionId !== state.activeSessionId),
+  };
+  return syncApprovalCount(next);
+}
+
+function finishTurn(state: AppState, cancelled: boolean, failed: boolean): AppState {
+  failed = failed || openTurnIndex(state) === -1 && state.workPhase === 'failed';
+  const closed = clearTurnRequests(endTurn(state, cancelled, failed));
+  return {
+    ...closed,
+    workPhase: failed ? 'failed' : 'done',
+    activeWorkStage: null,
+    workLog: closed.workLog.map(entry => entry.phase === 'running'
+      ? { ...entry, phase: failed || entry.type === 'approval' || isRecord(entry.data) && entry.data.waitKind === 'input' ? 'failed' as const : 'done' as const }
+      : entry),
+  };
+}
+
 function startTurn(state: AppState): AppState {
   const running = { ...state, agentStatus: 'running' as const };
   // Guard against a duplicate turn_start without a matching turn_done.
   if (openTurnIndex(running) !== -1) return running;
-  return appendChat(running, { id: `turn-${Date.now()}`, kind: 'turn', startedAt: Date.now(), steps: [], files: [], added: 0, removed: 0, undo: 'idle' });
+  const pendingApprovals = state.chat.flatMap(item => item.kind === 'approval' && !item.decided ? [item.requestId] : []);
+  const pendingInputs = state.guardRequests.filter(request => request.sessionId === state.activeSessionId).map(request => request.requestId);
+  return appendChat({ ...flushAssistant(running), activeWorkStage: null }, { id: `turn-${crypto.randomUUID()}`, kind: 'turn', startedAt: Date.now(), pausedMs: 0, pausedAt: pendingApprovals.length || pendingInputs.length ? Date.now() : undefined, pendingApprovals, pendingInputs, steps: [], files: [], added: 0, removed: 0, undo: 'idle' });
 }
 
-function endTurn(state: AppState, cancelled = false): AppState {
+function endTurn(state: AppState, cancelled = false, failed = false): AppState {
+  state = flushAssistant(state);
   const index = openTurnIndex(state);
   if (index === -1) return state;
   const turn = state.chat[index];
   if (turn.kind !== 'turn') return state;
   // A pure-chat reply with no tool steps needs no "worked/changes" summary.
   if (turn.steps.length === 0) return { ...state, chat: state.chat.filter((_, i) => i !== index) };
-  return replaceChat(state, index, { ...turn, endedAt: Date.now(), ...(cancelled ? { cancelled: true, steps: turn.steps.map(step => step.status === 'running' ? { ...step, status: 'done' as const, cancelled: true, output: step.output || '操作已停止' } : step) } : {}) });
+  const now = Date.now();
+  return replaceChat(state, index, {
+    ...turn,
+    endedAt: now,
+    pausedMs: (turn.pausedMs ?? 0) + (turn.pausedAt !== undefined ? Math.max(0, now - turn.pausedAt) : 0),
+    pausedAt: undefined,
+    pendingApprovals: [],
+    pendingInputs: [],
+    steps: turn.steps.map(step => {
+      if (step.status !== 'running') return step;
+      const ending = cancelled ? '操作已停止' : failed ? '本轮执行失败' : '本轮已结束';
+      const missing = step.tool === 'think' ? '未收到思考结束事件' : '未收到工具结果';
+      const notice = `${ending}；${missing}，无法确认该步骤是否完成。`;
+      return {
+        ...step,
+        status: failed && !cancelled ? 'failed' as const : 'done' as const,
+        incomplete: true,
+        ok: undefined,
+        ...(cancelled ? { cancelled: true } : {}),
+        output: step.output ? `${step.output}\n\n${notice}` : notice,
+      };
+    }),
+    ...(cancelled ? { cancelled: true } : {}),
+  });
 }
 
 function addTurnStep(state: AppState, step: ToolChatItem): AppState {
@@ -868,8 +1285,41 @@ function updateRunningThinkStep(state: AppState, mutate: (step: ToolChatItem) =>
   return state;
 }
 
+function toolCallIdFromEvent(event: AgentEvent): string | undefined {
+  const value = event.toolCallId ?? event.callId ?? (isRecord(event.data) ? event.data.toolCallId : undefined);
+  return typeof value === 'string' && value.trim() ? value : undefined;
+}
+
+function findRunningToolStep(steps: ToolChatItem[], tool: string, toolCallId?: string): number {
+  if (toolCallId) {
+    for (let i = steps.length - 1; i >= 0; i -= 1) {
+      if (steps[i].status === 'running' && steps[i].toolCallId === toolCallId) return i;
+    }
+    // Older native events may have started the card before the provider ID was
+    // added. Preserve compatibility by falling back only to an untagged row.
+    for (let i = steps.length - 1; i >= 0; i -= 1) {
+      if (steps[i].status === 'running' && steps[i].tool === tool && !steps[i].toolCallId) return i;
+    }
+    return -1;
+  }
+  for (let i = steps.length - 1; i >= 0; i -= 1) {
+    if (steps[i].status === 'running' && steps[i].tool === tool) return i;
+  }
+  return -1;
+}
+
+function matchesToolLog(entry: WorkLogEntry, tool: string, toolCallId?: string): boolean {
+  if (toolCallId) {
+    if (entry.toolCallId) return entry.toolCallId === toolCallId;
+    return entry.tool === tool;
+  }
+  return entry.tool === tool;
+}
+
 function finishTurnStep(state: AppState, event: AgentEvent): AppState {
   const tool = String(event.tool || 'tool');
+  const stage = inferWorkStage(tool, event.input, event.stage);
+  const toolCallId = toolCallIdFromEvent(event);
   const ok = event.ok !== false;
   const output = String(event.output || '');
   const data = isRecord(event.data) ? event.data : undefined;
@@ -887,24 +1337,20 @@ function finishTurnStep(state: AppState, event: AgentEvent): AppState {
   const index = openTurnIndex(state);
   if (index === -1) {
     // No active turn: emit a standalone done card as before.
-    return appendChat(state, { id: `tool-${Date.now()}`, kind: 'tool', status: ok || cancelled ? 'done' : 'failed', cancelled, tool, output, ok, added: added || undefined, removed: removed || undefined, screenshot });
+    return appendChat(state, { id: `tool-${Date.now()}`, kind: 'tool', status: ok || cancelled ? 'done' : 'failed', cancelled, tool, stage, ...(toolCallId ? { toolCallId } : {}), input: event.input, output, ok, added: added || undefined, removed: removed || undefined, screenshot });
   }
   const turn = state.chat[index];
   if (turn.kind !== 'turn') return state;
   // Update the most recent running step of this tool; otherwise append one.
-  let matched = false;
   const steps = turn.steps.slice();
-  for (let i = steps.length - 1; i >= 0; i -= 1) {
-    if (steps[i].status === 'running' && steps[i].tool === tool) {
-      const startedAt = steps[i].startedAt;
-      const durationMs = startedAt ? Date.now() - startedAt : undefined;
-      steps[i] = { ...steps[i], status: ok || cancelled ? 'done' : 'failed', cancelled, output, ok, added: added || undefined, removed: removed || undefined, durationMs, screenshot };
-      matched = true;
-      break;
-    }
+  const matchedIndex = findRunningToolStep(steps, tool, toolCallId);
+  if (matchedIndex !== -1) {
+    const startedAt = steps[matchedIndex].startedAt;
+    const durationMs = startedAt ? Date.now() - startedAt : undefined;
+      steps[matchedIndex] = { ...steps[matchedIndex], stage, status: ok || cancelled ? 'done' : 'failed', cancelled, ...(toolCallId ? { toolCallId } : {}), ...(event.input !== undefined ? { input: event.input } : {}), output, ok, added: added || undefined, removed: removed || undefined, durationMs, screenshot };
   }
-  if (!matched) {
-    steps.push({ id: `tool-${Date.now()}`, kind: 'tool', status: ok || cancelled ? 'done' : 'failed', cancelled, tool, output, ok, added: added || undefined, removed: removed || undefined, screenshot });
+  if (matchedIndex === -1) {
+    steps.push({ id: `tool-${Date.now()}`, kind: 'tool', status: ok || cancelled ? 'done' : 'failed', cancelled, tool, stage, ...(toolCallId ? { toolCallId } : {}), input: event.input, output, ok, added: added || undefined, removed: removed || undefined, screenshot });
   }
   // Track distinct changed files for the "N 个文件已更改" summary. A file
   // written twice in one turn merges its line counts and keeps every
@@ -945,11 +1391,21 @@ function mergeTurnFile(
 }
 
 function appendAssistantDelta(state: AppState, text: string): AppState {
-  const last = state.chat[state.chat.length - 1];
-  if (last?.kind === 'assistant' && last.id === 'assistant-live') {
-    return { ...state, chat: [...state.chat.slice(0, -1), { ...last, text: `${last.text}${text}` }] };
-  }
+  if (!text) return state;
+  const index = state.chat.findIndex(item => item.kind === 'assistant' && item.id === 'assistant-live');
+  const live = state.chat[index];
+  if (live?.kind === 'assistant') return replaceChat(state, index, { ...live, text: `${live.text}${text}` });
   return appendChat(state, { id: 'assistant-live', kind: 'assistant', text });
+}
+
+function flushAssistant(state: AppState): AppState {
+  let changed = false;
+  const chat = state.chat.map(item => {
+    if (item.kind !== 'assistant' || item.id !== 'assistant-live') return item;
+    changed = true;
+    return { ...item, id: `assistant-${crypto.randomUUID()}` };
+  });
+  return changed ? { ...state, chat } : state;
 }
 
 /**
@@ -960,20 +1416,33 @@ function appendAssistantDelta(state: AppState, text: string): AppState {
  * a non-streaming provider or a fallback message), append it fresh.
  */
 function finalizeAssistant(state: AppState, text: string): AppState {
-  const last = state.chat[state.chat.length - 1];
-  if (last?.kind === 'assistant' && last.id === 'assistant-live') {
+  const index = state.chat.findIndex(item => item.kind === 'assistant' && item.id === 'assistant-live');
+  const live = state.chat[index];
+  if (live?.kind === 'assistant') {
     // Prefer the fuller of the two: the final message is authoritative, but if
     // it arrives empty keep the streamed text so we never blank the reply.
-    const finalText = text.trim() ? text : last.text;
-    return { ...state, chat: [...state.chat.slice(0, -1), { id: `assistant-${Date.now()}`, kind: 'assistant', text: finalText }] };
+    const finalText = text.trim() ? text : live.text;
+    return flushAssistant(replaceChat(state, index, { ...live, text: finalText }));
   }
-  return appendChat(state, { id: `assistant-${Date.now()}`, kind: 'assistant', text });
+  if (!text) return state;
+  // A final message can arrive after tool_start/turn_done already flushed its segment.
+  for (let i = state.chat.length - 1; i >= 0; i -= 1) {
+    const item = state.chat[i];
+    if (item.kind === 'user' || item.kind === 'turn') break;
+    if (item.kind === 'assistant') {
+      if (item.text === text) return state;
+      break;
+    }
+  }
+  return appendChat(state, { id: `assistant-${crypto.randomUUID()}`, kind: 'assistant', text });
 }
 
 function contextStatsFromEvent(event: AgentEvent): ContextStats | null {
   const categories = event.categories;
   const localCache = event.localCache;
   if (!isRecord(categories) || !isRecord(localCache)) return null;
+  const required = ['inputTokens', 'outputTokens', 'cacheReadTokens', 'cacheCreationTokens'];
+  if (!required.every((key) => typeof event[key] === 'number' && Number.isFinite(event[key] as number))) return null;
   const number = (value: unknown) => (typeof value === 'number' && Number.isFinite(value) ? value : 0);
   return {
     provider: String(event.provider ?? ''),
@@ -1094,14 +1563,13 @@ export function activeTurnProgress(state: AppState): {
   removed: number;
   lastTool: string | null;
 } | null {
-  if (state.agentStatus !== 'running') return null;
   for (let i = state.chat.length - 1; i >= 0; i -= 1) {
     const item = state.chat[i];
     if (item.kind === 'turn' && item.endedAt === undefined) {
       const now = Date.now();
       const lastStep = item.steps[item.steps.length - 1];
       return {
-        elapsedMs: now - item.startedAt,
+        elapsedMs: elapsedTurnMs(item, now),
         stepCount: item.steps.length,
         added: item.added,
         removed: item.removed,
@@ -1256,8 +1724,10 @@ export function sessionToChat(record: {
     // A user or assistant message terminates the tool round above it.
     flushTurn(ts, message.role === 'assistant' && message.interrupted === true);
     if (message.role === 'user') {
-      items.push({ id: `load-user-${index++}`, kind: 'user', text: typeof message.displayText === 'string' ? message.displayText : message.content, ts });
+      const internalTask = /^You are executing one task from an approved project board\.\s*\nBoard goal:/.test(message.content);
+      items.push({ id: `load-user-${index++}`, kind: 'user', text: typeof message.displayText === 'string' ? message.displayText : message.content, ts, ...(internalTask ? { internalTask: true } : {}) });
     } else if (message.role === 'assistant') {
+      if (isRuntimeDiagnostic(message.content) || isTransientModelFollowupFailure(message.content)) continue;
       items.push({ id: `load-assistant-${index++}`, kind: 'assistant', text: message.content });
     }
     // 'system' messages are internal; skip them.

@@ -51,6 +51,9 @@ test('the spawn-time flags still restart it', () => {
   for (const mutate of [
     (s) => { s.approval = 'auto'; },
     (s) => { s.preferences.autoReview = true; },
+    (s) => { s.preferences.delegation = 'balanced'; },
+    (s) => { s.preferences.taskExecutionMode = 'auto'; },
+    (s) => { s.preferences['gen.responseLanguage'] = 'en'; },
     (s) => { s.preferences.computerExecutionMode = 'auto'; },
     // Computer-control toggles are argv on the CLI child too. Changing one
     // used to leave the open session running with the previous flags, so the
@@ -58,6 +61,7 @@ test('the spawn-time flags still restart it', () => {
     (s) => { s.preferences.computerAnyApp = true; },
     (s) => { s.preferences.computerExcel = true; },
     (s) => { s.preferences.computerAllowedApps = ['notepad.exe']; },
+    (s) => { s.preferences.workspacePluginTools = ['plugin_one']; },
   ]) {
     const next = base();
     mutate(next);

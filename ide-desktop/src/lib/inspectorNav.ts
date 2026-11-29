@@ -22,6 +22,7 @@ export type InspectorLevel =
   | { kind: 'graph' }
   | { kind: 'commit'; hash: string }
   | { kind: 'plan' }
+  | { kind: 'context' }
   | { kind: 'subagents' }
   /** Per-call model trajectory: what each round-trip sent and returned. */
   | { kind: 'trajectory' };
@@ -59,6 +60,7 @@ export function levelLabel(level: InspectorLevel): string {
     case 'branches': return '分支';
     case 'graph': return '提交图谱';
     case 'plan': return '计划';
+    case 'context': return '上下文';
     case 'subagents': return '子智能体';
     case 'trajectory': return '模型轨迹';
     case 'commit': return level.hash.slice(0, 7);

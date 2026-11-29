@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type MouseEvent } from 'react';
 import { Camera, Keyboard, Loader2, Play, RefreshCw, Square, Type } from 'lucide-react';
 import { desktop } from '../lib/ipc';
+import { cleanIpcError } from '../lib/actionFailure';
 
 export function BackgroundAppPanel() {
   const [project, setProject] = useState('.');
@@ -25,7 +26,7 @@ export function BackgroundAppPanel() {
     try {
       const result = await desktop.backgroundApp.execute(`background_app_${operation}`, operation === 'open' ? { path: project.trim() } : { appId, ...(!['close', 'windows'].includes(operation) && windowId ? { windowId } : {}), ...extra });
       if (request !== version.current) return;
-      setOutput(result.output);
+      setOutput(cleanIpcError(result.output || (result.ok ? '操作完成。' : '后台应用操作失败。')));
       if (!result.ok) return;
       if (typeof result.data?.appId === 'string') setAppId(result.data.appId);
       if (Array.isArray(result.data?.windows)) {
@@ -39,15 +40,15 @@ export function BackgroundAppPanel() {
       if (result.data?.computerImage) setImage(`data:${result.data.computerImage.mediaType};base64,${result.data.computerImage.data}`);
       if (operation === 'close') { setAppId(''); setWindowId(undefined); setWindows([]); }
       if (operation === 'open') setImage('');
-      if (['click', 'key', 'type'].includes(operation)) {
+      if (['click', 'key', 'type'].includes(operation) && !result.data?.computerImage && !result.data?.screenshotError) {
         const screenshot = await desktop.backgroundApp.execute('background_app_screenshot', { appId, ...(windowId ? { windowId } : {}) });
         if (request !== version.current) return;
         if (screenshot.ok && screenshot.data?.computerImage) {
           setImage(`data:${screenshot.data.computerImage.mediaType};base64,${screenshot.data.computerImage.data}`);
-          setOutput(screenshot.output);
-        } else setOutput(`${result.output}\n截图未更新：${screenshot.output}`);
+          setOutput(cleanIpcError(screenshot.output || '截图已更新。'));
+        } else setOutput(`${cleanIpcError(result.output)}\n截图未更新：${cleanIpcError(screenshot.output)}`);
       }
-    } catch (error) { if (request === version.current) setOutput(`后台应用操作失败：${String(error)}`); }
+    } catch (error) { if (request === version.current) setOutput(`后台应用操作失败：${cleanIpcError(error)}`); }
     finally { running.current = false; if (request === version.current) setBusy(false); }
   }
 

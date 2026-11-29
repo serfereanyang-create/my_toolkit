@@ -4,8 +4,9 @@ const Module = require('node:module');
 const fs = require('node:fs');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
-const { buildInspectScript, buildFillScript } = require('./background-browser.cjs');
-const { clickRenderer, keyRenderer, typeRenderer, withRenderer } = require('./background-input.cjs');
+const { buildInspectScript } = require('./background-browser.cjs');
+const { clickRenderer, keyRenderer, typeRenderer, fillRenderer, withRenderer } = require('./background-input.cjs');
+const { captureOffscreenPage } = require('./offscreen-capture.cjs');
 const { app, BrowserWindow } = electron;
 const settings = JSON.parse(process.argv[2]);
 const windows = new Set();
@@ -72,18 +73,9 @@ async function readyWindow(windowId) {
 
 async function screenshot(win) {
   const contents = win.webContents;
-  await contents.executeJavaScript('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))');
-  await new Promise((resolve, reject) => {
-    const onPaint = (_event, _rect, frame) => { clearTimeout(timer); resolve(frame); };
-    const timer = setTimeout(() => { contents.removeListener('paint', onPaint); reject(new Error('等待新渲染帧超时。')); }, 5000);
-    contents.once('paint', onPaint);
-    contents.invalidate();
-  });
-  const image = await contents.capturePage();
-  if (image.isEmpty()) throw new Error('后台渲染返回空图像。');
-  const size = image.getSize();
+  const { png, size } = await captureOffscreenPage(contents);
   const [width, height] = win.getContentSize();
-  return { png: image.toPNG().toString('base64'), width: size.width, height: size.height, viewport: { width, height } };
+  return { png: png.toString('base64'), width: size.width, height: size.height, viewport: { width, height } };
 }
 
 async function operate(operation, input) {
@@ -97,8 +89,8 @@ async function operate(operation, input) {
     if (operation === 'inspect') return { snapshot: await contents.executeJavaScript(buildInspectScript(100)), windowId: win.id, windows: describe(), blockedDisplays, rendererErrors: errors.slice() };
     const result = operation === 'click' ? await clickRenderer(win, input)
       : operation === 'key' ? await keyRenderer(win, input)
-        : operation === 'type' ? await typeRenderer(win, input)
-          : operation === 'fill' ? await contents.executeJavaScript(buildFillScript(input.selector, input.value), true) : undefined;
+      : operation === 'type' ? await typeRenderer(win, input)
+        : operation === 'fill' ? await fillRenderer(win, input) : undefined;
     if (!result) throw new Error('不支持的后台操作。');
     if (!result?.ok) throw new Error(result?.reason || '后台操作失败。');
     return { ...result, windowId: win.id, windows: describe() };

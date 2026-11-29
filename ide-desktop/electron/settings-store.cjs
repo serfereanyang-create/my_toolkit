@@ -3,6 +3,8 @@ const path = require('node:path');
 const { atomicWriteJson } = require('./atomic-file.cjs');
 const { quarantine } = require('./json-store.cjs');
 
+const DEFAULT_OPENAI_MODEL = 'gpt-5.6-sol';
+
 const defaultSettings = {
   activeProviderId: 'mock',
   approval: 'ask',
@@ -12,9 +14,11 @@ const defaultSettings = {
       id: 'openai', 
       type: 'openai', 
       label: 'OpenAI compatible', 
-      model: 'gpt-5.5', 
+      model: DEFAULT_OPENAI_MODEL,
       baseUrl: 'https://api.openai.com/v1',
       models: [
+        { id: DEFAULT_OPENAI_MODEL },
+        { id: 'gpt-5.5' },
         { id: 'gpt-4o', inputPricePerM: 5.00, outputPricePerM: 15.00, cacheReadPricePerM: 2.50, cacheWritePricePerM: 6.25 },
         { id: 'gpt-4o-mini', inputPricePerM: 0.15, outputPricePerM: 0.60, cacheReadPricePerM: 0.075, cacheWritePricePerM: 0.30 },
         { id: 'gpt-4-turbo', inputPricePerM: 10.00, outputPricePerM: 30.00 },
@@ -40,6 +44,9 @@ const defaultSettings = {
     },
   ],
   recentWorkspaces: [],
+  preferences: {
+    theme: 'dark',
+  },
 };
 
 /**
@@ -98,6 +105,12 @@ function createSettingsStore(userDataDir) {
     const merged = { ...defaultSettings, ...parsed };
     if (!Array.isArray(merged.providers)) merged.providers = structuredClone(defaultSettings.providers);
     if (!Array.isArray(merged.recentWorkspaces)) merged.recentWorkspaces = [];
+    // Existing installs used gpt-5.5 as the built-in agent. Move only that
+    // untouched default forward; explicit custom model choices remain intact.
+    merged.providers = merged.providers.map((provider) => {
+      if (provider?.id !== 'openai' || provider.model !== 'gpt-5.5') return provider;
+      return { ...provider, model: DEFAULT_OPENAI_MODEL };
+    });
     if (!merged.preferences || typeof merged.preferences !== 'object' || Array.isArray(merged.preferences)) {
       delete merged.preferences;
     }

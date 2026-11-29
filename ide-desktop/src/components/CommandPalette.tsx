@@ -47,9 +47,6 @@ export function buildCommands(ctx: {
   toggleSideChat: () => void;
   toggleBrowser: () => void;
   toggleWorkDetails: () => void;
-  togglePreview: () => void;
-  toggleNotes: () => void;
-  toggleWorkspaceTools: () => void;
   openSettings: (page?: string) => void;
   openWorkspace: () => void;
   openQuickOpen: () => void;
@@ -73,7 +70,6 @@ export function buildCommands(ctx: {
     { id: 'view.git', title: '显示 Git', group: 'view', keywords: 'git 版本控制 branch commit', run: () => ctx.go('git') },
     { id: 'view.automation', title: '显示自动化', group: 'view', keywords: '自动化 cron 定时 automation', run: () => ctx.go('automation') },
     { id: 'view.quality', title: '显示质量', group: 'view', keywords: '质量 审查 覆盖率 quality review coverage', run: () => ctx.go('quality') },
-    { id: 'view.computer', title: '显示电脑操控', group: 'view', keywords: '电脑 桌面 窗口 操控 软件 computer desktop windows gui 截图', run: () => ctx.go('computer') },
     { id: 'view.memory', title: '显示记忆', group: 'view', keywords: '记忆 全局 编辑过 memory MEMORY.md 跨会话 跨项目', run: () => ctx.go('memory') },
     { id: 'view.settings', title: '打开设置', group: 'view', shortcut: 'Ctrl+,', keywords: '设置 settings preferences', run: () => ctx.go('settings') },
     { id: 'chat.new', title: '新建对话', group: 'chat', shortcut: 'Ctrl+N', keywords: '新会话 清空 new clear', run: ctx.newChat },
@@ -86,9 +82,6 @@ export function buildCommands(ctx: {
     { id: 'panels.sidechat', title: '切换侧边会话', group: 'panels', shortcut: 'Alt+Ctrl+S', keywords: '侧边会话 side chat', run: ctx.toggleSideChat },
     { id: 'panels.browser', title: '切换浏览器', group: 'panels', shortcut: 'Alt+Ctrl+B', keywords: '浏览器 browser preview web', run: ctx.toggleBrowser },
     { id: 'panels.work', title: '切换工作详情', group: 'panels', keywords: '工作日志 详情 work log details', run: ctx.toggleWorkDetails },
-    { id: 'panels.workspacetools', title: '切换工作区工具', group: 'panels', shortcut: 'Alt+Ctrl+W', keywords: '工作区工具 审查 子智能体 技能 workspace tools review subagent', run: ctx.toggleWorkspaceTools },
-    { id: 'panels.preview', title: '切换预览侧栏', group: 'panels', keywords: '预览 preview sidebar', run: ctx.togglePreview },
-    { id: 'panels.notes', title: '切换会话笔记', group: 'panels', keywords: '笔记 会话笔记 notes 备忘', run: ctx.toggleNotes },
     { id: 'settings.theme.light', title: '主题：浅色', group: 'settings', keywords: '浅色 明亮主题 light theme', run: () => ctx.setTheme('light') },
     { id: 'settings.theme.dark', title: '主题：深色', group: 'settings', keywords: '深色 暗色主题 dark theme', run: () => ctx.setTheme('dark') },
     { id: 'settings.theme.system', title: '主题：跟随系统', group: 'settings', keywords: '跟随系统 system theme', run: () => ctx.setTheme('system') },

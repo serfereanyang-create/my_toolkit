@@ -5,6 +5,11 @@ import { initialState } from '../src/lib/state';
 import type { AppState, ChatItem } from '../src/types';
 import '../src/styles.css';
 import '../src/conversation-shell.css';
+import '../src/grid-layout.css';
+
+const previewLayoutStyle = document.createElement('style');
+previewLayoutStyle.textContent = 'html, body, #root { height: 100%; }';
+document.head.appendChild(previewLayoutStyle);
 
 const events: Array<{ type: string; value?: unknown }> = [];
 const emit = (type: string, value?: unknown) => { events.push({ type, value }); };
@@ -86,8 +91,10 @@ function Preview() {
         }
       }} onOpenRecent={() => {}} onSetTags={() => {}} />
     <div className="main">
-      <div className="main-topbar"><div className="main-title"><FolderOpen size={16} /><span>YOYcode</span></div><span className="main-topbar-spacer" /></div>
-      <ConversationStream state={state} onApprove={(id, decision) => { emit('approval', { id, decision }); setDecided(decision); }} onEditUser={(text) => { emit('prefill', text); setPrefill({ text, nonce: Date.now() }); }} onUndo={(id) => emit('undo', id)} onOpenFile={(value) => emit('file', value)} dispatch={() => {}} onCancel={() => { emit('stop'); setScenario('conversation'); }} />
+      <div className="main-topbar"><div className="main-topbar-inner"><div className="main-title"><FolderOpen size={16} /><span>YOYcode</span></div><span className="main-topbar-spacer" /></div></div>
+      <div className="main-stage">
+        <ConversationStream state={state} onApprove={(id, decision) => { emit('approval', { id, decision }); setDecided(decision); }} onEditUser={(text) => { emit('prefill', text); setPrefill({ text, nonce: Date.now() }); }} onUndo={(id) => emit('undo', id)} onOpenFile={(value) => emit('file', value)} dispatch={() => {}} onCancel={() => { emit('stop'); setScenario('conversation'); }} />
+      </div>
       <Composer state={state} prefill={prefill} onSubmit={(text) => emit('submit', text)} onCancel={() => { emit('stop'); setScenario('conversation'); }} onPickApproval={(value) => { emit('mode', value); setApproval(value as 'ask'); }} onPickPlugin={(value) => emit('plugin', value.name)} onPickModel={(id, model) => emit('model', { id, model })} onPickEffort={(value) => emit('effort', value)} onPickToolScope={() => {}} onManageModels={() => emit('manage-models')} />
     </div>
   </div>;

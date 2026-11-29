@@ -134,6 +134,16 @@ export const CodeReviewPanel: React.FC<CodeReviewPanelProps> = ({
     }
   };
 
+  const getSeverityLabel = (severity: string) => {
+    const labels: Record<string, string> = {
+      critical: '严重',
+      error: '错误',
+      warning: '警告',
+      info: '提示',
+    };
+    return labels[severity] || severity;
+  };
+
   /* 徽章文字是 --accent-fg（浅色白、深色近黑）。--danger 和 --blue 都够深，
      白字有 4.8 / 5.9:1；--warn（#e07b00）上的白字只有 3.00:1，AA 要 4.5 —
      橙色压不到 4.5 又不发褐（见 styles.css 里 --warn-edge 的注释），所以这一档
@@ -288,7 +298,7 @@ export const CodeReviewPanel: React.FC<CodeReviewPanelProps> = ({
                                 backgroundColor: getSeverityColor(comment.severity),
                                 color: getSeverityInk(comment.severity),
                               }}>
-                                {getSeverityIcon(comment.severity)} {comment.severity}
+                                {getSeverityIcon(comment.severity)} {getSeverityLabel(comment.severity)}
                               </span>
                               <button
                                 type="button"
@@ -382,7 +392,7 @@ export const CodeReviewPanel: React.FC<CodeReviewPanelProps> = ({
         .checkbox-label {
           display: flex;
           align-items: center;
-          font-size: var(--fs-5);
+          font-size: var(--fs-3);
           color: var(--fg);
           cursor: pointer;
         }
@@ -449,7 +459,7 @@ export const CodeReviewPanel: React.FC<CodeReviewPanelProps> = ({
           gap: 8px;
           min-height: 180px;
           padding: 24px;
-          border: 1px dashed var(--border);
+          border: 1px dashed color-mix(in srgb, var(--fg) 58%, transparent);
           border-radius: 8px;
           color: var(--fg-muted);
           text-align: center;
@@ -459,15 +469,29 @@ export const CodeReviewPanel: React.FC<CodeReviewPanelProps> = ({
         @keyframes code-review-spin { to { transform: rotate(360deg); } }
         .review-result {
           background: var(--bg-elevated);
-          border: 1px solid var(--border);
+          border: 1px solid color-mix(in srgb, var(--fg) 58%, transparent);
           border-radius: 8px;
-          padding: 24px;
+          padding: 16px;
+        }
+
+        .code-review-panel .score-section {
+          gap: 16px;
+          padding-bottom: 16px;
+          margin-bottom: 16px;
+        }
+
+        .code-review-panel .category-group { margin-bottom: 16px; }
+
+        .code-review-panel .severity-badge {
+          padding: 3px 8px;
+          font-size: var(--fs-2);
+          text-transform: none;
         }
         
         
         .score-circle {
-          width: 120px;
-          height: 120px;
+          width: 68px;
+          height: 68px;
           border-radius: 50%;
           display: flex;
           align-items: center;
@@ -476,8 +500,8 @@ export const CodeReviewPanel: React.FC<CodeReviewPanelProps> = ({
         }
         
         .score-inner {
-          width: 100px;
-          height: 100px;
+          width: 56px;
+          height: 56px;
           border-radius: 50%;
           background: var(--bg-elevated);
           display: flex;
@@ -487,14 +511,14 @@ export const CodeReviewPanel: React.FC<CodeReviewPanelProps> = ({
         }
         
         .score-value {
-          font-size: 36px;
+          font-size: 24px;
           font-weight: bold;
           color: var(--blue);
           font-family: var(--font-ui);
         }
         
         .score-label {
-          font-size: var(--fs-5);
+          font-size: var(--fs-2);
           color: var(--fg-muted);
         }
         
@@ -518,7 +542,7 @@ export const CodeReviewPanel: React.FC<CodeReviewPanelProps> = ({
         .improvements-section,
         .comments-section,
         .static-analysis-section {
-          margin-bottom: 24px;
+          margin-bottom: 16px;
         }
         
         .strengths-section h3,
@@ -548,9 +572,10 @@ export const CodeReviewPanel: React.FC<CodeReviewPanelProps> = ({
         
         .comment-item {
           background: var(--bg-hover);
-          padding: 16px;
-          border-radius: 6px;
-          margin-bottom: 12px;
+          padding: 10px;
+          border: 1px solid color-mix(in srgb, var(--fg) 62%, var(--bg-hover));
+          border-radius: 8px;
+          margin-bottom: 8px;
         }
         
         .comment-header {
@@ -587,7 +612,7 @@ export const CodeReviewPanel: React.FC<CodeReviewPanelProps> = ({
         
         .comment-suggestion {
           background: var(--bg-elevated);
-          padding: 12px;
+          padding: 9px;
           border-radius: 4px;
           border-left: 3px solid var(--blue);
           margin-bottom: 8px;
@@ -612,14 +637,15 @@ export const CodeReviewPanel: React.FC<CodeReviewPanelProps> = ({
         
         .analysis-group {
           background: var(--bg-hover);
-          padding: 16px;
-          border-radius: 6px;
-          margin-bottom: 16px;
+          padding: 10px;
+          border: 1px solid var(--border-subtle);
+          border-radius: 8px;
+          margin-bottom: 10px;
         }
         
         .analysis-group h4 {
-          margin: 0 0 12px 0;
-          font-size: var(--fs-5);
+          margin: 0 0 8px 0;
+          font-size: var(--fs-3);
           font-weight: 600;
           color: var(--fg);
         }
@@ -627,8 +653,8 @@ export const CodeReviewPanel: React.FC<CodeReviewPanelProps> = ({
         .stat-row {
           display: flex;
           justify-content: space-between;
-          margin-bottom: 8px;
-          font-size: var(--fs-5);
+          margin-bottom: 6px;
+          font-size: var(--fs-3);
         }
         
         .stat-row:last-child {

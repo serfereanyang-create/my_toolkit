@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   DEFAULT_PET_SETTINGS,
+  PET_FRONTEND_ENABLED,
   PET_STORAGE_KEY,
   clampPetPosition,
   normalizePetSettings,
@@ -9,6 +10,11 @@ import {
 } from './pet';
 
 describe('pet settings', () => {
+  it('keeps the pet frontend hidden while the feature is parked', () => {
+    expect(PET_FRONTEND_ENABLED).toBe(false);
+    expect(DEFAULT_PET_SETTINGS.visible).toBe(false);
+  });
+
   it('clamps the pet across the full viewport instead of a 240px corner box', () => {
     expect(clampPetPosition(3000, 2000, 1920, 1080, 100, 120)).toEqual({ right: 1808, bottom: 948 });
     expect(clampPetPosition(-100, -100, 1920, 1080, 100, 120)).toEqual({ right: 12, bottom: 12 });
@@ -19,6 +25,7 @@ describe('pet settings', () => {
     expect(normalizePetSettings(null)).toEqual(DEFAULT_PET_SETTINGS);
     expect(normalizePetSettings({ scale: 'bad', opacity: 4, right: -4, bottom: 999 })).toEqual({
       ...DEFAULT_PET_SETTINGS,
+      visible: true,
       opacity: 1,
       right: 12,
       bottom: 999,

@@ -1,9 +1,18 @@
 const assert = require('node:assert/strict');
-const { readFileSync } = require('node:fs');
+const { readFileSync, readdirSync, statSync } = require('node:fs');
 const path = require('node:path');
 const { test } = require('node:test');
 
 const root = path.join(__dirname, '..');
+
+function electronSources(dir = path.join(root, 'electron'), files = []) {
+  for (const name of readdirSync(dir)) {
+    const file = path.join(dir, name);
+    if (statSync(file).isDirectory()) electronSources(file, files);
+    else if (name.endsWith('.cjs')) files.push(file);
+  }
+  return files;
+}
 
 /**
  * The renderer can only reach the main process through a channel that is
@@ -28,11 +37,13 @@ function invokedChannels() {
 }
 
 function handledChannels() {
-  const source = readFileSync(path.join(root, 'electron', 'ipc.cjs'), 'utf8');
   const found = new Set();
-  const pattern = /ipcMain\.handle\(\s*'([^']+)'/g;
-  let match;
-  while ((match = pattern.exec(source)) !== null) found.add(match[1]);
+  for (const file of electronSources()) {
+    const source = readFileSync(file, 'utf8');
+    const pattern = /ipcMain\.handle\(\s*'([^']+)'/g;
+    let match;
+    while ((match = pattern.exec(source)) !== null) found.add(match[1]);
+  }
   return found;
 }
 

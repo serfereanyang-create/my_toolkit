@@ -18,6 +18,7 @@
  *  commit(message)   → git commit -m
  *  push(remote,branch, force) → git push [--force-with-lease]
  *  pull(remote,branch)        → git pull
+ *  mergePr(target, method)    → gh pr merge
  *  checkout(branch)           → git checkout
  *  createBranch(name)         → git checkout -b
  *  deleteBranch(name, force)  → git branch -d / -D
@@ -234,6 +235,78 @@ async function getBranches(root) {
   const pushDefault = configuredPush ? knownRemote(configuredPush) ? configuredPush : null : tracking?.remote ?? null;
   const sync = { remotes, tracking, pushDefault, invalidTracking: Boolean((trackingRemote || trackingMerge) && !tracking), invalidPushDefault: Boolean(configuredPush && !knownRemote(configuredPush)) };
   return { ok: true, current, local, remote, sync };
+}
+
+/**
+ * Parse the machine-readable worktree listing without trusting display text.
+ * Git emits one record per worktree and leaves optional `branch`, `locked`,
+ * `prunable`, or `detached` lines out when they do not apply.
+ */
+function parseWorktreePorcelain(text) {
+  const worktrees = [];
+  let current = null;
+  const flush = () => {
+    if (current) worktrees.push(current);
+    current = null;
+  };
+
+  const source = String(text || '');
+  for (const line of source.includes('\0') ? source.split('\0') : source.split(/\r?\n/)) {
+    if (!line) {
+      flush();
+      continue;
+    }
+    const separator = line.indexOf(' ');
+    const key = separator === -1 ? line : line.slice(0, separator);
+    const value = separator === -1 ? '' : line.slice(separator + 1);
+    if (key === 'worktree') {
+      flush();
+      current = {
+        path: value,
+        head: '',
+        branch: null,
+        detached: false,
+        locked: false,
+        prunable: false,
+      };
+      continue;
+    }
+    if (!current) continue;
+    if (key === 'HEAD') current.head = value;
+    else if (key === 'branch') current.branch = value.replace(/^refs\/heads\//, '');
+    else if (key === 'detached') current.detached = true;
+    else if (key === 'locked') current.locked = true;
+    else if (key === 'prunable') current.prunable = true;
+    else if (key === 'bare') current.bare = true;
+  }
+  flush();
+  return worktrees;
+}
+
+/**
+ * Read the worktrees attached to the current repository. This is deliberately
+ * read-only: creation/removal remains a separate workflow with its own guard.
+ */
+async function getWorktrees(root) {
+  if (!root) return { ok: false, worktrees: [], error: '请先打开工作区' };
+  const listing = await safeGit(root, ['worktree', 'list', '--porcelain', '-z'], { preserveWhitespace: true, maxBuffer: 2 * 1024 * 1024 });
+  if (!listing.ok) {
+    if (/not a git repository/i.test(listing.stderr)) return { ok: false, notRepo: true, worktrees: [], error: '这个文件夹还不是 git 仓库' };
+    return { ok: false, worktrees: [], error: listing.error };
+  }
+
+  const currentRoot = await safeGit(root, ['rev-parse', '--show-toplevel']);
+  const pathKey = (value) => {
+    let resolved = path.resolve(value);
+    try { resolved = fs.realpathSync.native(resolved); } catch {}
+    return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+  };
+  const resolvedCurrent = currentRoot.ok ? pathKey(currentRoot.stdout) : null;
+  const worktrees = parseWorktreePorcelain(listing.stdout).map((worktree) => ({
+    ...worktree,
+    current: resolvedCurrent !== null && pathKey(worktree.path) === resolvedCurrent,
+  }));
+  return { ok: true, worktrees };
 }
 
 /**
@@ -791,6 +864,61 @@ async function createPr(root, { title, body = '', draft = false, base = '' }) {
   }
 }
 
+function normalisePullRequestTarget(target) {
+  const value = String(target ?? '').trim();
+  if (/^[1-9]\d*$/.test(value)) return value;
+  try {
+    const url = new URL(value);
+    if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) return null;
+    if (!/\/pull\/[1-9]\d*\/?$/i.test(url.pathname)) return null;
+    return value.replace(/\/$/, '');
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Merge a pull request through GitHub CLI.
+ *
+ * The target is deliberately limited to a positive PR number or an HTTP(S)
+ * pull-request URL, and the method is mapped to a fixed flag before invoking
+ * gh. This keeps user input out of shell syntax and leaves the PR visible when
+ * a merge is rejected by repository rules.
+ */
+async function mergePr(root, target, method = 'merge', run = execAsync) {
+  const safeTarget = normalisePullRequestTarget(target);
+  if (!safeTarget) return { ok: false, code: 'invalid_target', error: 'Pull Request 编号或链接无效' };
+  const flags = { merge: '--merge', squash: '--squash', rebase: '--rebase' };
+  if (!Object.prototype.hasOwnProperty.call(flags, method)) {
+    return { ok: false, code: 'invalid_method', error: '不支持的 Pull Request 合并方式' };
+  }
+
+  try {
+    const { stdout, stderr } = await run('gh', ['pr', 'merge', safeTarget, flags[method]], {
+      cwd: root,
+      windowsHide: true,
+      maxBuffer: 256 * 1024,
+    });
+    return { ok: true, target: safeTarget, method, output: String(stdout || stderr || '').trim() };
+  } catch (err) {
+    const stderr = err && err.stderr ? String(err.stderr).trim() : '';
+    const message = err instanceof Error ? err.message : String(err);
+    let error = stderr || message;
+    if (error.includes('not found') || error.includes('command not found') || error.includes('ENOENT')) {
+      error = '未找到 gh 命令。请先安装 GitHub CLI (https://cli.github.com) 并执行 gh auth login。';
+    } else if (error.includes('not logged') || error.includes('GITHUB_TOKEN') || error.includes('auth')) {
+      error = '未登录 GitHub CLI。请执行 gh auth login。';
+    } else if (/already\s+(?:been\s+)?merged/i.test(error)) {
+      error = '这个 Pull Request 已经合并';
+    } else if (/closed/i.test(error) && /pull|request/i.test(error)) {
+      error = '这个 Pull Request 已关闭，无法合并';
+    } else if (/conflict|cannot be merged|not mergeable|merge queue/i.test(error)) {
+      error = `Pull Request 当前无法合并：${error}`;
+    }
+    return { ok: false, code: 'merge_failed', target: safeTarget, method, error };
+  }
+}
+
 function assessPrReadiness({ remotes = [], ghInstalled = false, authenticated = false } = {}) {
   if (!remotes.some((remote) => remote !== '.')) return { ok: false, code: 'no_remote', message: '请先为仓库配置远程仓库' };
   if (!ghInstalled) return { ok: false, code: 'gh_missing', message: '未安装 GitHub CLI（gh），无法创建 Pull Request' };
@@ -929,6 +1057,8 @@ module.exports = {
   getStatus,
   initRepo,
   getBranches,
+  parseWorktreePorcelain,
+  getWorktrees,
   getLog,
   getGraph,
   getDiff,
@@ -947,6 +1077,8 @@ module.exports = {
   createBranch,
   deleteBranch,
   createPr,
+  mergePr,
+  normalisePullRequestTarget,
   parsePullRequestOutput,
   assessPrReadiness,
   prReadiness,

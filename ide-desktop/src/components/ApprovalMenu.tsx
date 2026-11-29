@@ -11,9 +11,9 @@ import { usePopoverFocus } from '../lib/usePopoverFocus';
  */
 const OPTIONS: { value: ApprovalMode; label: string; description: string; Icon: React.ElementType }[] = [
   { value: 'auto', label: '完全访问',   description: '可读写本机任意文件，不再询问。', Icon: ShieldOff    },
-  { value: 'ask',  label: '变更前确认', description: '改文件前先问我，限工作区内。',   Icon: Hand         },
-  { value: 'plan', label: '计划模式',   description: '编辑前先出计划，限工作区内。',   Icon: ClipboardList },
-  { value: 'deny', label: '只读模式',   description: '禁止所有写操作。',               Icon: Wand2        },
+  { value: 'ask',  label: '变更前确认', description: '可读取本机文件，改动前先问我。',   Icon: Hand         },
+  { value: 'plan', label: '计划模式',   description: '可读取本机文件，编辑前先出计划。', Icon: ClipboardList },
+  { value: 'deny', label: '只读模式',   description: '可读取本机文件，禁止写操作。',       Icon: Wand2        },
 ];
 
 export const approvalMenuLabel: Record<ApprovalMode, string> = {
@@ -55,7 +55,7 @@ export function ApprovalMenu({ value, onPick, onClose }: {
       {OPTIONS.map(({ value: v, label, description, Icon }) => (
         <button
           key={v}
-          className={`thinking-menu-item ${value === v ? 'selected' : ''}`}
+          className={`thinking-menu-item has-leading-icon ${value === v ? 'selected' : ''}`}
           onClick={() => { onPick(v); onClose(); }}
         >
           <Icon size={15} className="approval-menu-icon" />

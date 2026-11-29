@@ -2,9 +2,17 @@ const { EventEmitter } = require('node:events');
 const { spawn } = require('node:child_process');
 const path = require('node:path');
 const { apiKeyEnvVar } = require('./provider-map.cjs');
+const { AgentEventAdapter, normalizeCliEvent } = require('./agent-event-adapter.cjs');
+const runtimeDiagnosticPatterns = require('./runtime-diagnostics.json');
+const NODE_EXPERIMENTAL_WARNING = new RegExp(runtimeDiagnosticPatterns.nodeExperimentalWarning);
+const NODE_WARNING_HINT = new RegExp(runtimeDiagnosticPatterns.nodeWarningHint);
 
 /** Must match the CLI's --delegation values (cli/src/cli/args.ts). */
 const DELEGATION_LEVELS = new Set(['off', 'balanced', 'eager']);
+
+// Match the complete native registration diagnostic, never an API error that
+// merely mentions a pipe, source file, or Win32 code. The OS text is localized.
+const REGISTRATION_PIPE_CLOSED = /^\[(?:\d+:){0,2}\d{4}\/\d{6}\.\d+:ERROR:registration_protocol_win\.cc\(136\)\] TransactNamedPipe: [^\r\n]+ \(0x[Ee]9\)[ \t]*$/;
 
 class AgentBridge extends EventEmitter {
   constructor(options) {
@@ -23,6 +31,7 @@ class AgentBridge extends EventEmitter {
     this.customProvider = options.customProvider === true;
     this.computerAnyApp = options.computerAnyApp === true;
     this.allowedApps = Array.isArray(options.allowedApps) ? options.allowedApps : [];
+    this.enabledPluginTools = Array.isArray(options.enabledPluginTools) ? options.enabledPluginTools : undefined;
     this.excelAutomation = options.excelAutomation === true;
     // --background-browser-only implies --background-browser in the CLI too.
     this.backgroundBrowserOnly = options.backgroundBrowserOnly === true;
@@ -104,6 +113,7 @@ class AgentBridge extends EventEmitter {
     if (this.customProvider) args.push('--custom-provider');
     if (this.computerAnyApp) args.push('--computer-any-app');
     if (this.allowedApps.length > 0) args.push('--allowed-apps', this.allowedApps.join(','));
+    if (this.enabledPluginTools !== undefined) args.push('--enabled-plugin-tools', this.enabledPluginTools.length > 0 ? this.enabledPluginTools.join(',') : 'none');
     if (this.excelAutomation) args.push('--excel');
     if (this.backgroundBrowser) args.push('--background-browser');
     if (this.backgroundBrowserOnly) args.push('--background-browser-only');
@@ -175,20 +185,28 @@ class AgentBridge extends EventEmitter {
   /** Stale turn output is dropped, but exit always closes the original session. */
   attach(child, generation = ++this.generation) {
     this.child = child;
-    const record = { child, generation, sessionId: this.resumeSessionId, exited: false, offline: false, stopping: false, stopPromise: null };
+    const record = {
+      child,
+      generation,
+      sessionId: this.resumeSessionId,
+      stderrBuffer: '',
+      exited: false,
+      offline: false,
+      stopping: false,
+      stopPromise: null,
+      adapter: new AgentEventAdapter({
+        sessionId: this.resumeSessionId,
+        provider: this.provider,
+        model: this.model,
+        workspaceRoot: this.workspaceRoot,
+      }),
+    };
     this.processes.set(child, record);
     child.stdout.setEncoding?.('utf8');
     child.stdout.on('data', (chunk) => this.handleStdout(chunk, generation, child));
     child.stderr.setEncoding?.('utf8');
-    child.stderr.on('data', (chunk) => {
-      if (generation !== this.generation || this.child !== child) return;
-      for (const line of String(chunk).split(/\r?\n/)) {
-        if (!line.trim()) continue;
-        if (line.includes('ExperimentalWarning') || (line.includes('(node:') && line.includes('Warning:'))) continue;
-        if (line.includes('--trace-warnings')) continue;
-        this.emit('event', { type: 'error', message: redact(line) });
-      }
-    });
+    child.stderr.on('data', (chunk) => this.handleStderr(chunk, generation, child));
+    child.stderr.once('end', () => this.flushStderrBuffer(child));
     child.once('error', (error) => {
       if (generation !== this.generation || this.child !== child) return;
       this.detach(child, error);
@@ -199,12 +217,18 @@ class AgentBridge extends EventEmitter {
       if (!child.pid) this.finishChild(record, -1);
       else void this.stopChild(child, false).catch(() => {});
     });
-    child.once('exit', (code) => this.finishChild(record, code));
+    child.once('exit', (code) => {
+      // Node may emit exit before the pipes finish delivering data. close is
+      // authoritative while either stream is readable; bare/closed streams
+      // can finish immediately, preserving the existing exit-only lifecycle.
+      if (!child.stdout.readable && !child.stderr.readable) this.finishChild(record, code);
+    });
     child.once('close', (code) => this.finishChild(record, code));
   }
 
   detach(child, error) {
     if (!child || this.child !== child) return;
+    this.flushStderrBuffer(child);
     const generation = this.generation;
     this.generation += 1;
     this.child = null;
@@ -474,6 +498,13 @@ class AgentBridge extends EventEmitter {
 
   emitCliEvent(event, generation, child) {
     if (!event || typeof event !== 'object' || typeof event.type !== 'string') return;
+    // Older/internal event producers occasionally omit the session id on a
+    // terminal lifecycle event. Stamp it at the bridge boundary so the
+    // renderer can always clear the matching running session and drain its
+    // queue instead of leaving the active composer stuck on a stale turn.
+    if (event.type !== 'bridge_ready' && !event.sessionId && this.sessionId) {
+      event = { ...event, sessionId: this.sessionId };
+    }
     if (event.type === 'task_board_updated') this.taskBoard = event;
     const current = this.processes.get(child);
     if (current) {
@@ -503,16 +534,53 @@ class AgentBridge extends EventEmitter {
     if (event.type === 'host_tool_cancel') this.emit('host_tool_cancel', event);
   }
 
+  handleStderr(chunk, generation = this.generation, child = this.child) {
+    if (generation !== this.generation || child !== this.child) return;
+    const record = this.processes.get(child);
+    if (!record) return;
+    const lines = (record.stderrBuffer + chunk).split(/\r?\n/);
+    record.stderrBuffer = lines.pop() || '';
+    for (const line of lines) {
+      if (generation !== this.generation || child !== this.child) break;
+      this.emitStderrLine(line, record);
+    }
+  }
+
+  emitStderrLine(line, record) {
+    if (!line.trim()) return;
+    const code = REGISTRATION_PIPE_CLOSED.test(line) ? 'chromium_registration_pipe_closed'
+      : NODE_EXPERIMENTAL_WARNING.test(line.trim()) ? 'node_experimental_warning'
+      : NODE_WARNING_HINT.test(line.trim()) ? 'node_warning_hint' : null;
+    this.emit('event', {
+      type: code ? 'bridge_warning' : 'error',
+      ...(code ? { source: 'stderr', code } : {}),
+      message: redact(line),
+      ...(record.sessionId ? { sessionId: record.sessionId } : {}),
+    });
+  }
+
+  flushStderrBuffer(child = this.child) {
+    const record = this.processes.get(child);
+    if (!record) return;
+    const rest = record.stderrBuffer || '';
+    record.stderrBuffer = '';
+    if (record.generation === this.generation && child === this.child) {
+      // A process can stop between the CR and LF of its final Windows line.
+      this.emitStderrLine(rest.replace(/\r$/, ''), record);
+    }
+  }
+
   handleStdout(chunk, generation = this.generation, child = this.child) {
     if (generation !== this.generation || child !== this.child) return;
+    const record = this.processes.get(child);
     this.buffer += chunk;
     const lines = this.buffer.split(/\r?\n/);
     this.buffer = lines.pop() || '';
     for (const line of lines) {
       if (generation !== this.generation || child !== this.child) break;
       if (!line.trim()) continue;
-      let event;
-      try { event = normalizeCliEvent(JSON.parse(line)); } catch {
+      let rawEvent;
+      try { rawEvent = JSON.parse(line); } catch {
         // A non-JSON line on the bridge's stdout is a protocol failure, not
         // small talk: the CLI writes only one JSON event per line there. The
         // old silent `continue` swallowed the whole line, so a broken payload
@@ -520,12 +588,16 @@ class AgentBridge extends EventEmitter {
         this.reportProtocolError(child, '无法解析的桥接输出', line);
         continue;
       }
-      if (!event || typeof event !== 'object' || typeof event.type !== 'string') {
+      if (!rawEvent || typeof rawEvent !== 'object' || typeof rawEvent.type !== 'string') {
         this.reportProtocolError(child, '桥接事件缺少 type', line);
         continue;
       }
-      // Listener failures are not JSON/protocol errors and must not be swallowed.
-      this.emitCliEvent(event, generation, child);
+      const events = record?.adapter?.adapt(rawEvent) || [normalizeCliEvent(rawEvent)];
+      for (const event of events) {
+        if (!event || typeof event !== 'object' || typeof event.type !== 'string') continue;
+        // Listener failures are not JSON/protocol errors and must not be swallowed.
+        this.emitCliEvent(event, generation, child);
+      }
     }
   }
 
@@ -541,7 +613,12 @@ class AgentBridge extends EventEmitter {
     if (record && record.protocolWarned) return;
     if (record) record.protocolWarned = true;
     const preview = String(line).trim().slice(0, 300);
-    this.emit('event', { type: 'error', message: `${label}：${redact(preview)}` });
+    // A stray provider/child marker must never terminate the visible turn.
+    // The renderer treats `error` as a terminal bridge failure and closes the
+    // current work card. Keep protocol diagnostics separate so one malformed
+    // line (for example `[system]`) is recorded without discarding completed
+    // tool results or stopping the parent agent.
+    this.emit('event', { type: 'bridge_warning', message: `${label}：${redact(preview)}` });
   }
 
   /** Parse a complete JSON event that never received its newline before exit. */
@@ -549,16 +626,21 @@ class AgentBridge extends EventEmitter {
     const rest = this.buffer;
     this.buffer = '';
     if (!rest.trim()) return;
-    let event;
-    try { event = normalizeCliEvent(JSON.parse(rest)); } catch {
+    let rawEvent;
+    try { rawEvent = JSON.parse(rest); } catch {
       this.reportProtocolError(child, '无法解析的桥接输出', rest);
       return;
     }
-    if (!event || typeof event !== 'object' || typeof event.type !== 'string') {
+    if (!rawEvent || typeof rawEvent !== 'object' || typeof rawEvent.type !== 'string') {
       this.reportProtocolError(child, '桥接事件缺少 type', rest);
       return;
     }
-    this.emitCliEvent(event, this.generation, child);
+    const record = this.processes.get(child);
+    const events = record?.adapter?.adapt(rawEvent) || [normalizeCliEvent(rawEvent)];
+    for (const event of events) {
+      if (!event || typeof event !== 'object' || typeof event.type !== 'string') continue;
+      this.emitCliEvent(event, this.generation, child);
+    }
   }
 }
 
@@ -578,20 +660,8 @@ function killTree(child) {
   child.kill?.();
 }
 
-function normalizeCliEvent(event) {
-  if (event.type === 'assistant') {
-    const { content, text, ...rest } = event;
-    return { ...rest, type: 'assistant_message', text: content || text || '' };
-  }
-  if (event.type === 'assistant_delta') {
-    const { content, text, ...rest } = event;
-    return { ...rest, type: 'assistant_delta', text: content || text || '' };
-  }
-  return event;
-}
-
 function redact(value) {
   return String(value).replace(/(sk-[A-Za-z0-9_-]{8})[A-Za-z0-9_-]+/g, '$1***');
 }
 
-module.exports = { AgentBridge, normalizeCliEvent, redact };
+module.exports = { AgentBridge, normalizeCliEvent, AgentEventAdapter, redact };

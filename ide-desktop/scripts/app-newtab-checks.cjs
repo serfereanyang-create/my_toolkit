@@ -13,7 +13,7 @@ const { createServer } = require('node:http');
  * 这一页的价值恰好不在标记上——「打开」按下去必须真的发生那件事。所以这里
  * 用真实鼠标事件点，然后去查那个能力自己的现场：
  *
- *   - 文件 → 侧栏「文件」变成选中态
+ *   - 文件 → 打开真实文件树
  *   - 终端 → 底部终端挂上来（`.terminal-panel`）
  *   - 浏览器 / 辅助对话 → 右栏那两个面板各自的根节点
  *   - 审查 → 源代码管理面板
@@ -32,7 +32,7 @@ const outsideFile = (context) => {
 };
 
 module.exports = async function runNewTabChecks(context) {
-  const { evaluate, click, waitFor, capture, check, fixture, insertText, sendKey, settle } = context;
+  const { evaluate, click, waitFor, capture, check, fixture, insertText, sendKey, settle, reload } = context;
   const { dialog } = require('electron');
   const probeServer = createServer();
   await new Promise((resolve) => probeServer.listen(0, '127.0.0.1', resolve));
@@ -62,9 +62,26 @@ module.exports = async function runNewTabChecks(context) {
     });
     assert.equal(rendered, true, '新标签页渲染闸');
 
+    await check('插件设置会真实控制新标签页工件入口', async () => {
+      const originalPluginIds = await evaluate('window.zcodeDesktop.settings.get().then(settings => Array.isArray(settings.preferences?.pluginsEnabled) ? settings.preferences.pluginsEnabled : null)');
+      try {
+        await evaluate('window.zcodeDesktop.settings.set({ preferences: { pluginsEnabled: ["documents", "pdf"] } })');
+        await reload();
+        await waitFor('!!document.querySelector(".rail")', '插件设置重载后的应用');
+        await openNewTab();
+        await waitFor('document.querySelectorAll("[data-newtab-artifact]").length === 2', '插件禁用后的工件入口');
+        const artifactIds = await evaluate('[...document.querySelectorAll("[data-newtab-artifact]")].map(button => button.getAttribute("data-newtab-artifact"))');
+        assert.deepEqual(artifactIds, ['pdf', 'documents']);
+      } finally {
+        await evaluate(`window.zcodeDesktop.settings.set({ preferences: { pluginsEnabled: ${JSON.stringify(originalPluginIds)} } })`);
+        await reload();
+        await waitFor('!!document.querySelector(".rail")', '恢复插件设置后的应用');
+      }
+    });
+
     await check('「文件」把侧栏切到真实文件视图', async () => {
       await clickAction('files');
-      await waitFor('document.querySelector(".rail button[aria-label=\\"文件\\"]")?.getAttribute("aria-pressed") === "true"', '文件视图选中');
+      await waitFor('!!document.querySelector(".file-tree")', '文件视图打开');
       assert.equal(await evaluate('!!document.querySelector(".newtab-page")'), false);
     });
 
@@ -76,8 +93,9 @@ module.exports = async function runNewTabChecks(context) {
         const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
         setter.call(input, ${JSON.stringify(deadBrowserUrl)});
         input.dispatchEvent(new Event('input', { bubbles: true }));
-        input.form.requestSubmit();
       })()`);
+      await settle();
+      await evaluate('document.querySelector(".browser-urlbar")?.requestSubmit()');
       await waitFor('!!document.querySelector(".browser-error")', '浏览器加载失败提示');
       assert.match(await evaluate('document.querySelector(".browser-error")?.textContent || ""'), /加载失败|重试/);
       assert.equal(await evaluate('document.querySelector(".browser-error button")?.textContent.trim()'), '重试');

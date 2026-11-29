@@ -37,6 +37,15 @@ describe('artifactTiles', () => {
     expect(artifactTiles([], null)).toEqual([]);
   });
 
+  it('设置里禁用插件后，新标签页不再摆出对应工件入口', () => {
+    const tiles = artifactTiles(
+      ARTIFACT_PLUGIN_IDS.map((id) => def(id, id)),
+      null,
+      ['documents', 'pdf'],
+    );
+    expect(tiles.map((tile) => tile.id)).toEqual(['pdf', 'documents']);
+  });
+
   it('禁用的插件留着格子但标成不可用，并带上原因', () => {
     const tiles = artifactTiles(
       ARTIFACT_PLUGIN_IDS.map((id) => def(id, id)),
@@ -46,6 +55,7 @@ describe('artifactTiles', () => {
         { id: 'spreadsheets', available: true },
         { id: 'documents', available: true },
       ]),
+      ARTIFACT_PLUGIN_IDS,
     );
     const presentations = tiles.find((tile) => tile.id === 'presentations');
     expect(presentations).toMatchObject({ available: false, reason: '需要打开工作区' });
@@ -53,7 +63,7 @@ describe('artifactTiles', () => {
   });
 
   it('格子名用中文标签，不跟着注册表的英文名走', () => {
-    const tiles = artifactTiles([def('presentations', 'Presentations'), def('documents', 'Documents')], null);
+    const tiles = artifactTiles([def('presentations', 'Presentations'), def('documents', 'Documents')], null, ['presentations', 'documents']);
     expect(tiles.map((tile) => tile.name)).toEqual(['演示文稿', 'Word 文档']);
     expect(tiles[0].desc).toBe('Presentations 的描述');
   });

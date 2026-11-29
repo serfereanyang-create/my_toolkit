@@ -62,10 +62,13 @@ export type ArtifactTile = {
 export function artifactTiles(
   defs: readonly PluginDef[],
   status: PluginStatus | null,
+  enabledIds?: readonly string[],
 ): ArtifactTile[] {
   const byId = new Map(defs.map((def) => [def.id, def]));
   const availability = new Map((status?.plugins ?? []).map((entry) => [entry.id, entry]));
+  const enabled = enabledIds ? new Set(enabledIds) : null;
   return ARTIFACT_PLUGIN_IDS.flatMap((id) => {
+    if (enabled && !enabled.has(id)) return [];
     const def = byId.get(id);
     if (!def) return [];
     const entry = availability.get(id);

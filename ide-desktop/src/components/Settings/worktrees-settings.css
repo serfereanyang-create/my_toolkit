@@ -1,0 +1,79 @@
+.worktrees-settings {
+  container-type: inline-size;
+  min-width: 0;
+  color: var(--fg);
+}
+
+.worktrees-settings .settings-page-title { margin-bottom: 12px; }
+.worktrees-intro { margin: 0 0 28px; color: var(--fg-muted); line-height: 1.6; }
+.worktrees-settings .settings-card { box-shadow: none; }
+.worktrees-settings .setting-row { flex-wrap: wrap; gap: 16px; }
+.worktrees-settings .setting-row-text { flex: 1 1 18rem; min-width: 0; }
+.worktrees-settings .setting-row-control { flex: 0 1 18rem; min-width: 0; max-width: 100%; }
+.worktrees-settings .settings-text-field { width: 100%; min-width: 0; max-width: 100%; font: inherit; }
+.worktrees-settings .number-field input { min-height: 2.4em; font: inherit; }
+.worktrees-settings .settings-section-header { flex-wrap: wrap; gap: 12px; }
+.worktrees-settings .settings-section-header-text { flex: 1 1 12rem; min-width: 0; }
+.worktrees-settings .settings-section-title { overflow-wrap: anywhere; }
+
+.worktrees-create { display: flex; align-items: flex-end; flex-wrap: wrap; gap: 12px; }
+.worktrees-name-field { display: grid; flex: 1 1 14rem; gap: 8px; min-width: 0; }
+.worktrees-name-field label { font-weight: 550; }
+.worktrees-create-button { flex: 0 1 auto; }
+.worktrees-help { margin: 10px 0 0; color: var(--fg-muted); font-size: var(--fs-3); line-height: 1.6; overflow-wrap: anywhere; }
+.worktrees-path { min-width: 0; overflow-wrap: anywhere; white-space: normal; user-select: text; }
+
+.worktrees-list { margin: 0; padding: 0; list-style: none; border: 1px solid color-mix(in srgb, var(--fg) 58%, var(--bg-elevated)); border-radius: 12px; background: var(--bg-elevated); }
+.worktrees-entry { display: flex; align-items: center; flex-wrap: wrap; gap: 14px; padding: 18px; }
+.worktrees-entry + .worktrees-entry { border-top: 1px solid var(--border-subtle); }
+.worktrees-entry-details { flex: 1 1 18rem; min-width: 0; }
+.worktrees-entry-heading { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; min-width: 0; }
+.worktrees-entry-heading > svg { flex: none; color: var(--fg-muted); }
+.worktrees-entry-name { font-weight: 600; overflow-wrap: anywhere; min-width: 0; }
+.worktrees-badge { padding: 2px 7px; border-radius: 6px; background: var(--bg-hover); color: var(--fg-muted); font-size: var(--fs-2); line-height: 1.5; }
+.worktrees-entry .worktrees-path { margin: 8px 0 0; color: var(--fg-muted); font-size: var(--fs-3); line-height: 1.6; }
+.worktrees-entry-meta { display: flex; flex-wrap: wrap; gap: 6px 12px; margin: 6px 0 0; color: var(--fg-muted); font-size: var(--fs-2); line-height: 1.5; overflow-wrap: anywhere; }
+.worktrees-entry-meta > span { min-width: 0; }
+.worktrees-entry-meta code { font: inherit; font-family: var(--font-mono); }
+.worktrees-entry-actions { display: flex; flex-wrap: wrap; gap: 8px; min-width: 0; }
+
+.worktrees-settings .worktrees-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 2.4em;
+  max-width: 100%;
+  padding: .45em .8em;
+  border: 1px solid color-mix(in srgb, var(--fg) 58%, var(--bg-elevated));
+  border-radius: 8px;
+  background: var(--bg-elevated);
+  color: var(--fg);
+  font: inherit;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+
+.worktrees-button svg { flex: none; }
+.worktrees-settings .worktrees-button:hover:not(:disabled) { background: var(--bg-hover); }
+.worktrees-settings .worktrees-button:disabled { opacity: .55; cursor: default; }
+.worktrees-settings :is(button, input):focus-visible { outline: 2px solid var(--blue); outline-offset: 3px; }
+.worktrees-message { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px; margin: 0 0 14px; padding: 12px 14px; border: 1px solid var(--border-subtle); border-radius: 8px; color: var(--fg-muted); line-height: 1.6; overflow-wrap: anywhere; }
+.worktrees-message > span { flex: 1 1 15rem; min-width: 0; }
+.worktrees-settings .worktrees-error { color: var(--danger-ink); border-color: color-mix(in srgb, var(--danger) 40%, var(--border-subtle)); }
+.worktrees-spin { animation: worktrees-spin 1s linear infinite; }
+
+@keyframes worktrees-spin { to { transform: rotate(360deg); } }
+
+@container (max-width: 36rem) {
+  .worktrees-settings .setting-row { padding: 16px; }
+  .worktrees-settings .setting-row-text { flex-basis: 100%; }
+  .worktrees-settings .setting-row-control { flex-basis: 100%; justify-content: flex-start; }
+  .worktrees-entry { padding: 16px; }
+  .worktrees-entry-details { flex-basis: 100%; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .worktrees-spin { animation: none; }
+}

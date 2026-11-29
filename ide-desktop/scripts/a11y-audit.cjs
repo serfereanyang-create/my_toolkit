@@ -93,7 +93,7 @@ const verbose = flag('verbose');
 // Which surface family this run covers — see PAGES below. `chat` is the default
 // so `npm run a11y` keeps auditing exactly the surface it audited before.
 const pageName = option('page', 'chat');
-const PAGE_NAMES = ['chat', 'panels', 'settings', 'workspace', 'bg-browser', 'gui-control', 'subagent', 'tasks'];
+const PAGE_NAMES = ['chat', 'panels', 'settings', 'workspace', 'tools', 'results', 'bg-browser', 'gui-control', 'subagent', 'tasks'];
 if (!PAGE_NAMES.includes(pageName)) { console.error(`unknown --page=${pageName}; known: ${PAGE_NAMES.join(', ')}`); process.exit(2); }
 const outDir = path.resolve(root, option('out', path.join('out', 'a11y-audit', pageName === 'chat' ? '' : pageName)));
 fs.mkdirSync(outDir, { recursive: true });
@@ -301,6 +301,90 @@ const PAGES = {
         await settle();
         await sleep(120);
       }
+      await evaluate(RESET_SCROLL);
+    },
+  },
+  tools: {
+    title: '工作区工具抽屉：概览 / 质量 / 变更 / 审查 / 预览 / 技能 / 教训 / 结构 / 子智能体',
+    route: '/__a11y-audit/tools',
+    entry: '/scripts/workspace-tools-preview.tsx',
+    cases: [
+      { name: 'overview/ready', tab: '概览', selector: '.workspace-tools-hero strong', text: '工作区已就绪' },
+      { name: 'overview/running', tab: '概览', selector: '.workspace-tools-hero strong', text: '任务执行中' },
+      { name: 'overview/offline', tab: '概览', selector: '.workspace-tools-hero strong', text: '未连接' },
+      { name: 'quality', tab: '质量', selector: '.workspace-tools-empty strong', text: '质量工作台' },
+      { name: 'changes/pending', tab: '变更', selector: '.workspace-tools-hero strong', text: '3 项变更待审批' },
+      { name: 'changes/empty', tab: '变更', selector: '.workspace-tools-empty strong', text: 'Git 变更' },
+      { name: 'preview/open', tab: '预览', selector: '.workspace-tools-empty > span', text: '共 2 个标签' },
+      { name: 'preview/closed', tab: '预览', selector: '.workspace-tools-empty > span', text: '打开已有预览栏' },
+      { name: 'review/data', tab: '审查', selector: '.review-item-head', text: 'session.ts', required: '.review-finding' },
+      { name: 'review/expanded', tab: '审查', selector: '.review-item-head', text: 'session.ts', required: '.review-finding', expand: '.review-item-head', expanded: '.review-item-body' },
+      { name: 'skills/data', tab: '技能', selector: '.skill-panel-item-head', text: 'review-workspace' },
+      { name: 'skills/expanded', tab: '技能', selector: '.skill-panel-item-head', text: 'review-workspace', expand: '.skill-panel-item-head', expanded: '.skill-panel-item-body' },
+      { name: 'reflections/data', tab: '教训', selector: '.reflection-panel-item', text: '恢复会话' },
+      { name: 'audit/data', tab: '结构', selector: '.audit-panel-row', text: 'SessionRecoveryPanel.tsx', required: '.audit-panel-stats' },
+      { name: 'subagents/data', tab: '子智能体', selector: '.subagent-item-head', text: '梳理模块依赖', required: '.sup-panel' },
+      { name: 'subagents/expanded', tab: '子智能体', selector: '.subagent-item-head', text: '梳理模块依赖', required: '.sup-panel', expand: '.subagent-item-head', expanded: '.subagent-item-body pre' },
+    ],
+    viewports: [{ width: 1440, height: 960 }, { width: 1100, height: 720 }],
+    borderSelectors: ['body *'],
+    reload: false,
+    selfTest: 'window.workspaceToolsPreview.reset("overview/ready")',
+    prepare: async (item) => {
+      await evaluate(`window.workspaceToolsPreview.reset(${JSON.stringify(item.name)})`);
+      await settle();
+      await evaluate(RESET_SCROLL);
+      await evaluate(`(async () => {
+        const item = ${JSON.stringify(item)};
+        const panel = document.querySelector('.workspace-tools-panel');
+        if (!panel) throw new Error('Workspace tools drawer is missing');
+        const button = [...panel.querySelectorAll('.workspace-tools-tab')].find(node => node.querySelector('span')?.textContent.trim() === item.tab);
+        if (!button) throw new Error('Workspace tools tab is missing: ' + item.tab);
+        button.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+        button.click();
+        const waitFor = async (selector, text = '') => {
+          for (let attempt = 0; attempt < 80; attempt += 1) {
+            const error = panel.querySelector('[role="alert"]');
+            if (error) throw new Error('Workspace tools failed to load ' + item.name + ': ' + error.textContent);
+            const element = panel.querySelector(selector);
+            if (element && element.textContent.includes(text) && element.getBoundingClientRect().width > 0 && element.getBoundingClientRect().height > 0) return element;
+            await new Promise(resolve => setTimeout(resolve, 50));
+          }
+          throw new Error('Workspace tools content is missing: ' + item.name + ' ' + selector);
+        };
+        let target = await waitFor(item.selector, item.text);
+        if (item.required) await waitFor(item.required);
+        if (item.expand) {
+          const expand = await waitFor(item.expand);
+          expand.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+          expand.click();
+          target = await waitFor(item.expanded);
+        }
+        target.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        const active = panel.querySelector('.workspace-tools-tab.active span');
+        const box = target.getBoundingClientRect();
+        const bodyBox = panel.querySelector('.workspace-tools-body').getBoundingClientRect();
+        if (active?.textContent.trim() !== item.tab || box.bottom <= Math.max(0, bodyBox.top) || box.top >= Math.min(innerHeight, bodyBox.bottom) || box.right <= bodyBox.left || box.left >= Math.min(innerWidth, bodyBox.right)) {
+          throw new Error('Workspace tools case is not visible: ' + item.name);
+        }
+      })()`);
+      await settle();
+    },
+  },
+  results: {
+    title: '结果栏：通用入口 / 文档 / 表格 / 演示 / 网页工具栏 / 错误 / 分屏',
+    route: '/__a11y-audit/results',
+    entry: '/scripts/results-preview.tsx',
+    cases: ['empty', 'document', 'spreadsheet', 'slides', 'browser', 'error', 'grid'].map(stage => ({ name: stage, stage })),
+    viewports: [{ width: 1440, height: 960 }, { width: 760, height: 720 }],
+    borderSelectors: ['.sidebar-apps-header', '.preview-tabbar', '.preview-toolbar', '.preview-error'],
+    reload: false,
+    selfTest: 'window.resultsPreview.stage("empty")',
+    prepare: async item => {
+      const width = await evaluate('innerWidth < 900 ? 300 : 420');
+      await evaluate(`window.resultsPreview.stage(${JSON.stringify(item.stage)}, ${width})`);
+      await settle();
       await evaluate(RESET_SCROLL);
     },
   },

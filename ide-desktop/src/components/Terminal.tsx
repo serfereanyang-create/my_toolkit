@@ -20,10 +20,11 @@ function shortCwd(cwd: string): string {
   return parts.length ? parts[parts.length - 1] : cwd;
 }
 
-export function Terminal({ cwd, onClose, onCaptureOutput }: {
+export function Terminal({ cwd, onClose, onCaptureOutput, remoteConnection }: {
   cwd?: string;
   onClose: () => void;
   onCaptureOutput?: (text: string) => void;
+  remoteConnection?: { id: string; token: number };
 }) {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const tabsRef = useRef<Map<string, TermTab>>(new Map());
@@ -31,6 +32,7 @@ export function Terminal({ cwd, onClose, onCaptureOutput }: {
   const [activeId, setActiveId] = useState<string>('');
   const [creating, setCreating] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const lastRemoteToken = useRef<number | null>(null);
 
   const terminalTheme = () => {
     const dark = typeof document !== 'undefined' && document.documentElement.dataset.theme === 'dark';
@@ -74,12 +76,12 @@ export function Terminal({ cwd, onClose, onCaptureOutput }: {
     return off;
   }, []);
 
-  async function createTab() {
+  async function createTab(connectionId?: string) {
     setCreating(true);
     setError(null);
     let term: Xterm | null = null;
     try {
-      const result = await desktop.terminal.create({ cwd });
+      const result = await desktop.terminal.create({ cwd, ...(connectionId ? { connectionId } : {}) });
       term = new Xterm({
         fontFamily: "'JetBrains Mono', 'Cascadia Code', 'SFMono-Regular', 'Noto Sans Mono CJK SC', Consolas, monospace",
         fontSize: codeFontSize(), cursorBlink: true,
@@ -97,7 +99,7 @@ export function Terminal({ cwd, onClose, onCaptureOutput }: {
        */
       term.attachCustomKeyEventHandler((event) => !(event.ctrlKey && !event.shiftKey && !event.altKey && !event.metaKey && (event.key === 't' || event.key === 'T')));
       const onData = term.onData((data) => { void desktop.terminal.write(result.id, data); });
-      const tab: TermTab = { id: result.id, title: shortCwd(result.cwd), term, fit, disposeData: () => onData.dispose() };
+      const tab: TermTab = { id: result.id, title: result.title || shortCwd(result.cwd), term, fit, disposeData: () => onData.dispose() };
       tabsRef.current.set(result.id, tab);
       setTabs((prev) => [...prev, { id: result.id, title: tab.title }]);
       setActiveId(result.id);
@@ -108,6 +110,12 @@ export function Terminal({ cwd, onClose, onCaptureOutput }: {
       setCreating(false);
     }
   }
+
+  useEffect(() => {
+    if (!remoteConnection || lastRemoteToken.current === remoteConnection.token) return;
+    lastRemoteToken.current = remoteConnection.token;
+    void createTab(remoteConnection.id);
+  }, [remoteConnection]);
 
   function closeTab(id: string) {
     const tab = tabsRef.current.get(id);

@@ -1,0 +1,58 @@
+'use strict';
+require('./lib/probe-guard.cjs');
+const { app } = require('electron');
+const assert = require('node:assert/strict');
+const fs = require('node:fs/promises');
+const { mkdirSync } = require('node:fs');
+const path = require('node:path');
+const sharp = require('sharp');
+const { createBackgroundBrowserService } = require('../electron/background-browser.cjs');
+const root = path.resolve(__dirname, '..');
+const output = path.join(root, 'out', 'browser-frame-review');
+mkdirSync(path.join(output, 'profile'), { recursive: true });
+app.setPath('userData', path.join(output, 'profile'));
+app.disableHardwareAcceleration();
+app.on('window-all-closed', () => {});
+const service = createBackgroundBrowserService();
+const reports = [];
+let browserId;
+let failed = false;
+const call = (operation, input = {}) => service.execute({ sessionId: 'browser-frame-review', workspaceRoot: output, tool: `background_browser_${operation}`, input: { browserId, ...input } });
+app.whenReady().then(async () => {
+  await fs.mkdir(output, { recursive: true });
+  await fs.copyFile(path.join(root, 'tests', 'fixtures', 'background-app', 'frame-page.html'), path.join(output, 'frame-page.html'));
+  const opened = await call('open', { path: 'frame-page.html' });
+  assert.equal(opened.ok, true, opened.output);
+  browserId = opened.data.browserId;
+  const colors = { red: [190,20,35], green: [30,160,70], blue: [25,70,195] };
+  for (const [index, color] of ['green','blue','red','blue','green','red'].entries()) {
+    assert.equal((await call('click', { selector: `#${color}` })).ok, true);
+    const shot = await call('screenshot');
+    assert.equal(shot.ok, true, shot.output);
+    const png = Buffer.from(shot.data.computerImage.data, 'base64');
+    const { data, info } = await sharp(png).removeAlpha().raw().toBuffer({ resolveWithObject: true });
+    const offset = (Math.floor(info.height*0.6)*info.width+Math.floor(info.width*0.1))*3;
+    const rgb = [...data.subarray(offset, offset+3)];
+    assert.ok(rgb.every((channel, channelIndex) => Math.abs(channel-colors[color][channelIndex])<8), `${color}: actual=${rgb}`);
+    assert.deepEqual(await fs.readFile(path.join(output, shot.data.computerImage.path)), png);
+    reports.push({ color, index, rgb });
+    console.log(`PASS BROWSER FRAME ${index}-${color}: ${rgb}`);
+  }
+  assert.equal((await call('click', { selector: '#show' })).ok, true);
+  assert.equal((await call('click', { selector: '#fail' })).ok, true);
+  const shot = await call('screenshot');
+  assert.equal(shot.ok, true, shot.output);
+  const png = Buffer.from(shot.data.computerImage.data, 'base64');
+  const pixels = await sharp(png).removeAlpha().raw().toBuffer();
+  let redPixels=0;
+  for(let offset=0;offset<pixels.length;offset+=3) if(Math.abs(pixels[offset]-180)<8&&Math.abs(pixels[offset+1]-35)<8&&Math.abs(pixels[offset+2]-35)<8) redPixels+=1;
+  assert.ok(redPixels>20, `Current error text missing from hidden browser PNG: ${redPixels}`);
+  await fs.writeFile(path.join(output, 'overlay-failed.png'), png);
+  reports.push({ label: 'backdrop-filter error state', redPixels });
+  console.log(`PASS BROWSER FRAME overlay error text: ${redPixels} pixels`);
+}).catch(error => { failed=true; console.error(error.stack||error); reports.push({ ok:false,error:error.stack }); }).finally(async () => {
+  await service.disposeAll();
+  await fs.mkdir(output,{recursive:true});
+  await fs.writeFile(path.join(output,'results.json'),JSON.stringify({reports},null,2));
+  app.exit(failed?1:0);
+});

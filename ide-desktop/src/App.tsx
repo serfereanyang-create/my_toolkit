@@ -1,9 +1,16 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState } from 'react';
 import { matchAction, resolveBindings, serializeChord } from './lib/keybindings';
 import { applyBackground, normalizeBlur, normalizeDim, normalizeScope, readBackground } from './lib/background';
-import { FolderOpen, MessageSquare, Files as FilesIcon, Settings as SettingsIcon, CalendarClock, GitBranch, FileCode, Gauge, Search, Braces, BookmarkCheck, History, BarChart3, StickyNote, Monitor, BrainCircuit, LayoutGrid } from 'lucide-react';
+import { FolderOpen, MessageSquare, Files as FilesIcon, Settings as SettingsIcon, CalendarClock, GitBranch, FileCode, Gauge, Search, Braces, BookmarkCheck, History, BarChart3, BrainCircuit, LayoutGrid, PanelLeft } from 'lucide-react';
+import { BootPlaceholder } from './components/BootPlaceholder';
+import { WindowToolbar } from './components/WindowToolbar';
+import { useViewHistory } from './lib/useViewHistory';
+import type { WindowMenuAction } from './lib/ipc';
+import { InlineNotice } from './components/InlineNotice';
+import { TaskFilesCard } from './components/TaskFilesCard';
+import { currentTaskFiles, type TaskFile } from './lib/taskFiles';
+import { applyDesktopAppearance } from './lib/desktopAppearance';
 import { AutomationPanel } from './components/AutomationPanel';
-import { GuiControlPanel } from './components/GuiControlPanel';
 import { MemoryPanel } from './components/MemoryPanel';
 import { CodeReviewPanel } from './components/CodeReviewPanel';
 import { Composer } from './components/Composer';
@@ -16,22 +23,20 @@ import { FileTree } from './components/FileTree';
 import { GitPanel } from './components/GitPanel';
 import { GitCapsule } from './components/GitCapsule';
 import { InspectorSidebar } from './components/InspectorSidebar';
-import { ContextSidebar } from './components/ContextSidebar';
 import type { InspectorLevel } from './lib/inspectorNav';
 import { HelpOverlay, type HelpOverlayTab } from './components/HelpOverlay';
 import { InfoPanel } from './components/InfoPanel';
 import { PerformancePanel } from './components/PerformancePanel';
-import { PreviewSidebar } from './components/Preview/PreviewSidebar';
 import { QualityDashboard } from './components/QualityDashboard';
 import { RefactorPanel } from './components/RefactorPanel';
 import { SideChatPanel } from './components/SideChatPanel';
 import { BrowserPanel } from './components/BrowserPanel';
 import { WorkDetailsPanel } from './components/WorkDetailsPanel';
-import { WorkspaceToolsPanel } from './components/WorkspaceToolsPanel';
+import { PreviewSidebar } from './components/Preview/PreviewSidebar';
+import { TaskStatus } from './components/TaskStatus';
 import { Rail } from './components/Rail';
 import { NewTabPage } from './components/NewTabPage';
 import { ARTIFACT_FILTERS, artifactTiles, toWorkspaceRelative, type ArtifactPluginId, type ArtifactTile, type NewTabAction } from './lib/newTab';
-import { buildContextPanel, sessionOutputs } from './lib/contextSidebar';
 import { CommandPalette, buildCommands, type CommandEntry } from './components/CommandPalette';
 import { QuickOpen } from './components/QuickOpen';
 import { SearchPanel } from './components/SearchPanel';
@@ -39,19 +44,18 @@ import { SnippetsPanel } from './components/SnippetsPanel';
 import { BookmarksPanel } from './components/BookmarksPanel';
 import { FileHistoryPanel } from './components/FileHistoryPanel';
 import { CodeStatsPanel } from './components/CodeStatsPanel';
-import { SessionNotesDrawer, NOTES_DRAFT_KEY, NOTES_WIDTH } from './components/SessionNotesDrawer';
 import { SettingsView, type SettingsNavId } from './components/Settings/SettingsView';
 import { PetReopenButton, PetWidget, type PetSignal } from './components/PetWidget';
-import { TaskCard } from './components/TaskCard';
 import { Terminal } from './components/Terminal';
 import { TerminalFloat } from './components/TerminalFloat';
-import { ToastLayer, appNotice } from './components/ToastLayer';
+import { appNotice } from './components/ToastLayer';
 import { ApprovalModal } from './components/ApprovalModal';
 import { GuardConfirmationModal } from './components/GuardConfirmationModal';
 import { ConfirmDialog } from './components/ConfirmDialog';
 import { SaveConflictDialog } from './components/SaveConflictDialog';
 import { useEditorSave } from './lib/useEditorSave';
 import { cueForEvent, playCue, soundVolume } from './lib/notifySounds';
+import { isHiddenAgentError } from './lib/runtimeDiagnostics';
 import { Welcome } from './components/Welcome';
 import { desktop } from './lib/ipc';
 import { settingsPatch, type SettingsPatch } from './lib/settingsPatch';
@@ -62,23 +66,30 @@ import { returnedQueueMessages } from './lib/cancelledQueue';
 import { decideQueuePump, pumpSessionId } from './lib/queuePump';
 import { setLanguageWorkspaceRoot } from './lib/languageProviders';
 import { transcriptFileName, transcriptToMarkdown } from './lib/transcriptExport';
-import { loadRecent, rankRecent, touchRecent, type RecentFile } from './lib/recentFiles';
 import type { MentionItem } from './components/MentionPicker';
 import { terminalMentionContext } from './lib/terminalOutput';
 import { composerDraftScope, createComposerDraftStore, type ComposerSubmission } from './lib/composerDraft';
-import type { ChatItem, ReasoningEffort, SessionMeta, ThemeMode, ToolScope } from './types';
+import type { BrowserAnnotation, ChatItem, ReasoningEffort, SessionMeta, ThemeMode, ToolScope } from './types';
 import { applyToolScopeChange, parseToolScopeEvent, recordToolScopeResolution } from './lib/toolScope';
 import { decideSpawnSettingsApply } from './lib/spawnSettings';
 import { submitGuardResponse } from './lib/guardResponse';
-import { normalizePetSettings, readPetSettings, writePetSettings, type PetSettings } from './lib/pet';
+import { normalizePetSettings, PET_FRONTEND_ENABLED, readPetSettings, writePetSettings, type PetSettings } from './lib/pet';
+import { useWorkArea } from './lib/useWorkArea';
+import { workspaceLayout, readPreviewWidth, PREVIEW_WIDTH_KEY } from './lib/workspaceLayout';
+import { normalizeInterfaceLanguage } from './components/Settings/prefs';
+import { DEFAULT_ENABLED_IDS } from './lib/plugins';
 
-type MainView = 'newtab' | 'chat' | 'files' | 'search' | 'snippets' | 'bookmarks' | 'history' | 'stats' | 'git' | 'automation' | 'settings' | 'editor' | 'quality' | 'computer' | 'memory';
+type MainView = 'newtab' | 'chat' | 'files' | 'search' | 'snippets' | 'bookmarks' | 'history' | 'stats' | 'git' | 'automation' | 'settings' | 'editor' | 'quality' | 'memory';
 type QualityOverlay = 'review' | 'coverage' | 'performance' | 'refactor' | null;
+
+type ToastSessionTarget = { sessionId: string; workspaceRoot: string; sequence: number; running: boolean };
 
 function applyTheme(theme: ThemeMode | undefined) {
   const resolved = theme === 'dark' || theme === 'light'
     ? theme
-    : (window.matchMedia?.('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+    : theme === 'system'
+      ? (window.matchMedia?.('(prefers-color-scheme: dark)').matches ? 'dark' : 'light')
+      : 'dark';
   document.documentElement.dataset.theme = resolved;
 }
 
@@ -90,21 +101,50 @@ function cleanIpcError(error: unknown): string {
   return (match ? match[1] : raw).trim() || '未知错误';
 }
 
+// Keep the last visible conversation per workspace so a renderer restart does
+// not strand the user on the overview page with an empty chat. The conversation
+// itself remains authoritative on disk; this value is only the selection to
+// reopen after startup.
+const ACTIVE_SESSION_KEY = 'yoycode.active-session.v1:';
+function activeSessionStorageKey(workspaceRoot: string) {
+  return `${ACTIVE_SESSION_KEY}${workspaceRoot.replace(/\\/g, '/').toLowerCase()}`;
+}
+function readRememberedSession(workspaceRoot: string): string | null {
+  try {
+    const value = window.localStorage.getItem(activeSessionStorageKey(workspaceRoot));
+    return value && value.trim() ? value : null;
+  } catch {
+    return null;
+  }
+}
+function rememberSession(workspaceRoot: string, sessionId: string) {
+  try { window.localStorage.setItem(activeSessionStorageKey(workspaceRoot), sessionId); } catch { /* storage is optional */ }
+}
+function forgetRememberedSession(workspaceRoot: string) {
+  try { window.localStorage.removeItem(activeSessionStorageKey(workspaceRoot)); } catch { /* storage is optional */ }
+}
+
 export default function App() {
-  const [state, dispatch] = useReducer(appReducer, initialState);
+  const [state, dispatch] = useReducer(appReducer, initialState, initial => ({ ...initial, preview: { ...initial.preview, width: readPreviewWidth(window.localStorage) ?? initial.preview.width } }));
+  const [previewWidthCustomized, setPreviewWidthCustomized] = useState(() => readPreviewWidth(window.localStorage) !== null);
   const [sessions, setSessions] = useState<SessionMeta[]>([]);
-  const [mainView, setMainView] = useState<MainView>('chat');
+  const { view: mainView, setView: setMainView, back: goBack, forward: goForward, canGoBack, canGoForward } = useViewHistory<MainView>('chat');
   // 新标签页的工件格来自插件注册表（不是写死的四张图）：插件被禁用或宿主缺
   // 依赖时，这一页必须跟着变灰，所以每次进入这一页都重新读一次。
   const [newTabArtifacts, setNewTabArtifacts] = useState<ArtifactTile[]>([]);
+  const configuredPluginIds = state.settings?.preferences?.pluginsEnabled;
+  const newTabEnabledIds = Array.isArray(configuredPluginIds)
+    ? configuredPluginIds.filter((id): id is string => typeof id === 'string')
+    : DEFAULT_ENABLED_IDS;
+  const newTabEnabledKey = newTabEnabledIds.join('\u001f');
   useEffect(() => {
     if (mainView !== 'newtab') return;
     let cancelled = false;
     Promise.all([desktop.plugins.catalog(), desktop.plugins.status()])
-      .then(([defs, status]) => { if (!cancelled) setNewTabArtifacts(artifactTiles(defs, status)); })
+      .then(([defs, status]) => { if (!cancelled) setNewTabArtifacts(artifactTiles(defs, status, newTabEnabledIds)); })
       .catch(() => { if (!cancelled) setNewTabArtifacts([]); });
     return () => { cancelled = true; };
-  }, [mainView]);
+  }, [mainView, newTabEnabledKey]);
   // Quality workspace: sub-panels open as overlays above the dashboard view.
   const [qualityOverlay, setQualityOverlay] = useState<QualityOverlay>(null);
   // Line-reveal request from quality panels into the Monaco editor.
@@ -122,45 +162,121 @@ export default function App() {
     if (state.workspaceRoot) void composerDrafts.load(state.workspaceRoot);
   }, [state.workspaceRoot, composerDrafts]);
   const [booting, setBooting] = useState(true);
+  // Per-session inspector: the right column opened from the conversation's Git
+  // capsule. Its navigation stack lives in the component (lib/inspectorNav).
+  const [inspectorOpen, setInspectorOpen] = useState(false);
+  // Keep the inspector a sidebar at normal desktop widths. It remains
+  // draggable, but a stale/oversized width must never turn it into a second
+  // main column beside the output preview.
+  const [inspectorWidth, setInspectorWidth] = useState(380);
+  // Which level the capsule asked for; consumed when the inspector opens.
+  const [inspectorLevel, setInspectorLevel] = useState<InspectorLevel | undefined>(undefined);
+  const [inspectorNonce, setInspectorNonce] = useState(0);
+  const [viewportWidth, setViewportWidth] = useState(() => window.innerWidth);
+  const [sidebarHidden, setSidebarHidden] = useState(false);
+  const auxRequested = state.preview.open ? (previewWidthCustomized ? state.preview.width : NaN)
+    : state.browserOpen ? state.browserWidth : state.sideChatOpen ? state.sideChatWidth : inspectorOpen ? inspectorWidth : null;
+  const shellLayout = workspaceLayout(viewportWidth, state.sidebarWidth, sidebarHidden, auxRequested);
+  const narrow = shellLayout.drawer;
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const effectiveDrawerOpen = narrow && drawerOpen && !shellLayout.overlay;
+  const toggleSidebar = useCallback(() => {
+    if (narrow) setDrawerOpen(current => !current);
+    else setSidebarHidden(current => !current);
+  }, [narrow]);
+  const mainContentRef = useRef<HTMLDivElement>(null);
+  const sidebarToggleRef = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    let frame = 0;
+    const update = () => { cancelAnimationFrame(frame); frame = requestAnimationFrame(() => setViewportWidth(window.innerWidth)); };
+    window.addEventListener('resize', update);
+    return () => { window.removeEventListener('resize', update); cancelAnimationFrame(frame); };
+  }, []);
+  useEffect(() => { setDrawerOpen(false); }, [mainView, state.activeSessionId, narrow, shellLayout.overlay]);
+  useLayoutEffect(() => {
+    if (!effectiveDrawerOpen) return;
+    const main = mainContentRef.current;
+    const rail = document.getElementById('session-sidebar');
+    if (!main || !rail) return;
+    const previousFocus = document.activeElement as HTMLElement | null;
+    const auxPane = document.querySelector<HTMLElement>('.preview-sidebar, .inspector, .browser-panel, .side-chat-panel');
+    main.setAttribute('inert', ''); if (auxPane) auxPane.inert = true;
+    const focusable = () => [...rail.querySelectorAll<HTMLElement>('button:not(:disabled), a[href], input:not(:disabled), [tabindex="0"]')]
+      .filter(node => node.getClientRects().length > 0);
+    focusable()[0]?.focus();
+    const onKey = (event: KeyboardEvent) => {
+      if (event.defaultPrevented) return;
+      if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); setDrawerOpen(false); }
+      if (event.key !== 'Tab') return;
+      const controls = focusable();
+      const first = controls[0], last = controls[controls.length - 1];
+      if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last?.focus(); }
+      else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first?.focus(); }
+    };
+    document.addEventListener('keydown', onKey);
+    return () => {
+      main.removeAttribute('inert'); if (auxPane) auxPane.inert = false;
+      document.removeEventListener('keydown', onKey);
+      if (previousFocus?.isConnected && previousFocus.getClientRects().length) previousFocus.focus();
+      else sidebarToggleRef.current?.focus();
+    };
+  }, [effectiveDrawerOpen]);
+  useLayoutEffect(() => {
+    if (!shellLayout.overlay || mainView === 'settings' || !state.workspaceRoot) return;
+    const pane = document.querySelector<HTMLElement>(state.preview.open ? '.preview-sidebar' : state.browserOpen ? '.browser-panel' : state.sideChatOpen ? '.side-chat-panel' : '.inspector');
+    const main = mainContentRef.current;
+    const toolbar = document.querySelector<HTMLElement>('.window-toolbar');
+    if (!pane || !main) return;
+    const previousFocus = document.activeElement as HTMLElement | null;
+    const controls = () => [...pane.querySelectorAll<HTMLElement>('button:not(:disabled), input:not(:disabled), a[href], [tabindex="0"]')].filter(n => n.getClientRects().length > 0);
+    main.inert = true; if (toolbar) toolbar.inert = true;
+    const managedRole = !state.preview.open;
+    const previousRole = pane.getAttribute('role');
+    if (managedRole) { pane.setAttribute('role', 'dialog'); pane.setAttribute('aria-modal', 'true'); }
+    controls()[0]?.focus();
+    const onKey = (event: KeyboardEvent) => {
+      if (event.defaultPrevented) return;
+      if (event.key === 'Escape') {
+        event.preventDefault(); event.stopPropagation();
+        if (state.preview.open) dispatch({ type: 'preview/toggle' });
+        else if (state.browserOpen) dispatch({ type: 'browser/toggle' });
+        else if (state.sideChatOpen) dispatch({ type: 'sidechat/toggle' });
+        else setInspectorOpen(false);
+      }
+      if (event.key === 'Tab') {
+        const items = controls(), first = items[0], last = items.at(-1);
+        if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last?.focus(); }
+        else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first?.focus(); }
+      }
+    };
+    document.addEventListener('keydown', onKey);
+    return () => {
+      main.inert = false; if (toolbar) toolbar.inert = false;
+      if (managedRole) { pane.removeAttribute('aria-modal'); if (previousRole) pane.setAttribute('role', previousRole); else pane.removeAttribute('role'); }
+      document.removeEventListener('keydown', onKey);
+      if (previousFocus?.isConnected && previousFocus.getClientRects().length && !previousFocus.closest('[inert]')) previousFocus.focus();
+      else main.querySelector<HTMLTextAreaElement>('textarea')?.focus();
+    };
+  }, [shellLayout.overlay, state.preview.open, state.browserOpen, state.sideChatOpen, mainView, state.workspaceRoot]);
   const [settingsPage, setSettingsPage] = useState<SettingsNavId | undefined>(undefined);
   // Terminal output ring-buffer for @terminal mention
   const [terminalOutput, setTerminalOutput] = useState<string>('');
   // Floating terminal window (command palette → "Toggle Floating Terminal").
   const [terminalFloatOpen, setTerminalFloatOpen] = useState(false);
+  const [remoteTerminalRequest, setRemoteTerminalRequest] = useState<{ id: string; token: number } | undefined>();
   // Info panel visibility
   const [infoPanelOpen] = useState(false);
-  const [workspaceToolsOpen, setWorkspaceToolsOpen] = useState(false);
-  const [workspaceToolsWidth, setWorkspaceToolsWidth] = useState(420);
-  // Per-session inspector: the right column opened from the conversation's Git
-  // capsule. Its navigation stack lives in the component (lib/inspectorNav).
-  const [inspectorOpen, setInspectorOpen] = useState(false);
-  const [inspectorWidth, setInspectorWidth] = useState(400);
-  // Which level the capsule asked for; consumed when the inspector opens.
-  const [inspectorLevel, setInspectorLevel] = useState<InspectorLevel | undefined>(undefined);
-  const [inspectorNonce, setInspectorNonce] = useState(0);
   // Ctrl+O: Codex-style global expand/collapse of every tool step detail.
   const [detailsExpanded, setDetailsExpanded] = useState(false);
   // Iteration 2: fuzzy command palette (Ctrl+Shift+P).
   const [paletteOpen, setPaletteOpen] = useState(false);
-  // Iteration 10: session notes drawer.
-  const [notesOpen, setNotesOpen] = useState(false);
-  const [notesDraft, setNotesDraft] = useState(false);
   const [workspaceConfirm, setWorkspaceConfirm] = useState<'dirty' | 'running' | null>(null);
-  // The drawer only mounts while open, so it cannot report its draft while
-  // closed. Seed the flag from the same localStorage key it writes, and read it
-  // again whenever the drawer closes, so the dot outlives a close/reopen.
-  useEffect(() => {
-    if (notesOpen) return;
-    setNotesDraft(Boolean(localStorage.getItem(NOTES_DRAFT_KEY)?.trim()));
-  }, [notesOpen]);
+  const workspaceConfirmTargetRef = useRef<string | null>(null);
   // Iteration 13: recently-opened files (per workspace, localStorage-backed).
-  const [recentFiles, setRecentFiles] = useState<RecentFile[]>([]);
   // Iteration 17: Ctrl+P quick-open file palette.
   const [quickOpen, setQuickOpen] = useState(false);
   // Iteration 18: workspace session tags (sessionId -> tags[]).
   const [sessionTags, setSessionTags] = useState<Record<string, string[]>>({});
-  // 子智能体目录: number of subagents currently running, for the tab badge.
-  const [runningSubagentCount, setRunningSubagentCount] = useState(0);
   const [petSignal, setPetSignal] = useState<PetSignal>(null);
   const [petSettings, setPetSettings] = useState<PetSettings>(() => readPetSettings(window.localStorage));
 
@@ -170,20 +286,6 @@ export default function App() {
       writePetSettings(next, window.localStorage);
       return next;
     });
-  }, []);
-
-  // Track running subagents from the agent stream. The directory panel polls
-  // the store for its own list; this counter exists so the badge is right even
-  // while the panel is closed.
-  useEffect(() => {
-    const off = desktop.agent.onEvent((event) => {
-      if (event.type === 'subagent_started') setRunningSubagentCount((n) => n + 1);
-      else if (event.type === 'subagent_done') setRunningSubagentCount((n) => Math.max(0, n - 1));
-      // A dead bridge can never send the matching done events, so clear the
-      // counter instead of leaving a badge stuck on a finished run.
-      else if (event.type === 'agent_offline') setRunningSubagentCount(0);
-    });
-    return off;
   }, []);
 
   // Reload tags when the workspace changes; they live in a workspace sidecar.
@@ -212,10 +314,6 @@ export default function App() {
     }
   }
 
-  // Reload the recent list whenever the workspace changes (iteration 13).
-  useEffect(() => {
-    setRecentFiles(state.workspaceRoot ? rankRecent(loadRecent(state.workspaceRoot)) : []);
-  }, [state.workspaceRoot]);
   // Editor state
   const [openFiles, setOpenFiles] = useState<OpenFile[]>([]);
   const openFilesRef = useRef(openFiles);
@@ -227,6 +325,7 @@ export default function App() {
   const pendingRestartRef = useRef(new Map<string, string>());
   const inspectingProjects = useRef(new Set<string>());
   const switchingSessionRef = useRef(false);
+  const [sessionSwitching, setSessionSwitching] = useState(false);
   const switchSequenceRef = useRef(0);
   const approvingRequests = useRef(new Set<string>());
   // Closes the window between writing a prompt to the bridge and the CLI's
@@ -235,10 +334,17 @@ export default function App() {
   const sendInFlightRef = useRef(new Set<string>());
   const pendingSubmissionRef = useRef<{ cancelled: boolean; sequence: number; root: string } | null>(null);
   const queueLoadedRootRef = useRef('');
+  const settingsSaveQueueRef = useRef<Promise<void>>(Promise.resolve());
   const [activeFile, setActiveFile] = useState<string | null>(null);
-
+  const restoredWorkspaceSessionsRef = useRef(new Set<string>());
   const stateRef = useRef(state);
+  useWorkArea(state.workspaceRoot, state.activeSessionId, dispatch);
   stateRef.current = state;
+  useEffect(() => {
+    const onNotificationClick = desktop.agent.onNotificationClick;
+    if (typeof onNotificationClick !== 'function') return;
+    return onNotificationClick((sessionId) => focusToastSession(sessionId));
+  }, []);
   useEffect(() => {
     const root = state.workspaceRoot;
     queueLoadedRootRef.current = '';
@@ -271,7 +377,7 @@ export default function App() {
     desktop.settings.get().then((settings) => {
       dispatch({ type: 'settings/loaded', settings });
       applyTheme(settings.preferences?.theme);
-    });
+    }).catch(error => appNotice('读取设置失败', cleanIpcError(error), 'error'));
     // Auto-restore the last *project* workspace. Main never roots at the home
     // directory anymore: when there is nothing usable it returns root:null and
     // we pop the folder picker once, because a home-dir workspace silently
@@ -319,8 +425,20 @@ export default function App() {
       const scopeResolution = parseToolScopeEvent(event);
       if (scopeResolution) recordToolScopeResolution(scopeResolution);
       dispatch({ type: 'agent/event', event });
-      if (event.type === 'turn_done') setPetSignal({ kind: event.status === 'error' ? 'failed' : 'done', nonce: Date.now() });
-      else if (event.type === 'error') setPetSignal({ kind: 'failed', nonce: Date.now() });
+      if (event.type === 'turn_done') {
+        if (event.status !== 'error' || !isHiddenAgentError({ ...event, message: event.reason })) {
+          setPetSignal({ kind: event.status === 'error' ? 'failed' : 'done', nonce: Date.now() });
+        }
+      } else if (event.type === 'error' && !isHiddenAgentError(event)) {
+        setPetSignal({ kind: 'failed', nonce: Date.now() });
+      }
+      // A newly created session is written by the CLI before its first
+      // `turn_done`, while the initial refresh can race that write. Refresh
+      // after the bridge is adopted and after the first turn settles so the
+      // current conversation appears in the rail without requiring a reload.
+      if (event.type === 'bridge_ready' || event.type === 'turn_done') {
+        void desktop.sessions.list().then(setSessions).catch(() => undefined);
+      }
       // System notification cues (WebAudio): confirmation needed / task done
       // / error. Volume 0 (sounds off) short-circuits; auto-decided approvals
       // are silent by design. Never throws.
@@ -399,21 +517,20 @@ export default function App() {
 
   // Apply the persisted theme to the document root. 'system' follows the OS
   // preference live; 'light'/'dark' pin an explicit token set (see styles.css).
-  const theme = state.settings?.preferences?.theme ?? 'system';
+  const theme = state.settings?.preferences?.theme ?? 'dark';
+  const density = state.settings?.preferences?.uiDensity;
+  const appearanceSidebarWidth = state.settings?.preferences?.sidebarWidth;
   useEffect(() => {
-    const root = document.documentElement;
+    if (!state.settings) return;
     const apply = () => {
-      const resolved = theme === 'system'
-        ? (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light')
-        : theme;
-      root.setAttribute('data-theme', resolved);
+      applyDesktopAppearance(state.settings!.preferences ?? {});
     };
     apply();
     if (theme !== 'system') return;
     const mq = window.matchMedia('(prefers-color-scheme: dark)');
     mq.addEventListener('change', apply);
     return () => mq.removeEventListener('change', apply);
-  }, [theme]);
+  }, [theme, density, appearanceSidebarWidth, state.settings]);
 
   // Apply persisted font-size preferences as CSS custom properties so the whole
   // UI scales. Falls back to the stylesheet defaults when unset.
@@ -435,12 +552,13 @@ export default function App() {
   const codeFontSize = clampCodeFontSize(state.settings?.preferences?.codeFontSize);
   const chineseFont = String(state.settings?.preferences?.uiChineseFont || 'Microsoft YaHei UI, Microsoft YaHei, PingFang SC, Noto Sans CJK SC, sans-serif');
   const englishFont = String(state.settings?.preferences?.uiEnglishFont || 'Inter, Segoe UI, system-ui, -apple-system, BlinkMacSystemFont, sans-serif');
-  const interfaceLanguage = String(state.settings?.preferences?.['gen.language'] || 'auto');
+  const interfaceLanguage = normalizeInterfaceLanguage(state.settings?.preferences?.['gen.language']);
   useEffect(() => {
+    if (!state.settings) return;
     const root = document.documentElement;
     if (uiFontSize) root.style.setProperty('--fs-base', `${uiFontSize}px`);
     else root.style.removeProperty('--fs-base');
-  }, [uiFontSize]);
+  }, [uiFontSize, Boolean(state.settings)]);
   // --fs-code feeds the transcript's code surfaces (fenced blocks, inline code,
   // diffs, logs) and the Terminal; the Monaco editor takes the number directly.
   // Its stylesheet default is base-relative, so 界面字号 still moves code until
@@ -503,21 +621,17 @@ export default function App() {
   }, [backgroundEnabled, backgroundImage, backgroundDim, backgroundBlur, backgroundScope]);
 
   // Global keyboard shortcuts advertised by the launcher and shortcuts page.
-  const workspaceToolsRef = useRef({ open: false, browserOpen: false, sideChatOpen: false, notesOpen: false, inspectorOpen: false });
-  workspaceToolsRef.current = { open: workspaceToolsOpen, browserOpen: state.browserOpen, sideChatOpen: state.sideChatOpen, notesOpen, inspectorOpen };
+  const workspaceToolsRef = useRef({ browserOpen: false, sideChatOpen: false, inspectorOpen: false });
+  workspaceToolsRef.current = { browserOpen: state.browserOpen, sideChatOpen: state.sideChatOpen, inspectorOpen };
 
-  // The right column holds one surface at a time. Everything that opens one has
-  // to close the others, or two components land in grid track 3 and the later
-  // one paints over the earlier — which is how the notes drawer came to cover
-  // the browser panel and its close button.
-  const closeOtherPanels = useCallback((keep: 'notes' | 'tools' | 'inspector' | null) => {
+  // The right column holds one visible surface at a time.
+  const closeOtherPanels = useCallback((keep: 'inspector' | null) => {
     const snapshot = workspaceToolsRef.current;
-    if (keep !== 'notes' && snapshot.notesOpen) setNotesOpen(false);
-    if (keep !== 'tools' && snapshot.open) setWorkspaceToolsOpen(false);
     if (keep !== 'inspector' && snapshot.inspectorOpen) setInspectorOpen(false);
     if (snapshot.browserOpen) dispatch({ type: 'browser/toggle' });
     if (snapshot.sideChatOpen) dispatch({ type: 'sidechat/toggle' });
   }, [dispatch]);
+  useEffect(() => { if (state.preview.open) closeOtherPanels(null); }, [state.preview.open, closeOtherPanels]);
 
   // Settings is an early-return branch of the app (it renders its own tree,
   // with no side panels and no conversation). A command that opens a panel from
@@ -528,10 +642,8 @@ export default function App() {
     setMainView((current) => (current === 'settings' ? 'chat' : current));
   }, []);
 
-  // Browser and side chat live in the same track. Both have several entry
-  // points (palette, shortcut, plugin list, panel close), and only some of them
-  // consulted the exclusion rules, so the browser could open on top of the
-  // notes drawer. These two helpers are now the only writers that open them.
+  // Browser and side chat live in the same track. These helpers are the only
+  // writers that open them so panel exclusion stays consistent.
   const toggleBrowserPanel = useCallback(() => {
     closeOtherPanels(null);
     dispatch({ type: 'browser/toggle' });
@@ -597,25 +709,6 @@ export default function App() {
     }
   }, [handleOpenFile]);
 
-  const toggleNotesPanel = useCallback(() => {
-    if (workspaceToolsRef.current.notesOpen) {
-      setNotesOpen(false);
-      return;
-    }
-    closeOtherPanels('notes');
-    setNotesOpen(true);
-    ensureChatVisible();
-  }, [closeOtherPanels, ensureChatVisible]);
-  const openWorkspaceTools = useCallback(() => {
-    const snapshot = workspaceToolsRef.current;
-    if (!snapshot.open) {
-      if (snapshot.browserOpen) dispatch({ type: 'browser/toggle' });
-      if (snapshot.sideChatOpen) dispatch({ type: 'sidechat/toggle' });
-      setNotesOpen(false);
-      setWorkspaceToolsOpen(true);
-    }
-  }, [dispatch]);
-
   // Open the right-hand inspector at a requested level. The right column holds
   // one panel at a time (browser / side chat / workspace tools / inspector), so
   // opening the inspector closes whichever of those was showing. The nonce
@@ -625,8 +718,10 @@ export default function App() {
     const snapshot = workspaceToolsRef.current;
     if (snapshot.browserOpen) dispatch({ type: 'browser/toggle' });
     if (snapshot.sideChatOpen) dispatch({ type: 'sidechat/toggle' });
-    setWorkspaceToolsOpen(false);
-    setNotesOpen(false);
+    // Preview and Inspector are alternate right-side surfaces. Close the
+    // preview in the same event as opening the inspector so there is no paint
+    // frame where both surfaces claim the side of the shell.
+    if (stateRef.current.preview.open) dispatch({ type: 'preview/toggle' });
     setInspectorLevel(level);
     setInspectorNonce((n) => n + 1);
     setInspectorOpen(true);
@@ -651,16 +746,11 @@ export default function App() {
 
   useEffect(() => {
     function onKey(event: KeyboardEvent) {
-      if (!event.ctrlKey && !event.metaKey && !event.altKey) return;
+      if (event.defaultPrevented || event.isComposing) return;
       const action = matchAction(event, keyBindingsRef.current);
       if (!action) return;
       // Ctrl+Alt+W keeps the old "not while typing" guard — it would eat
       // AltGr dead-keys in editors otherwise.
-      if (action === 'workspace-tools') {
-        const target = event.target as HTMLElement | null;
-        const inEditable = target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable);
-        if (inEditable) return;
-      }
       event.preventDefault();
       switch (action) {
         case 'palette': setPaletteOpen((v) => !v); return;
@@ -673,22 +763,17 @@ export default function App() {
         case 'search-workspace': setMainView('search'); return;
         case 'bookmarks-view': setMainView('bookmarks'); return;
         case 'settings': setMainView('settings'); return;
+        case 'toggle-sidebar': toggleSidebar(); return;
         case 'toggle-terminal': dispatch({ type: 'bottom/toggle' }); return;
-        case 'new-chat': dispatch({ type: 'chat/clear' }); setMainView('chat'); return;
+        case 'new-chat': void newChat(); return;
         case 'toggle-details': setDetailsExpanded((v) => !v); return;
         case 'side-chat': toggleSideChatPanel(); return;
         case 'browser': toggleBrowserPanel(); return;
-        case 'workspace-tools': {
-          const snapshot = workspaceToolsRef.current;
-          if (snapshot.open) setWorkspaceToolsOpen(false);
-          else openWorkspaceTools();
-          return;
-        }
       }
     }
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [openWorkspaceTools, toggleBrowserPanel, toggleSideChatPanel]);
+  }, [toggleBrowserPanel, toggleSideChatPanel, toggleSidebar]);
 
   // Editor tabs belong to a workspace. On any workspace change, drop them all
   // (and their disk watchers) so saves/watch events can't touch the old tree.
@@ -701,10 +786,11 @@ export default function App() {
     setActiveFile(null);
   }
 
-  async function openWorkspace() {
+  async function requestWorkspaceSwitch(targetRoot?: string) {
     // Unsaved edits die with the old workspace's tabs. Ask BEFORE the native
     // dialog so declining never leaves main/renderer root state inconsistent.
     const dirtyCount = openFilesRef.current.filter((file) => file.dirty).length;
+    workspaceConfirmTargetRef.current = targetRoot ?? null;
     if (dirtyCount > 0) {
       setWorkspaceConfirm('dirty');
       return;
@@ -713,7 +799,17 @@ export default function App() {
       setWorkspaceConfirm('running');
       return;
     }
-    await performOpenWorkspace();
+    await performOpenWorkspace(targetRoot);
+  }
+
+  async function openWorkspace() {
+    await requestWorkspaceSwitch();
+  }
+
+  async function openWorktree(root: string) {
+    const targetRoot = root.trim();
+    if (!targetRoot) return;
+    await requestWorkspaceSwitch(targetRoot);
   }
 
   /** 换工作区之后要清掉的一切：编辑器标签、待发消息、会话列表、语言服务根。 */
@@ -722,57 +818,30 @@ export default function App() {
     pendingRestartRef.current.clear();
     sendInFlightRef.current.clear();
     setSessions([]);
-    setRunningSubagentCount(0);
     setLanguageWorkspaceRoot(root);
     dispatch({ type: 'workspace/opened', root });
     const tree = await desktop.workspace.getTree('.');
     if (sequence === switchSequenceRef.current) dispatch({ type: 'tree/loaded', tree });
   }
 
-  async function performOpenWorkspace() {
+  async function performOpenWorkspace(targetRoot?: string) {
     const sequence = ++switchSequenceRef.current;
     switchingSessionRef.current = true;
+    setSessionSwitching(true);
     try {
-      const result = await desktop.workspace.open();
+      const result = targetRoot ? { canceled: false, root: targetRoot } : await desktop.workspace.open();
       if (sequence !== switchSequenceRef.current || result.canceled || !result.root) return;
       await applyWorkspaceSwitch(result.root, sequence);
     } catch (error) {
       dispatch({ type: 'agent/event', event: { type: 'error', message: `切换工作区失败：${cleanIpcError(error)}` } });
     } finally {
-      if (sequence === switchSequenceRef.current) switchingSessionRef.current = false;
+      if (sequence === switchSequenceRef.current) {
+        switchingSessionRef.current = false;
+        setSessionSwitching(false);
+      }
     }
   }
 
-  /**
-   * 切到「最近工作区」里的某一个（常驻侧栏的环境区）。
-   *
-   * 和打开文件夹走同一套收尾（清标签、停待发消息、重建树），只是路径由用户从
-   * 列表里点选，不再弹系统对话框。脏文件/运行中这两道门禁一样适用——那正是
-   * `workspaceConfirm` 存在的理由。
-   */
-  async function switchToWorkspace(root: string) {
-    if (root === stateRef.current.workspaceRoot) return;
-    const dirtyCount = openFilesRef.current.filter((file) => file.dirty).length;
-    if (dirtyCount > 0) {
-      setWorkspaceConfirm('dirty');
-      return;
-    }
-    if (stateRef.current.runningSessions.length > 0 || stateRef.current.agentStatus === 'starting') {
-      setWorkspaceConfirm('running');
-      return;
-    }
-    const sequence = ++switchSequenceRef.current;
-    switchingSessionRef.current = true;
-    try {
-      const result = await desktop.workspace.setRoot(root);
-      if (sequence !== switchSequenceRef.current || !result.root) return;
-      await applyWorkspaceSwitch(result.root, sequence);
-    } catch (error) {
-      dispatch({ type: 'agent/event', event: { type: 'error', message: `切换工作区失败：${cleanIpcError(error)}` } });
-    } finally {
-      if (sequence === switchSequenceRef.current) switchingSessionRef.current = false;
-    }
-  }
 
   async function openPreviewFile(path: string): Promise<boolean> {
     const desc = await desktop.preview.describe(path);
@@ -790,6 +859,23 @@ export default function App() {
       },
     });
     return true;
+  }
+
+  async function openTaskFile(file: TaskFile) {
+    try {
+      if (file.tabId && stateRef.current.preview.tabs.some(tab => tab.id === file.tabId)) {
+        dispatch({ type: 'preview/activate', id: file.tabId });
+        if (!stateRef.current.preview.open) dispatch({ type: 'preview/toggle' });
+        return;
+      }
+      const root = stateRef.current.workspaceRoot, sessionId = stateRef.current.activeSessionId;
+      const descriptor = await desktop.preview.describe(file.path);
+      if (root !== stateRef.current.workspaceRoot || sessionId !== stateRef.current.activeSessionId) return;
+      dispatch({ type: 'preview/open', tab: {
+        id: `task-file-${descriptor.absolutePath}`, title: descriptor.name, descriptor, kind: descriptor.kind,
+        sessionId: sessionId ?? undefined, status: ['html', 'pdf'].includes(descriptor.kind) ? 'loading' : 'ready', zoom: 1, fitWidth: true,
+      } });
+    } catch (error) { appNotice('无法打开任务文件', cleanIpcError(error), 'error'); }
   }
 
   // Editor handlers
@@ -870,9 +956,6 @@ export default function App() {
       language: detectLanguage(path),
     };
 
-    // Iteration 13: remember the file per workspace for the rail quick list.
-    setRecentFiles(rankRecent(touchRecent(stateRef.current.workspaceRoot, path, fileContent.length)));
-
     setOpenFiles(prev => prev.some((file) => file.path === path) ? prev : [...prev, newFile]);
     setActiveFile(path);
     setMainView('editor');
@@ -898,35 +981,18 @@ export default function App() {
    * handling applies for free. The findings come back as a `review_report`
    * event, not as this call's return value.
    */
-  async function ensureSession(onStarted?: (sessionId: string) => void): Promise<string> {
+  async function ensureSession(onStarted?: (sessionId: string, running: boolean) => void, requestedSessionId: string | null | undefined = stateRef.current.activeSessionId): Promise<string> {
     const root = stateRef.current.workspaceRoot;
     const sequence = switchSequenceRef.current;
-    const requested = stateRef.current.activeSessionId;
-    const result = await desktop.agent.start(requested ?? undefined);
-    onStarted?.(result.sessionId);
+    const result = await desktop.agent.start(requestedSessionId ?? undefined);
+    if (requestedSessionId && result.sessionId !== requestedSessionId) throw new Error('会话桥接返回了其他会话，未发送此消息');
+    onStarted?.(result.sessionId, result.running === true);
     if (sequence !== switchSequenceRef.current || root !== stateRef.current.workspaceRoot) throw new Error('会话或工作区已切换，未发送此消息');
     dispatch({ type: 'agent/bind', sessionId: result.sessionId });
     if (result.running) dispatch({ type: 'agent/event', event: { type: 'turn_start', sessionId: result.sessionId } });
     if (result.taskBoard) dispatch({ type: 'agent/event', event: { ...result.taskBoard, type: 'task_board_updated', sessionId: result.sessionId } });
     return result.sessionId;
   }
-
-  async function runReview() {
-    if (stateRef.current.agentStatus === 'running') {
-      dispatch({ type: 'agent/event', event: { type: 'info', message: '当前回合进行中，请等它结束后再审查。' } });
-      return;
-    }
-    dispatch({ type: 'chat/user', text: '/review' });
-    try {
-      const sessionId = await ensureSession();
-      const toolScope = (stateRef.current.settings?.preferences?.toolScope as ToolScope | undefined) ?? 'auto';
-      await desktop.agent.prompt('/review', [], toolScope, sessionId);
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      dispatch({ type: 'agent/event', event: { type: 'error', message: `无法启动审查：${cleanIpcError(message)}` } });
-    }
-  }
-
 
   function handleCloseFile(path: string) {
     void desktop.editor.unwatchFile(path);
@@ -1029,7 +1095,7 @@ export default function App() {
       state.preview.tabs
         .filter((tab) => tab.kind === 'docx' || tab.kind === 'xlsx' || tab.kind === 'pptx' || tab.kind === 'pdf' || tab.kind === 'image' || tab.kind === 'html')
         .map((tab) => (tab.descriptor as { absolutePath?: string }).absolutePath)
-        .filter((value): value is string => typeof value === 'string' && value.length > 0),
+        .filter((value): value is string => typeof value === 'string' && value.length > 0 && toWorkspaceRelative(state.workspaceRoot, value) !== null),
     );
 
     for (const path of wanted) {
@@ -1058,12 +1124,17 @@ export default function App() {
   }
 
   async function saveSettings(next: SettingsPatch) {
-    const settings = await desktop.settings.set(next);
-    const hints = new Map(stateRef.current.settings?.providers.map((provider) => [provider.id, provider.keyHint]));
-    dispatch({ type: 'settings/loaded', settings: {
-      ...settings,
-      providers: settings.providers.map((provider) => ({ ...provider, keyHint: provider.keyHint ?? hints.get(provider.id) })),
-    } });
+    const task = settingsSaveQueueRef.current.then(async () => {
+      const settings = await desktop.settings.set(next);
+      const hints = new Map(stateRef.current.settings?.providers.map((provider) => [provider.id, provider.keyHint]));
+      dispatch({ type: 'settings/loaded', settings: {
+        ...settings,
+        providers: settings.providers.map((provider) => ({ ...provider, keyHint: provider.keyHint ?? hints.get(provider.id) })),
+      } });
+      return settings;
+    });
+    settingsSaveQueueRef.current = task.then(() => undefined, () => undefined);
+    return task;
   }
 
   function saveSettingsSnapshot(next: NonNullable<typeof state.settings>) {
@@ -1181,14 +1252,15 @@ export default function App() {
     }
   }
 
-  async function submitPrompt(text: string, files?: Array<{ path: string; name: string; size: number; category: string; mediaType?: string; icon: string }>, mentions?: MentionItem[], draftSubmission?: ComposerSubmission): Promise<boolean> {
+  async function submitPrompt(text: string, files?: Array<{ path: string; name: string; size: number; category: string; mediaType?: string; icon: string }>, mentions?: MentionItem[], draftSubmission?: ComposerSubmission, targetSession?: ToastSessionTarget): Promise<boolean> {
     if (switchingSessionRef.current) {
       dispatch({ type: 'agent/event', event: { type: 'info', message: '会话正在切换，请稍候再发送消息。' } });
       return false;
     }
     const requestRoot = stateRef.current.workspaceRoot;
     const requestSequence = switchSequenceRef.current;
-    setMainView('chat');
+    if (targetSession && (targetSession.workspaceRoot !== requestRoot || targetSession.sequence !== requestSequence)) return false;
+    if (!targetSession) setMainView('chat');
 
     // ── AI action slash commands ───────────────────────────────────────────────
     // These commands require code context. Since the inline editor was removed,
@@ -1302,11 +1374,23 @@ export default function App() {
     // ("Agent turn already running"), which used to lose whatever the user had
     // typed. Queue it instead and send it when the turn ends — submissions then
     // run in the order they were made.
-    const sessionId = stateRef.current.activeSessionId;
+    const sessionId = targetSession?.sessionId ?? stateRef.current.activeSessionId;
     if (queueForSession(stateRef.current.messageQueue, sessionId).length === 0 && (stateRef.current.queuePausedSessions ?? []).includes(sessionId ?? '')) resumeQueue(sessionId ?? '');
     const currentSubmission = pendingSubmissionRef.current;
-    const busy = stateRef.current.agentStatus === 'running' || stateRef.current.agentStatus === 'starting' || Boolean(currentSubmission && currentSubmission.sequence === switchSequenceRef.current && currentSubmission.root === stateRef.current.workspaceRoot);
-    if (busy) {
+    const pending = Boolean(currentSubmission && currentSubmission.sequence === switchSequenceRef.current && currentSubmission.root === stateRef.current.workspaceRoot);
+    const activeOpenTurn = stateRef.current.chat.some((item) => item.kind === 'turn' && item.endedAt === undefined);
+    const activeSessionBusy = stateRef.current.activeSessionId === sessionId
+      ? activeOpenTurn || stateRef.current.agentStatus === 'starting'
+      : false;
+    const busy = targetSession
+      ? (stateRef.current.activeSessionId === sessionId
+        ? activeSessionBusy
+        : targetSession.running || stateRef.current.runningSessions.includes(targetSession.sessionId))
+        || sendInFlightRef.current.has(targetSession.sessionId)
+        || queueForSession(stateRef.current.messageQueue, sessionId).length > 0
+        || pending
+      : activeSessionBusy || pending;
+    const enqueue = () => {
       dispatch({
         type: 'queue/add',
         message: {
@@ -1317,6 +1401,9 @@ export default function App() {
           createdAt: Date.now(),
         },
       });
+    };
+    if (busy) {
+      enqueue();
       // Submitting into a queue that is already being served needs no extra
       // push — the in-flight send will finish and the next trigger picks this
       // up. Only a queue that nothing is watching needs one.
@@ -1325,16 +1412,22 @@ export default function App() {
 
     // Show the user's message immediately so it never silently disappears,
     // even if starting the agent or sending the prompt fails below.
-    dispatch({ type: 'chat/user', text: expandedText });
+    dispatch({ type: 'chat/user', text: expandedText, sessionId: sessionId ?? undefined });
     const submittedRoot = stateRef.current.workspaceRoot;
     const submission = { cancelled: false, sequence: switchSequenceRef.current, root: submittedRoot };
     pendingSubmissionRef.current = submission;
     let submittedSessionId = sessionId;
     try {
       dispatch({ type: 'agent/status', status: 'starting' });
-      const sessionId = await ensureSession(started => { submittedSessionId = started; });
+      let alreadyRunning = false;
+      const sessionId = await ensureSession((started, running) => { submittedSessionId = started; alreadyRunning = running; }, targetSession?.sessionId);
       submittedSessionId = sessionId;
       if (submission.cancelled) throw new Error('Agent bridge cancelled before sending');
+      if (submission.sequence !== switchSequenceRef.current || submittedRoot !== stateRef.current.workspaceRoot || switchingSessionRef.current) throw new Error('会话或工作区已切换，未发送此消息');
+      if (alreadyRunning) {
+        enqueue();
+        return true;
+      }
       const toolScope = (stateRef.current.settings?.preferences?.toolScope as ToolScope | undefined) ?? 'auto';
       await desktop.agent.prompt(expandedText, files, toolScope, sessionId);
       return true;
@@ -1352,7 +1445,7 @@ export default function App() {
         dispatch({ type: 'agent/event', event: { type: 'error', message: `无法启动对话：${cleanIpcError(message)}` } });
         dispatch({ type: 'agent/status', status: 'offline' });
       } else {
-        appNotice('原会话消息未发送', '未发送的内容已保留在对应会话。', 'error');
+        appNotice('原会话消息未发送', targetSession ? '原提醒已保留，可以再次重试。' : '未发送的内容已保留在对应会话。', 'error');
       }
       if (draftSubmission && !recovered) {
         await retainFailedMessage(submittedRoot, { id: `failed-send-${crypto.randomUUID()}`, sessionId: submittedSessionId ?? '', text: expandedText, files: files?.map(file => ({ path: file.path, name: file.name, size: file.size })), createdAt: Date.now() });
@@ -1371,6 +1464,43 @@ export default function App() {
     catch (error) {
       appNotice('未发送消息暂存失败', cleanIpcError(error), 'error');
       throw error;
+    }
+  }
+
+  /**
+   * Send an explicitly selected queue row immediately.
+   *
+   * The normal pump intentionally waits for a clean local lifecycle. That is
+   * useful for automatic draining, but it made the visible 立即 action depend
+   * on a possibly stale running flag. This path hands the message to the
+   * bridge directly; the CLI owns the real busy queue and will serialize it
+   * behind an active turn. The desktop removes the row only after the prompt
+   * write succeeds and restores it on failure.
+   */
+  async function sendQueuedImmediately(id: string) {
+    const sessionId = stateRef.current.activeSessionId;
+    if (!sessionId || switchingSessionRef.current || sendInFlightRef.current.has(sessionId)) return;
+    const target = queueForSession(stateRef.current.messageQueue, sessionId).find((item) => item.id === id);
+    if (!target) return;
+    const root = stateRef.current.workspaceRoot;
+    sendInFlightRef.current.add(sessionId);
+    try {
+      dispatch({ type: 'queue/resume', sessionId });
+      const ensuredSession = await ensureSession(undefined, sessionId);
+      if (ensuredSession !== sessionId) throw new Error('队列消息所属会话已变化，未发送');
+      if (!target.sessionId) dispatch({ type: 'queue/adopt', id: target.id, sessionId });
+      dispatch({ type: 'queue/remove', id: target.id });
+      dispatch({ type: 'chat/user', text: target.text, sessionId });
+      const toolScope = (stateRef.current.settings?.preferences?.toolScope as ToolScope | undefined) ?? 'auto';
+      await desktop.agent.prompt(target.text, target.files, toolScope, sessionId);
+    } catch (error) {
+      await retainFailedMessage(root, { ...target, sessionId }).catch(() => undefined);
+      if (stateRef.current.workspaceRoot === root && stateRef.current.activeSessionId === sessionId) {
+        dispatch({ type: 'agent/event', event: { type: 'error', sessionId, message: `立即发送失败：${cleanIpcError(error)}` } });
+      }
+    } finally {
+      sendInFlightRef.current.delete(sessionId);
+      void pumpQueue(sessionId);
     }
   }
 
@@ -1396,7 +1526,13 @@ export default function App() {
       queue: stateRef.current.messageQueue,
       sessionId,
       // Per conversation, not the global status: several can run at once.
-      sessionRunning: stateRef.current.runningSessions.includes(sessionId),
+      // For the visible session, an open turn is the authoritative signal. A
+      // stale runningSessions entry must not keep the queue blocked after a
+      // pure-chat turn has already ended. Background sessions have no visible
+      // turn card, so they continue to use the aggregate running set.
+      sessionRunning: stateRef.current.activeSessionId === sessionId
+        ? stateRef.current.chat.some((item) => item.kind === 'turn' && item.endedAt === undefined)
+        : stateRef.current.runningSessions.includes(sessionId),
       bridgeReady: stateRef.current.readySessions.includes(sessionId),
       sendInFlight: sendInFlightRef.current.has(sessionId),
       ...(options?.justFinished ? { justFinished: true } : {}),
@@ -1483,20 +1619,13 @@ export default function App() {
   const paletteCommands: CommandEntry[] = buildCommands({
     state,
     go: (view) => setMainView(view as MainView),
-    newChat: () => { dispatch({ type: 'chat/clear' }); setMainView('chat'); },
+    newChat: () => { void newChat(); },
     toggleTerminal: () => dispatch({ type: 'bottom/toggle' }),
     toggleTerminalFloat,
     toggleDetails: () => setDetailsExpanded((v) => !v),
     toggleSideChat: toggleSideChatPanel,
     toggleBrowser: toggleBrowserPanel,
     toggleWorkDetails: () => { dispatch({ type: 'work/toggle' }); ensureChatVisible(); },
-    togglePreview: () => { dispatch({ type: 'preview/toggle' }); ensureChatVisible(); },
-    toggleNotes: toggleNotesPanel,
-    toggleWorkspaceTools: () => {
-      // Reuse the helper so the panel exclusion rules stay in one place.
-      if (workspaceToolsRef.current.open) setWorkspaceToolsOpen(false);
-      else { openWorkspaceTools(); ensureChatVisible(); }
-    },
     openSettings: (page) => { setSettingsPage(page as SettingsNavId | undefined); setMainView('settings'); },
     openWorkspace: () => { void openWorkspace(); },
     openQuickOpen: () => setQuickOpen(true),
@@ -1540,44 +1669,55 @@ export default function App() {
   }
 
   async function newChat() {
-    if (switchingSessionRef.current) return;
+    if (switchingSessionRef.current) {
+      return;
+    }
     const seq = ++switchSequenceRef.current;
     switchingSessionRef.current = true;
+    setSessionSwitching(true);
     try {
       // A new conversation starts its own CLI child. Any conversation still
       // running keeps running in the background — this no longer interrupts it,
       // so there is nothing to warn about. The session being left is dropped
       // from view only; its work continues and is on disk.
       if (seq !== switchSequenceRef.current) return;
+      if (stateRef.current.workspaceRoot) forgetRememberedSession(stateRef.current.workspaceRoot);
       dispatch({ type: 'chat/clear' });
       setMainView('chat');
       refreshSessions();
     } finally {
-      if (seq === switchSequenceRef.current) switchingSessionRef.current = false;
+      if (seq === switchSequenceRef.current) {
+        switchingSessionRef.current = false;
+        setSessionSwitching(false);
+      }
     }
   }
 
-  async function openSession(id: string) {
-    if (switchingSessionRef.current) return;
+  async function openSession(id: string, preserveView = false): Promise<ToastSessionTarget | null> {
+    if (switchingSessionRef.current) return null;
+    const workspaceRoot = stateRef.current.workspaceRoot;
     const seq = ++switchSequenceRef.current;
     switchingSessionRef.current = true;
+    setSessionSwitching(true);
     try {
       // No interruption warning any more: each conversation has its own CLI
       // child, so switching views does not touch the session being left behind.
       // The old confirm existed because `agent.restart` killed the running task.
       const record = await desktop.sessions.load(id);
-      if (seq !== switchSequenceRef.current) return;
+      if (seq !== switchSequenceRef.current || workspaceRoot !== stateRef.current.workspaceRoot) return null;
       pendingRestartRef.current.delete(id);
-      dispatch({ type: 'chat/load', sessionId: id, chat: sessionToChat(record) });
-      setMainView('chat');
+      dispatch({ type: 'chat/load', sessionId: id, chat: sessionToChat(record), contextStats: record.lastCacheStats ?? record.contextStats ?? null });
+      if (!preserveView) setMainView('chat');
       // Ensure a bridge for the target session, but reuse one that is already
       // up — restarting would kill a turn that is still running there.
       try {
         const result = await desktop.agent.start(id);
-        if (seq === switchSequenceRef.current) {
+        if (seq === switchSequenceRef.current && workspaceRoot === stateRef.current.workspaceRoot) {
+          if (result.sessionId !== id) throw new Error('会话桥接返回了其他会话');
           dispatch({ type: 'agent/bind', sessionId: result.sessionId });
           if (result.running) dispatch({ type: 'agent/event', event: { type: 'turn_start', sessionId: result.sessionId } });
           if (result.taskBoard) dispatch({ type: 'agent/event', event: { ...result.taskBoard, type: 'task_board_updated', sessionId: result.sessionId } });
+          return { sessionId: id, workspaceRoot, sequence: seq, running: result.running === true };
         }
       } catch (error) {
         if (seq === switchSequenceRef.current) {
@@ -1591,8 +1731,72 @@ export default function App() {
         dispatch({ type: 'agent/event', event: { type: 'error', sessionId: id, message: `无法加载会话 ${id}：${cleanIpcError(error)}` } });
       }
     } finally {
-      if (seq === switchSequenceRef.current) switchingSessionRef.current = false;
+      if (seq === switchSequenceRef.current) {
+        switchingSessionRef.current = false;
+        setSessionSwitching(false);
+      }
     }
+    return null;
+  }
+
+  // Renderer reloads recreate React state. Reopen the last conversation for
+  // this workspace once the workspace reducer has been hydrated. This is
+  // deliberately keyed by workspace and guarded by a ref so StrictMode and
+  // ordinary state updates cannot start the same session twice.
+  useEffect(() => {
+    const root = state.workspaceRoot;
+    if (!root || state.activeSessionId || restoredWorkspaceSessionsRef.current.has(root)) return;
+    restoredWorkspaceSessionsRef.current.add(root);
+    const remembered = readRememberedSession(root);
+    if (!remembered) return;
+    let cancelled = false;
+    const restore = (targetId: string) => openSession(targetId, true);
+    void desktop.sessions.list().then((available) => {
+      if (cancelled) return null;
+      // A remembered session can outlive a deleted main or sub-agent record.
+      // Check the authoritative list before opening it so startup does not
+      // spawn a bridge for a path that no longer exists and disturb the first
+      // visible layout.
+      if (!available.some((session) => session.id === remembered)) {
+        forgetRememberedSession(root);
+        return null;
+      }
+      return restore(remembered);
+    }).catch(() => restore(remembered)).then((target) => {
+      if (cancelled) return;
+      if (!target) {
+        // A deleted or corrupted remembered record should not block startup on
+        // every future launch. The session list remains available for manual
+        // recovery of other conversations.
+        forgetRememberedSession(root);
+        return;
+      }
+      setMainView('chat');
+    });
+    return () => { cancelled = true; };
+    // `openSession` is intentionally the live function from this render. It
+    // must not be a dependency: changing it every render would replay startup.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [state.workspaceRoot, state.activeSessionId]);
+
+  useEffect(() => {
+    if (state.workspaceRoot && state.activeSessionId) rememberSession(state.workspaceRoot, state.activeSessionId);
+  }, [state.workspaceRoot, state.activeSessionId]);
+
+  async function focusToastSession(sessionId?: string): Promise<boolean> {
+    if (!sessionId) { setMainView('chat'); return true; }
+    if (switchingSessionRef.current) {
+      appNotice('会话正在切换', '切换完成后可再次点击提醒。', 'info');
+      return false;
+    }
+    if (sessionId === stateRef.current.activeSessionId) { setMainView('chat'); return true; }
+    const target = await openSession(sessionId, true);
+    if (target && target.sequence === switchSequenceRef.current && target.workspaceRoot === stateRef.current.workspaceRoot) {
+      setMainView('chat');
+      return true;
+    }
+    appNotice('无法打开提醒会话', '提醒已保留，请稍后重试。', 'error');
+    return false;
   }
 
   // Chinese verb for each Rail/session action that can reject, so the error
@@ -1653,13 +1857,19 @@ export default function App() {
         case 'remove':
           await desktop.sessions.delete(sessionId);
           void desktop.tags.remove(sessionId).catch(() => undefined); // best-effort sidecar cleanup
-          if (stateRef.current.activeSessionId === sessionId) dispatch({ type: 'chat/clear' });
+          if (stateRef.current.activeSessionId === sessionId) {
+            if (stateRef.current.workspaceRoot) forgetRememberedSession(stateRef.current.workspaceRoot);
+            dispatch({ type: 'chat/clear' });
+          }
           refreshSessions();
           return;
         case 'archive':
           await desktop.sessions.archive(sessionId, true);
           void desktop.tags.remove(sessionId).catch(() => undefined); // archived sessions leave the visible list
-          if (stateRef.current.activeSessionId === sessionId) dispatch({ type: 'chat/clear' });
+          if (stateRef.current.activeSessionId === sessionId) {
+            if (stateRef.current.workspaceRoot) forgetRememberedSession(stateRef.current.workspaceRoot);
+            dispatch({ type: 'chat/clear' });
+          }
           refreshSessions();
           return;
         case 'rename': {
@@ -1734,43 +1944,83 @@ export default function App() {
       confirmLabel="继续切换" danger
       onConfirm={() => {
         const kind = workspaceConfirm;
+        const targetRoot = workspaceConfirmTargetRef.current;
         setWorkspaceConfirm(null);
         if (!kind) return;
-        if (kind === 'dirty' && (stateRef.current.runningSessions.length > 0 || stateRef.current.agentStatus === 'starting')) setWorkspaceConfirm('running');
-        else void performOpenWorkspace();
+        if (kind === 'dirty' && (stateRef.current.runningSessions.length > 0 || stateRef.current.agentStatus === 'starting')) {
+          setWorkspaceConfirm('running');
+        } else {
+          workspaceConfirmTargetRef.current = null;
+          void performOpenWorkspace(targetRoot ?? undefined);
+        }
       }}
-      onCancel={() => setWorkspaceConfirm(null)} />
+      onCancel={() => {
+        workspaceConfirmTargetRef.current = null;
+        setWorkspaceConfirm(null);
+      }} />
     <SaveConflictDialog conflict={editorSave.conflict} busy={editorSave.busy}
       onKeep={editorSave.cancel} onReload={() => { void editorSave.reload(); }} onOverwrite={() => { void editorSave.overwrite(); }} />
   </>;
 
-  if (booting) return <main className="app-shell" />;
+  const windowMenuHandler = useRef<(action: WindowMenuAction) => void>(() => {});
+  windowMenuHandler.current = action => {
+    switch (action) {
+      case 'new-chat': void newChat(); return;
+      case 'new-tab': setMainView('newtab'); return;
+      case 'open-workspace': void openWorkspace(); return;
+      case 'quick-open': ensureChatVisible(); setQuickOpen(true); return;
+      case 'settings': setSettingsPage(undefined); setMainView('settings'); return;
+      case 'toggle-sidebar': toggleSidebar(); return;
+      case 'toggle-terminal': ensureChatVisible(); dispatch({ type: 'bottom/toggle' }); return;
+      case 'toggle-browser': toggleBrowserPanel(); return;
+      case 'search': setMainView('search'); return;
+      case 'palette': ensureChatVisible(); setPaletteOpen(true); return;
+      case 'shortcuts': setSettingsPage('shortcuts'); setMainView('settings'); return;
+      case 'show-about': ensureChatVisible(); setHelpOverlay('help'); return;
+    }
+  };
+  useEffect(() => {
+    if (!desktop.windowMenu) return;
+    return desktop.windowMenu.onAction(action => windowMenuHandler.current(action));
+  }, []);
+
+  const windowShell = (content: React.ReactNode) => (
+    <div className="desktop-window">
+      <WindowToolbar canGoBack={canGoBack} canGoForward={canGoForward}
+        sidebarOpen={narrow ? effectiveDrawerOpen : !sidebarHidden} onBack={goBack} onForward={goForward}
+        onToggleSidebar={toggleSidebar} onError={error => appNotice('菜单打开失败', cleanIpcError(error), 'error')} />
+      <div className="desktop-window-body">{content}</div>
+    </div>
+  );
+
+  if (booting) return windowShell(<BootPlaceholder />);
   // 常驻侧栏的两组数据：上下文占用快照（CLI 每回合报的真实数字）与该会话改过
   // 的文件。这里用普通常量而不是 useMemo——这段代码位于若干 early return 之后，
   // 在那里加 hook 会让「这次渲染」和「上次渲染」的 hook 数量不同（React #310）。
   // 两个函数都是对 state 的一次线性遍历，代价可以忽略。
-  const contextPanel = buildContextPanel(state.contextStats);
-  const contextOutputs = sessionOutputs(state.chat);
-  const compacting = state.chat.some((item) => item.kind === 'compaction' && item.phase === 'running');
+  const taskFiles = currentTaskFiles(state);
 
-  if (!state.workspaceRoot) return <main className="app-shell"><Welcome onOpenWorkspace={openWorkspace} />{confirmationDialogs}</main>;
+  if (!state.workspaceRoot) return windowShell(<main className="app-shell"><InlineNotice /><Welcome onOpenWorkspace={openWorkspace} />{confirmationDialogs}</main>);
 
   if (mainView === 'settings' && state.settings) {
-    return (
+    return windowShell(
       <>
         {/* Same decorative layer as the main view, so 压暗 / 模糊 have a live
             preview instead of being tuned blind. */}
         {backgroundEnabled && backgroundImage && <div className="app-background" aria-hidden="true" />}
-        <SettingsView
+        <div className="desktop-settings"><InlineNotice /><SettingsView
           settings={state.settings}
           onBack={() => setMainView('chat')}
           onSave={saveSettingsSnapshot}
           onSaveKey={saveApiKey}
           initialPage={settingsPage}
           sessionId={state.activeSessionId ?? undefined}
-        />
+          workspaceRoot={state.workspaceRoot}
+          onOpenWorktree={openWorktree}
+          onOpenWorkspace={openWorktree}
+          onOpenConnection={(id) => { setRemoteTerminalRequest({ id, token: Date.now() }); setMainView('chat'); if (!stateRef.current.bottomOpen) dispatch({ type: 'bottom/toggle' }); }}
+        /></div>
         {confirmationDialogs}
-        <ToastLayer onFocusChat={() => setMainView('chat')} onRetry={() => { setMainView('chat'); void submitPrompt('/retry'); }} />
         {paletteOpen && (
           <CommandPalette commands={paletteCommands} onClose={() => setPaletteOpen(false)} />
         )}
@@ -1780,9 +2030,10 @@ export default function App() {
           onClose={() => setQuickOpen(false)}
           onPick={(path) => { void handleOpenFileAtLine(path); }}
         />
-        {!petSettings.visible && <PetReopenButton onShow={() => updatePetSettings({ visible: true })} />}
-        {petSettings.visible && (
+        {PET_FRONTEND_ENABLED && !petSettings.visible && <PetReopenButton onShow={() => updatePetSettings({ visible: true })} />}
+        {PET_FRONTEND_ENABLED && petSettings.visible && (
           <PetWidget
+            chatActive={false}
             settings={petSettings}
             agentStatus={state.agentStatus}
             needsApproval={Boolean(pendingApproval)}
@@ -1811,6 +2062,13 @@ export default function App() {
     ? `${backgroundRunning.length} 运行 · ${backgroundApprovals} 待批`
     : `${backgroundRunning.length} 运行中`;
 
+  const workspaceLabel = state.workspaceRoot?.split(/[\\/]/).filter(Boolean).pop() ?? '工作区';
+  const firstRequest = state.chat.find((item) => item.kind === 'user');
+  const conversationTitle = state.taskSummary?.title?.trim()
+    || sessions.find((session) => session.id === state.activeSessionId)?.title?.trim()
+    || (firstRequest?.kind === 'user' ? firstRequest.text.trim().split('\n')[0] : '')
+    || '开始新任务';
+
   const titleMap: Record<MainView, { icon: JSX.Element; label: string }> = {
     newtab: { icon: <LayoutGrid size={16} />, label: '新标签页' },
     chat: { icon: <MessageSquare size={16} />, label: '对话' },
@@ -1820,47 +2078,34 @@ export default function App() {
     bookmarks: { icon: <BookmarkCheck size={16} />, label: '书签' },
     history: { icon: <History size={16} />, label: '历史' },
     stats: { icon: <BarChart3 size={16} />, label: '代码普查' },
-    git: { icon: <GitBranch size={16} />, label: 'Git' },
+    git: { icon: <GitBranch size={16} />, label: '更改' },
     automation: { icon: <CalendarClock size={16} />, label: '自动化' },
     settings: { icon: <SettingsIcon size={16} />, label: '设置' },
     editor: { icon: <FileCode size={16} />, label: '编辑器' },
     quality: { icon: <Gauge size={16} />, label: '质量' },
-    computer: { icon: <Monitor size={16} />, label: '电脑操控' },
     memory: { icon: <BrainCircuit size={16} />, label: '记忆' },
   };
 
-  return (
+  const visibleInspectorOpen = inspectorOpen && !state.preview.open && !state.browserOpen && !state.sideChatOpen;
+  const visibleInspectorWidth = shellLayout.auxWidth;
+
+  return windowShell(
     <div
       className="chat-shell"
+      data-narrow={narrow}
+      data-aux-mode={auxRequested === null ? 'closed' : shellLayout.overlay ? 'overlay' : 'docked'}
+      data-sidebar-hidden={!narrow && sidebarHidden}
+      data-drawer-open={effectiveDrawerOpen}
       style={{
-        // Only the third column is dynamic: it carries whichever side panel is
-        // open, and its width is state so that dragging the handle resizes it.
-        // The first column (the rail) is fixed and comes from --rail-w in CSS —
-        // writing the whole grid-template-columns here meant the rail width was
-        // declared in this file as well as twice in the stylesheet.
-        '--panel-w': (
-          state.browserOpen ? `${state.browserWidth}px`
-          : state.sideChatOpen ? `${state.sideChatWidth}px`
-          : workspaceToolsOpen ? `${workspaceToolsWidth}px`
-          : notesOpen ? `${NOTES_WIDTH}px`
-          : inspectorOpen ? `${inspectorWidth}px`
-          // A length, not `auto`: the grid caps this value with min()/calc(),
-          // and `auto` is not a valid operand there — it would invalidate the
-          // whole grid-template-columns declaration and drop the shell to its
-          // initial `none`.
-          : '0px'
-        ),
-        // The preview sidebar is the fourth track and can be open beside the
-        // inspector. It carries its own width because the shell caps it
-        // against whatever the panel left over; the component's inline width
-        // alone would let the two tracks together exceed the window.
-        '--preview-w': state.preview.open ? `${state.preview.width}px` : '0px',
-        // 右栏常驻面板（环境 / 上下文 / 输出）：宽度固定、没有拖拽手柄，
-        // 拿不到上下文数据时收成 0，别留一条空列。字号提过一档，宽度跟着放宽。
-        '--context-w': contextPanel ? '264px' : '0px',
+        '--panel-w': !state.preview.open && auxRequested !== null && !shellLayout.overlay ? `${shellLayout.auxWidth}px` : '0px',
+        '--rail-w': `${shellLayout.rail}px`,
+        '--drawer-width': `${state.sidebarWidth}px`,
+        '--preview-w': state.preview.open && !shellLayout.overlay ? `${shellLayout.auxWidth}px` : '0px',
+        '--context-w': '0px',
       } as React.CSSProperties}
     >
       <Rail
+        onDismiss={effectiveDrawerOpen ? () => setDrawerOpen(false) : undefined}
         state={state}
         sessions={sessions}
         sessionTags={sessionTags}
@@ -1871,7 +2116,7 @@ export default function App() {
         }}
         runningIds={state.runningSessions}
         approvals={state.sessionApprovals}
-        onNewChat={newChat}
+        onNewChat={() => { setDrawerOpen(false); void newChat(); }}
         onOpenWorkspace={openWorkspace}
         onSelectView={setMainView}
         onSetTags={(id, tags) => { void handleSetTags(id, tags); }}
@@ -1884,7 +2129,10 @@ export default function App() {
         }}
         onConvoAction={handleConvoAction}
         onOpenSession={openSession}
+        onWidthChange={(width) => dispatch({ type: 'sidebar/setWidth', width })}
+        onWidthCommit={(width) => { void saveSettings({ preferences: { sidebarWidth: width } }); }}
       />
+      {effectiveDrawerOpen && <button type="button" className="rail-drawer-scrim" tabIndex={-1} aria-label="收起侧栏" onClick={() => setDrawerOpen(false)} />}
       {/* The decorative layer sits on the shell, not inside .main. `.main`
           declares `container-type: inline-size` for the narrow-composer query,
           and a size container becomes the containing block for its fixed
@@ -1892,42 +2140,23 @@ export default function App() {
           spilled ~52px left over the rail and washed out 自动化 and the kbd
           hints. On the shell it spans the window as inset:0 intends. */}
       {backgroundEnabled && backgroundImage && <div className="app-background" aria-hidden="true" />}
-      <div className="main">
-        <div className="main-topbar">          {/* ZCode WorkspaceHeader: the chat header shows the workspace (with
-              a folder glyph), other views keep their own icon + label. */}
-          {mainView === 'chat' ? (
-            <div className="main-title">
-              <FolderOpen size={16} />
-              <span>{(state.workspaceRoot ? state.workspaceRoot.split(/[\\/]/).filter(Boolean).pop() : null) ?? '对话'}</span>
+      <div className="main" ref={mainContentRef}>
+        <header className="main-header">
+        <div className="main-topbar">
+          <div className="main-topbar-inner">
+          {narrow && <button type="button" className="sidebar-toggle" ref={sidebarToggleRef} aria-label="打开侧栏" aria-controls="session-sidebar" aria-expanded={effectiveDrawerOpen} onClick={() => setDrawerOpen(true)}><PanelLeft size={18} /></button>}
+          <div className="main-heading">
+            <div className="workspace-breadcrumb" title={state.workspaceRoot ?? ''}>
+              <FolderOpen size={13} aria-hidden="true" /><span>{workspaceLabel}</span>
+              <span className="workspace-breadcrumb-divider" aria-hidden="true">/</span>
+              <span>{mainView === 'chat' ? '任务' : titleMap[mainView].label}</span>
             </div>
-          ) : (
-            <div className="main-title">{titleMap[mainView].icon}<span>{titleMap[mainView].label}</span></div>
-          )}
-          {mainView === 'chat' && state.taskSummary && (
-            <TaskCard
-              summary={state.taskSummary}
-              chat={state.chat}
-              onToggle={() => dispatch({ type: 'task/toggle' })}
-            />
-          )}
+            <h1 className="main-title" title={mainView === 'chat' ? conversationTitle : titleMap[mainView].label}>
+              {mainView !== 'chat' && titleMap[mainView].icon}
+              <span>{mainView === 'chat' ? conversationTitle : titleMap[mainView].label}</span>
+            </h1>
+          </div>
           <span className="main-topbar-spacer" />
-          {/* Notes had no entry of its own: the drawer was reachable only from
-              the command palette, so a feature the app advertises in the
-              palette looked missing from the window. The dot reports an
-              unsaved draft, which is otherwise invisible once the drawer is
-              closed. */}
-          {mainView === 'chat' && (
-            <button
-              type="button"
-              className={`main-topbar-notes${notesOpen ? ' active' : ''}`}
-              aria-pressed={notesOpen}
-              title={notesOpen ? '关闭会话笔记' : '会话笔记'}
-              onClick={toggleNotesPanel}
-            >
-              <StickyNote size={15} />
-              {notesDraft && <span className="main-topbar-notes-dot" aria-label="有未保存的笔记草稿" />}
-            </button>
-          )}
           {/* Background conversations are invisible otherwise: with one CLI child
               per session, other conversations keep working while you look at
               this one, and one of them may be blocked on an approval. */}
@@ -1941,10 +2170,28 @@ export default function App() {
             </button>
           )}
           {mainView === 'chat' && (
+            <TaskFilesCard state={state} onOpen={file => { void openTaskFile(file); }} />
+          )}
+          {mainView === 'chat' && (
             <GitCapsule state={state} active={inspectorOpen} onOpen={openInspector} />
           )}
+          <button
+            type="button"
+            className="main-topbar-apps"
+            aria-label={state.preview.open ? '关闭结果栏' : '展开结果栏'}
+            aria-pressed={state.preview.open}
+            title={state.preview.open ? '关闭结果栏' : '打开结果栏'}
+            onClick={() => { ensureChatVisible(); dispatch({ type: 'preview/toggle' }); }}
+          >
+            <LayoutGrid size={15} aria-hidden="true" />
+            <span>结果</span>
+          </button>
+          </div>
         </div>
+        <InlineNotice />
+        </header>
 
+        <div className="main-stage">
         {mainView === 'chat' && (
           <ConversationStream
             state={state}
@@ -2019,7 +2266,13 @@ export default function App() {
 
         {mainView === 'git' && (
           <div className="secondary">
-            <GitPanel state={state} forcePush={Boolean(state.settings?.preferences?.gitForcePush)} branchPrefix={typeof state.settings?.preferences?.gitBranchPrefix === 'string' ? state.settings.preferences.gitBranchPrefix : 'yoycode/'} onOpenFile={(path, line) => { void handleOpenFileAtLine(path, line); }} />
+            <GitPanel
+              state={state}
+              forcePush={Boolean(state.settings?.preferences?.gitForcePush)}
+              branchPrefix={typeof state.settings?.preferences?.gitBranchPrefix === 'string' ? state.settings.preferences.gitBranchPrefix : 'yoycode/'}
+              draftPr={state.settings?.preferences?.gitDraftPr !== false}
+              onOpenFile={(path, line) => { void handleOpenFileAtLine(path, line); }}
+            />
           </div>
         )}
 
@@ -2030,15 +2283,6 @@ export default function App() {
         )}
 
         {mainView === 'automation' && <AutomationPanel />}
-
-        {mainView === 'computer' && (
-          <GuiControlPanel
-            // 交给智能体 drops the window description into the composer rather
-            // than sending it: the user still decides what to ask about it.
-            onAskAgent={(text) => { setMainView('chat'); setPrefill({ text, nonce: Date.now() }); }}
-            desktopMode={state.settings?.preferences?.computerExecutionMode === 'desktop'}
-          />
-        )}
 
         {mainView === 'quality' && (
           <div className="quality-view">
@@ -2133,9 +2377,15 @@ export default function App() {
           />
         )}
 
+        </div>
+
+        {mainView === 'chat' && (
+          <TaskStatus state={state} dispatch={dispatch} onCancel={cancelTurn} />
+        )}
         {mainView === 'chat' && (
           <Composer
             state={state}
+            sessionSwitching={sessionSwitching}
             prefill={prefill}
             draftStore={composerDrafts}
             onPrefillConsumed={(nonce) => setPrefill(current => current?.nonce === nonce ? null : current)}
@@ -2149,11 +2399,12 @@ export default function App() {
             queuePaused={(state.queuePausedSessions ?? []).some(sessionId => sessionId === (state.activeSessionId ?? '') || sessionId === '')}
             onQueueResume={() => resumeQueue(state.activeSessionId ?? '')}
             onQueueSendNow={(id) => {
-              // Jump the line: move it to the front of its session's queue. It
-              // still waits for the running turn — "立即" means "next", not
-              // "interrupt", because cancelling the current turn is a different
-              // decision the user has not made.
+              // Wake the queue even when this row is already first. The old
+              // handler only reordered entries, so a single queued message was
+              // a visible no-op and could never leave the queue while idle or
+              // paused.
               dispatch({ type: 'queue/promote', id });
+              void sendQueuedImmediately(id);
             }}
             onQueueEdit={(id, text) => dispatch({ type: 'queue/update', id, text })}
             onQueueRemove={(id) => dispatch({ type: 'queue/remove', id })}
@@ -2175,7 +2426,6 @@ export default function App() {
                 case 'automation': setMainView('automation'); return;
                 case 'git': setMainView('git'); return;
                 case 'quality': setMainView('quality'); return;
-                case 'notes': if (!workspaceToolsRef.current.notesOpen) toggleNotesPanel(); setMainView('chat'); return;
                 case 'terminal': dispatch({ type: 'bottom/toggle' }); return;
                 default:
                   dispatch({ type: 'agent/event', event: { type: 'assistant_message', text: `已选择插件：${plugin.name} — ${plugin.desc}` } });
@@ -2198,106 +2448,85 @@ export default function App() {
         )}
       </div>
 
-      {/* Session notes drawer (iteration 10) — chat view only. Mounted on the
-          shell rather than inside .main: .main is a size container, which makes
-          it the containing block for position:fixed children, so the drawer
-          anchored to the conversation column. Opening the browser panel shrank
-          that column and the drawer slid into the middle of the chat instead of
-          sitting against the window edge. */}
-      {notesOpen && mainView === 'chat' && (
-        <SessionNotesDrawer
-          sessionId={state.activeSessionId}
-          onClose={() => setNotesOpen(false)}
-          onDraftChange={setNotesDraft}
-        />
-      )}
-
       <PreviewSidebar
         open={state.preview.open}
-        width={state.preview.width}
+        width={shellLayout.auxWidth}
+        overlay={shellLayout.overlay}
+        minWidth={320}
+        maxWidth={shellLayout.maxAux}
+        defaultWidth={shellLayout.defaultAux}
+        onWidthChange={width => { setPreviewWidthCustomized(true); dispatch({ type: 'preview/setWidth', width }); }}
+        onWidthCommit={width => { try { window.localStorage.setItem(PREVIEW_WIDTH_KEY, String(width)); } catch { /* Current width stays usable when storage is unavailable. */ } }}
         tabs={state.preview.tabs}
         activeTabId={state.preview.activeTabId}
         layout={state.preview.layout}
         dispatch={dispatch}
         workspaceRoot={state.workspaceRoot}
+        taskFiles={taskFiles}
+        onOpenTaskFile={file => { void openTaskFile(file); }}
+        onPreviewProject={() => void handlePreviewProject()}
+        onAnnotation={(annotation: BrowserAnnotation) => {
+          const lines = [
+            '浏览器可视化注释：',
+            `页面：${annotation.title || annotation.url}`,
+            `元素：${annotation.tag}${annotation.selector ? ` (${annotation.selector})` : ''}`,
+            `位置：${annotation.rect.x}, ${annotation.rect.y}；尺寸：${annotation.rect.width}×${annotation.rect.height}`,
+            annotation.color ? `颜色：${annotation.color}` : '',
+            annotation.font ? `字体：${annotation.font}` : '',
+            annotation.text ? `内容：${annotation.text}` : '',
+          ].filter(Boolean).join('\n');
+          setPrefill({ text: `请根据下面的浏览器注释继续处理：\n\n${lines}`, nonce: Date.now() });
+          setMainView('chat');
+        }}
       />
 
+
       <SideChatPanel
-        open={state.sideChatOpen}
-        width={state.sideChatWidth}
+        open={state.sideChatOpen && !state.preview.open && !state.browserOpen}
+        width={shellLayout.auxWidth}
         onClose={() => dispatch({ type: 'sidechat/toggle' })}
         onWidthChange={(w) => dispatch({ type: 'sidechat/setWidth', width: w })}
         settings={state.settings}
       />
 
-      <WorkspaceToolsPanel
-        open={workspaceToolsOpen}
-        width={workspaceToolsWidth}
-        workspaceRoot={state.workspaceRoot}
-        openFilesCount={openFiles.length}
-        previewOpen={state.preview.open}
-        previewTabCount={state.preview.tabs.length}
-        agentStatus={state.agentStatus}
-        pendingDiffCount={state.pendingDiffs.filter((d) => d.status === 'pending').length}
-        sessionId={state.activeSessionId ?? undefined}
-        runningSubagentCount={runningSubagentCount}
-        supervisor={state.supervisor}
-        onClose={() => setWorkspaceToolsOpen(false)}
-        onWidthChange={setWorkspaceToolsWidth}
-        onOpenQuality={() => { setWorkspaceToolsOpen(false); setMainView('quality'); }}
-        onOpenGit={() => { setWorkspaceToolsOpen(false); setMainView('git'); }}
-        onOpenFile={(path) => { void handleOpenFile(path); }}
-        chat={state.chat}
-        onRunReview={() => { void runReview(); }}
-        reviewRunning={state.agentStatus === 'running'}
-        onOpenPreview={() => {
-          setWorkspaceToolsOpen(false);
-          if (!state.preview.open) dispatch({ type: 'preview/toggle' });
-        }}
-      />
 
       <InspectorSidebar
         // `key` on the nonce so re-clicking the same capsule segment restarts
         // the drill-down stack at that level instead of keeping the old one.
         key={`insp-${inspectorNonce}`}
         state={state}
-        open={inspectorOpen}
-        width={inspectorWidth}
+        open={visibleInspectorOpen}
+        width={visibleInspectorWidth}
         initialLevel={inspectorLevel}
         onClose={() => setInspectorOpen(false)}
         onWidthChange={setInspectorWidth}
         onOpenFile={(path, line) => { void handleOpenFileAtLine(path, line); }}
       />
 
-      {/* 环境 / 上下文 / 输出：常驻右栏。固定宽度、不可拖拽，高度铺满窗口——
-          它不是「用的时候打开」的面板，而是和会话列表一样一直看得见的定位信息。 */}
-      {contextPanel && (
-        <ContextSidebar
-          panel={contextPanel}
-          outputs={contextOutputs}
-          workspaceRoot={state.workspaceRoot}
-          recentWorkspaces={state.settings?.recentWorkspaces ?? []}
-          compacting={compacting}
-          onCompact={() => { void submitPrompt('/compact'); }}
-          onOpenFile={(path) => { void handleOpenFile(path); }}
-          onOpenWorkspace={openWorkspace}
-          onSwitchWorkspace={(root) => { void switchToWorkspace(root); }}
-          recentFiles={recentFiles}
-          onOpenRecent={(path) => { void handleOpenFile(path); }}
-        />
-      )}
-
       <BrowserPanel
-        open={state.browserOpen}
-        width={state.browserWidth}
+        open={state.browserOpen && !state.preview.open}
+        width={shellLayout.auxWidth}
         onClose={() => dispatch({ type: 'browser/toggle' })}
         onWidthChange={(w) => dispatch({ type: 'browser/setWidth', width: w })}
+        onAnnotation={(annotation: BrowserAnnotation) => {
+          const lines = [
+            '浏览器可视化注释：',
+            `页面：${annotation.title || annotation.url}`,
+            `元素：${annotation.tag}${annotation.selector ? ` (${annotation.selector})` : ''}`,
+            `位置：${annotation.rect.x}, ${annotation.rect.y}；尺寸：${annotation.rect.width}×${annotation.rect.height}`,
+            annotation.color ? `颜色：${annotation.color}` : '',
+            annotation.font ? `字体：${annotation.font}` : '',
+            annotation.text ? `内容：${annotation.text}` : '',
+          ].filter(Boolean).join('\n');
+          setPrefill({ text: `请根据下面的浏览器注释继续处理：\n\n${lines}`, nonce: Date.now() });
+        }}
       />
 
       {state.bottomOpen && (
         <Terminal
           cwd={state.workspaceRoot}
-          onClose={() => dispatch({ type: 'bottom/toggle' })}
+          remoteConnection={remoteTerminalRequest}
+          onClose={() => { setRemoteTerminalRequest(undefined); dispatch({ type: 'bottom/toggle' }); }}
           onCaptureOutput={(text) => setTerminalOutput(text)}
         />
       )}
@@ -2320,8 +2549,6 @@ export default function App() {
         />
       )}
 
-      {/* Key task-state reminders (approval needed / done / error / offline) */}
-      <ToastLayer onFocusChat={() => setMainView('chat')} onRetry={() => { setMainView('chat'); void submitPrompt('/retry'); }} />
 
       {confirmationDialogs}
 
@@ -2337,13 +2564,19 @@ export default function App() {
             decide: (requestId) => dispatch({ type: 'guard/decided', requestId, sessionId: request.sessionId }),
           });
         }}
+        onStop={async (request) => {
+          const result = await desktop.agent.cancel(request.sessionId);
+          if (!result.ok) throw new Error('停止任务失败，请重试');
+          dispatch({ type: 'guard/decided', requestId: request.requestId, sessionId: request.sessionId });
+        }}
       />
       {(state.settings?.preferences?.['gen.approvalModal'] !== false) && (
         <ApprovalModal item={pendingApproval} onApprove={approve} />
       )}
-      {!petSettings.visible && <PetReopenButton onShow={() => updatePetSettings({ visible: true })} />}
-      {petSettings.visible && (
+      {PET_FRONTEND_ENABLED && !petSettings.visible && <PetReopenButton onShow={() => updatePetSettings({ visible: true })} />}
+      {PET_FRONTEND_ENABLED && petSettings.visible && (
         <PetWidget
+          chatActive={mainView === 'chat'}
           settings={petSettings}
           agentStatus={state.agentStatus}
           needsApproval={Boolean(pendingApproval)}

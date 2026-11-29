@@ -9,6 +9,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const assert = require('node:assert/strict');
 const { execFileSync } = require('node:child_process');
+const { captureOffscreenPage } = require('../electron/offscreen-capture.cjs');
 const root = path.resolve(__dirname, '..');
 const output = path.join(root, 'out', 'app-review');
 fs.mkdirSync(output, { recursive: true });
@@ -43,6 +44,10 @@ runGit('config', 'commit.gpgSign', 'false');
 const hooks = path.join(fixture, 'hooks');
 fs.mkdirSync(hooks, { recursive: true });
 runGit('config', 'core.hooksPath', hooks);
+// An earlier autonomous fixture task may have created its own board branch.
+// Return this marked, disposable repository to the main test branch without
+// resetting or cleaning any files. Personal workspaces never enter this path.
+if (runGit('branch', '--show-current') !== 'main') runGit('switch', 'main');
 fs.mkdirSync(path.join(fixture, 'src'), { recursive: true });
 const seeds = {
   '.gitignore': '.aicode/\n.app-review-owned.json\nhooks/\n',
@@ -77,21 +82,28 @@ app.setPath('userData', profile);
 const sessionData = path.join(profile, 'chromium');
 fs.mkdirSync(sessionData, { recursive: true });
 app.setPath('sessionData', sessionData);
-app.disableHardwareAcceleration();
+const browserPerformance = process.argv.includes('--browser-performance-only');
+if (!browserPerformance) app.disableHardwareAcceleration();
 delete process.env.VITE_DEV_SERVER_URL;
 const reports = [];
 const errors = [];
+const expectedRendererCrashes = new WeakSet();
 let previewWindow;
 const mainPreloadPath = path.resolve(root, 'electron', 'preload.cjs').toLowerCase();
 class ReviewWindow extends electron.BrowserWindow {
   constructor(options) {
-    super({ ...options, show: false, webPreferences: { ...options.webPreferences, offscreen: true, backgroundThrottling: false } });
+    super({ ...options, show: false, webPreferences: { ...options.webPreferences, ...(!browserPerformance ? { offscreen: true, backgroundThrottling: false } : {}) } });
+    if (browserPerformance) this.once('ready-to-show', () => this.showInactive());
+    this.reviewWindowOptions = options;
     const preloadPath = typeof options?.webPreferences?.preload === 'string'
       ? path.resolve(options.webPreferences.preload).toLowerCase()
       : '';
     if (preloadPath === mainPreloadPath) previewWindow = this;
     this.webContents.on('console-message', (_event, level, message) => { if (level >= 3) errors.push(message); });
-    this.webContents.on('render-process-gone', (_event, details) => errors.push(JSON.stringify(details)));
+    this.webContents.on('render-process-gone', (_event, details) => {
+      if (details.reason === 'crashed' && expectedRendererCrashes.delete(this.webContents)) return;
+      errors.push(JSON.stringify(details));
+    });
   }
   show() {}
   focus() {}
@@ -149,20 +161,19 @@ async function dragPoint(from, to) {
   await previewWindow.webContents.debugger.sendCommand('Input.dispatchMouseEvent', { type: 'mouseReleased', button: 'left', buttons: 0, clickCount: 1, ...to });
   await settle();
 }
-async function capture(name) {
-  await settle();
-  await new Promise((resolve, reject) => {
-    const onPaint = (_event, _rect, image) => { clearTimeout(timeout); resolve(image); };
-    const timeout = setTimeout(() => { previewWindow.webContents.removeListener('paint', onPaint); reject(new Error('No fresh App screenshot')); }, 3000);
-    previewWindow.webContents.once('paint', onPaint); previewWindow.webContents.invalidate();
-  });
-  const frame = await previewWindow.webContents.capturePage();
+async function capture(name, options = {}) {
+  const { image: frame, png } = await captureOffscreenPage(previewWindow.webContents, { timeoutMs: 5000, ...options });
   assert.equal(frame.isEmpty(), false, 'App capture contains real pixels');
-  fs.writeFileSync(path.join(output, `${name}.png`), frame.toPNG());
+  fs.writeFileSync(path.join(output, `${name}.png`), png);
+  return frame;
 }
 async function gitWorkspace() {
   if (await exists('.git-diff-back')) await click('.git-diff-back');
-  if (!await exists('.gtx-panel[aria-label="源代码管理"]')) await click('.rail button[aria-label="源代码管理"]');
+  if (!await exists('.gtx-panel[aria-label="源代码管理"]')) {
+    await click('.rail button[aria-label="新标签页"]');
+    await waitFor('!!document.querySelector(".newtab-page")', 'new tab for Git entry');
+    await click('.newtab-open[data-newtab-action="review"]');
+  }
   await waitFor('document.querySelector(".gtx-repository")?.getAttribute("aria-busy") === "false"', 'Git workspace');
 }
 async function openDiff(file, group = '未暂存') {
@@ -207,59 +218,48 @@ app.whenReady().then(async () => {
     await capture('startup');
   });
   assert.equal(booted, true, 'App startup gate');
-  await check('YOY pet opens, hides, restores, and renders in the real App', async () => {
-    assert.equal(await exists('[data-testid="pet-widget"]'), true);
-    const spriteLoaded = await evaluate(`new Promise(resolve => { const image = new Image(); image.onload = () => resolve(true); image.onerror = () => resolve(false); image.src = document.querySelector('.pet-sprite')?.src || ''; })`);
-    assert.equal(spriteLoaded, true, 'YOYcode pet frame must load from the production bundle');
-    assert.equal(await evaluate('document.querySelector(".pet-sprite")?.tagName'), 'IMG');
-    assert.equal(await evaluate('getComputedStyle(document.querySelector(".pet-sprite")).backgroundImage'), 'none');
-    const idleFrameSource = await evaluate('document.querySelector(".pet-sprite")?.src');
-    await evaluate('new Promise(resolve => setTimeout(resolve, 650))');
-    assert.equal(await evaluate('document.querySelector(".pet-sprite")?.src'), idleFrameSource, 'idle pet frame must remain fixed');
-    assert.equal(await evaluate('getComputedStyle(document.querySelector(".pet-sprite")).animationName'), 'none', 'idle pet must stay still');
-    assert.match(await text('.pet-caption'), /待机|待命中/);
-    await click('[data-testid="pet-widget"] .pet-orb');
-    await waitFor('!!document.querySelector(".pet-popover")', 'pet popover');
-    await waitFor('Number(document.querySelector(".pet-sprite")?.dataset.petFrame || 0) > 0', 'pet discrete wave frame');
-    assert.notEqual(await evaluate('document.querySelector(".pet-sprite")?.src'), idleFrameSource, 'wave must swap to a real pose frame');
-    assert.equal(await evaluate('getComputedStyle(document.querySelector(".pet-sprite")).backgroundImage'), 'none');
-    assert.equal(await evaluate('getComputedStyle(document.querySelector(".pet-sprite")).animationName'), 'none', 'pet motion must not scroll the sprite sheet with CSS animation');
-    assert.match(await text('.pet-popover'), /YOY 宠物/);
-    await click('.pet-popover-actions button:last-child');
-    await waitFor('!!document.querySelector(".pet-reopen")', 'pet reopen button');
-    await click('.pet-reopen');
-    await waitFor('!!document.querySelector("[data-testid=pet-widget]")', 'restored pet widget');
-    const before = await evaluate('(() => { const r = document.querySelector("[data-testid=pet-widget] .pet-orb").getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()');
-    await dragPoint(before, { x: 100, y: 120 });
-    await waitFor('(() => { const r = document.querySelector("[data-testid=pet-widget]").getBoundingClientRect(); return r.left < window.innerWidth / 2 && r.top < window.innerHeight / 2; })()', 'pet full viewport drag');
-    const dragged = await evaluate('(() => { const r = document.querySelector("[data-testid=pet-widget]").getBoundingClientRect(); return { left: r.left, top: r.top }; })()');
-    assert.ok(dragged.left < 400 && dragged.top < 400, JSON.stringify(dragged));
-    await capture('pet-widget');
-    await click('[data-testid="pet-widget"] .pet-orb');
-    await waitFor('!!document.querySelector(".pet-popover")', 'pet position controls');
-    await click('.pet-popover-actions button:first-child');
-    await click('button[aria-label="收起宠物面板"]');
-    await waitFor('(() => { const r = document.querySelector("[data-testid=pet-widget]").getBoundingClientRect(); return r.left > window.innerWidth / 2 && r.top > window.innerHeight / 2; })()', 'pet parked back in its corner');
-    // The rail's new-conversation row must be clickable once the pet check is
-    // over: this is the exact thing the drag had been stealing.
-    const railHit = await evaluate(`(() => {
-      const control = document.querySelector('.rail-primary-new');
-      const r = control.getBoundingClientRect();
-      const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
-      return { covered: Boolean(hit && hit.closest('[data-testid="pet-widget"]')), target: hit ? hit.tagName + ' ' + hit.className : null };
-    })()`);
-    assert.equal(railHit.covered, false, `the pet must not cover the rail's new-conversation control: ${JSON.stringify(railHit)}`);
+  await check('YOY pet frontend stays hidden in the real App', async () => {
+    assert.equal(await exists('[data-testid="pet-widget"]'), false);
+    assert.equal(await exists('.pet-reopen'), false);
+    assert.equal(await evaluate('JSON.parse(localStorage.getItem("yoycode.pet.v1") || "{}").visible'), true, 'legacy visible setting remains stored but cannot reopen the hidden frontend');
+  });
+  await check('Worktree settings reads the current tree through production IPC', async () => {
+    const result = await evaluate('window.zcodeDesktop.git.worktrees()');
+    assert.equal(result.ok, true, result.error);
+    assert.ok(Array.isArray(result.worktrees));
+    assert.equal(result.worktrees.filter((worktree) => worktree.current).length, 1);
+    assert.equal(result.worktrees.some((worktree) => worktree.branch === 'main'), true);
   });
   const repositoryBefore = { status: runGit('status', '--porcelain=v1'), diff: runGit('diff', '--binary'), cached: runGit('diff', '--cached', '--binary') };
   const expectedFiles = repositoryBefore.status.split(/\r?\n/).filter(Boolean).length;
-  const navigated = await check('Source control is reachable directly from the App sidebar', async () => {
-    assert.equal(await evaluate(`!!document.querySelector('.rail button[aria-label="源代码管理"]')`), true);
-    await click('.rail button[aria-label="源代码管理"]');
+  const navigated = await check('Source control is reachable from the New Tab workspace entry', async () => {
+    await click('.rail button[aria-label="新标签页"]');
+    await waitFor('!!document.querySelector(".newtab-page")', 'New Tab workspace');
+    assert.equal(await evaluate(`!!document.querySelector('.newtab-open[data-newtab-action="review"]')`), true);
+    await click('.newtab-open[data-newtab-action="review"]');
     await waitFor('!!document.querySelector(".gtx-file-group")', 'real Git file groups');
     await capture('git-workspace');
   });
   assert.equal(navigated, true, 'Git navigation gate');
-  const reviewContext = { evaluate, click, clickPoint, waitFor, capture, check, fixture, ownedDirectory, gitWorkspace, settle,
+  const reviewContext = { appWindow: previewWindow, evaluate, click, clickPoint, waitFor, capture, check, fixture, ownedDirectory, gitWorkspace, settle,
+    expectRendererCrash: (contents) => {
+      assert.notEqual(contents, previewWindow.webContents, 'the main application renderer must never be an expected crash');
+      assert.equal(contents.isDestroyed(), false);
+      expectedRendererCrashes.add(contents);
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          expectedRendererCrashes.delete(contents);
+          contents.removeListener('render-process-gone', observed);
+          reject(new Error('Expected controlled renderer crash did not occur'));
+        }, 10000);
+        const observed = (_event, details) => {
+          clearTimeout(timer);
+          if (details.reason === 'crashed') resolve();
+          else reject(new Error(`Unexpected controlled renderer exit: ${details.reason}`));
+        };
+        contents.once('render-process-gone', observed);
+      });
+    },
     overrideQualityHandler: (channel, transform) => {
       assert.ok(channel === 'quality.invoke' || channel === 'quality.latest');
       const original = qualityHandlers.get(channel);
@@ -280,6 +280,84 @@ app.whenReady().then(async () => {
     moveMouse: (point) => previewWindow.webContents.debugger.sendCommand('Input.dispatchMouseEvent', { type: 'mouseMoved', ...point }),
   };
   const runWrites = () => require('./app-write-checks.cjs')(reviewContext);
+  if (browserPerformance) {
+    await require('./app-browser-performance-checks.cjs')(reviewContext);
+    assert.deepEqual(reports.filter(report => !report.ok), [], 'sidebar browser performance failures');
+    assert.deepEqual(errors, [], 'renderer errors');
+    return;
+  }
+  if (process.argv.includes('--native-background-only')) {
+    await require('./app-native-background-checks.cjs')(reviewContext);
+    assert.deepEqual(reports.filter(report => !report.ok), [], 'native background workflow failures');
+    assert.deepEqual(errors, [], 'renderer errors');
+    return;
+  }
+  if (process.argv.includes('--layout-only')) {
+    await require('./app-layout-checks.cjs')(reviewContext);
+    assert.deepEqual(reports.filter(report => !report.ok), [], 'responsive workspace layout failures');
+    assert.deepEqual(errors, [], 'renderer errors');
+    return;
+  }
+  if (process.argv.includes('--workbench-design-only')) {
+    await require('./app-workbench-design-checks.cjs')(reviewContext);
+    assert.deepEqual(reports.filter(report => !report.ok), [], 'workbench redesign failures');
+    assert.deepEqual(errors, [], 'renderer errors');
+    return;
+  }
+  if (process.argv.includes('--output-format-only')) {
+    await require('./app-output-format-checks.cjs')(reviewContext);
+    assert.deepEqual(reports.filter(report => !report.ok), [], 'output format workflow failures');
+    assert.deepEqual(errors, [], 'renderer errors');
+    return;
+  }
+  if (process.argv.includes('--preview-pane-only')) {
+    await require('./app-preview-pane-checks.cjs')(reviewContext);
+    assert.deepEqual(reports.filter(report => !report.ok), [], 'preview pane workflow failures');
+    assert.deepEqual(errors, [], 'renderer errors');
+    return;
+  }
+  if (process.argv.includes('--sidebar-overlap-only')) {
+    await require('./app-sidebar-overlap-checks.cjs')(reviewContext);
+    assert.deepEqual(reports.filter(report => !report.ok), [], 'sidebar overlap workflow failures');
+    assert.deepEqual(errors, [], 'renderer errors');
+    return;
+  }
+  if (process.argv.includes('--runtime-warning-only')) {
+    await require('./app-runtime-warning-checks.cjs')(reviewContext);
+    assert.deepEqual(reports.filter(report => !report.ok), [], 'runtime warning workflow failures');
+    assert.deepEqual(errors, [], 'renderer errors');
+    return;
+  }
+  if (process.argv.includes('--task-files-restore-only')) {
+    await require('./app-task-files-restore-checks.cjs')(reviewContext);
+    assert.deepEqual(reports.filter(report => !report.ok), [], 'task file restore workflow failures');
+    assert.deepEqual(errors, [], 'renderer errors');
+    return;
+  }
+  if (process.argv.includes('--task-files-only')) {
+    await require('./app-task-files-checks.cjs')(reviewContext);
+    assert.deepEqual(reports.filter(report => !report.ok), [], 'task files workflow failures');
+    assert.deepEqual(errors, [], 'renderer errors');
+    return;
+  }
+  if (process.argv.includes('--composer-design-only')) {
+    await require('./app-composer-design-checks.cjs')(reviewContext);
+    assert.deepEqual(reports.filter(report => !report.ok), [], 'composer design workflow failures');
+    assert.deepEqual(errors, [], 'renderer errors');
+    return;
+  }
+  if (process.argv.includes('--titlebar-only')) {
+    await require('./app-titlebar-checks.cjs')(reviewContext);
+    assert.deepEqual(reports.filter(report => !report.ok), [], 'titlebar workflow failures');
+    assert.deepEqual(errors, [], 'renderer errors');
+    return;
+  }
+  if (process.argv.includes('--desktop-shell-only')) {
+    await require('./app-desktop-shell-checks.cjs')(reviewContext);
+    assert.deepEqual(reports.filter(report => !report.ok), [], 'desktop shell workflow failures');
+    assert.deepEqual(errors, [], 'renderer errors');
+    return;
+  }
   const runSync = () => require('./app-sync-checks.cjs')(reviewContext);
   const runBackground = () => require('./app-background-checks.cjs')(reviewContext);
   const runCancellation = () => require('./app-cancel-checks.cjs')(reviewContext);
@@ -288,6 +366,121 @@ app.whenReady().then(async () => {
   const runNewTab = () => require('./app-newtab-checks.cjs')(reviewContext);
   const runContextPanel = () => require('./app-context-checks.cjs')(reviewContext);
   const runAttachments = () => require('./app-attachment-checks.cjs')(reviewContext);
+  if (process.argv.includes('--workspace-tools-only')) {
+    const workspaceToolsReport = await require('./app-workspace-tools-checks.cjs')(reviewContext);
+    assert.equal(workspaceToolsReport.ok, true, 'workspace tools dedicated report');
+    assert.deepEqual(reports.filter(report => !report.ok), [], 'workspace tools failures');
+    assert.deepEqual(errors, [], 'renderer errors');
+    return;
+  }
+  if (process.argv.includes('--worktrees-only')) {
+    assert.deepEqual(reports.filter(report => !report.ok), [], 'worktree settings failures');
+    assert.deepEqual(errors, [], 'renderer errors');
+    return;
+  }
+  if (process.argv.includes('--worktree-settings-only')) {
+    await require('./app-worktree-settings-checks.cjs')(reviewContext);
+    assert.deepEqual(reports.filter(report => !report.ok), [], 'worktree settings review failures');
+    assert.deepEqual(errors, [], 'renderer errors');
+    return;
+  }
+  if (process.argv.includes('--settings-integrations-only')) {
+    await require('./app-settings-integrations-checks.cjs')(reviewContext);
+    assert.deepEqual(reports.filter(report => !report.ok), [], 'settings integrations review failures');
+    assert.deepEqual(errors, [], 'renderer errors');
+    return;
+  }
+  if (process.argv.includes('--delegation-only')) {
+    await require('./app-delegation-checks.cjs')(reviewContext);
+    assert.deepEqual(reports.filter(report => !report.ok), [], 'delegation settings failures');
+    assert.deepEqual(errors, [], 'renderer errors');
+    return;
+  }
+  if (process.argv.includes('--task-settings-only')) {
+    await require('./app-task-settings-checks.cjs')(reviewContext);
+    assert.deepEqual(reports.filter(report => !report.ok), [], 'task settings failures');
+    assert.deepEqual(errors, [], 'renderer errors');
+    return;
+  }
+  if (process.argv.includes('--response-language-only')) {
+    await require('./app-response-language-checks.cjs')(reviewContext);
+    assert.deepEqual(reports.filter(report => !report.ok), [], 'response language settings failures');
+    assert.deepEqual(errors, [], 'renderer errors');
+    return;
+  }
+  if (process.argv.includes('--model-settings-only')) {
+    await require('./app-model-settings-checks.cjs')(reviewContext);
+    assert.deepEqual(reports.filter(report => !report.ok), [], 'model settings failures');
+    assert.deepEqual(errors, [], 'renderer errors');
+    return;
+  }
+  if (process.argv.includes('--hooks-only')) {
+    await require('./app-hooks-settings-checks.cjs')(reviewContext);
+    assert.deepEqual(reports.filter(report => !report.ok), [], 'hooks settings failures');
+    assert.deepEqual(errors, [], 'renderer errors');
+    return;
+  }
+  if (process.argv.includes('--work-area-restart-only')) {
+    await require('./app-work-area-restart-checks.cjs')(reviewContext);
+    assert.deepEqual(reports.filter(report => !report.ok), [], 'work area process restart failures');
+    assert.deepEqual(errors, [], 'renderer errors');
+    return;
+  }
+  if (process.argv.includes('--work-area-formats-only')) {
+    await require('./app-work-area-formats-checks.cjs')(reviewContext);
+    assert.deepEqual(reports.filter(report => !report.ok), [], 'work area format failures');
+    assert.deepEqual(errors, [], 'renderer errors');
+    return;
+  }
+  if (process.argv.includes('--work-area-background-app-only') || process.argv.includes('--work-area-auto-frame-only')) {
+    await require('./app-work-area-background-app-checks.cjs')(reviewContext);
+    assert.deepEqual(reports.filter(report => !report.ok), [], 'background app result failures');
+    assert.deepEqual(errors, [], 'renderer errors');
+    return;
+  }
+  if (process.argv.includes('--session-restore-only')) {
+    await require('./app-session-restore-checks.cjs')(reviewContext);
+    assert.deepEqual(reports.filter(report => !report.ok), [], 'session restoration failures');
+    assert.deepEqual(errors, [], 'renderer errors');
+    return;
+  }
+  if (process.argv.includes('--work-area-only')) {
+    await require('./app-work-area-checks.cjs')(reviewContext);
+    assert.deepEqual(reports.filter(report => !report.ok), [], 'automatic work area failures');
+    assert.deepEqual(errors, [], 'renderer errors');
+    return;
+  }
+  if (process.argv.includes('--toast-session-only')) {
+    await require('./app-toast-session-checks.cjs')(reviewContext);
+    assert.deepEqual(reports.filter(report => !report.ok), [], 'toast session failures');
+    assert.deepEqual(errors, [], 'renderer errors');
+    return;
+  }
+  if (process.argv.includes('--navigation-only')) {
+    await require('./app-navigation-checks.cjs')(reviewContext);
+    if (process.argv.includes('--newtab')) await runNewTab();
+    assert.deepEqual(reports.filter(report => !report.ok), [], 'sidebar navigation failures');
+    assert.deepEqual(errors, [], 'renderer errors');
+    return;
+  }
+  if (process.argv.includes('--sidebar-resize-only')) {
+    await require('./app-sidebar-resize-checks.cjs')(reviewContext);
+    assert.deepEqual(reports.filter(report => !report.ok), [], 'sidebar resize failures');
+    assert.deepEqual(errors, [], 'renderer errors');
+    return;
+  }
+  if (process.argv.includes('--sidebar-apps-only')) {
+    await require('./app-sidebar-apps-checks.cjs')(reviewContext);
+    assert.deepEqual(reports.filter(report => !report.ok), [], 'sidebar application failures');
+    assert.deepEqual(errors, [], 'renderer errors');
+    return;
+  }
+  if (process.argv.includes('--sidebar-recovery-only')) {
+    await require('./app-sidebar-recovery-checks.cjs')(reviewContext);
+    assert.deepEqual(reports.filter(report => !report.ok), [], 'sidebar recovery failures');
+    assert.deepEqual(errors, [], 'renderer errors');
+    return;
+  }
   if (process.argv.includes('--guard-response-only')) {
     await require('./app-guard-response-checks.cjs')(reviewContext);
     assert.deepEqual(reports.filter(report => !report.ok), [], 'guard response failures');
@@ -315,6 +508,12 @@ app.whenReady().then(async () => {
   if (process.argv.includes('--browser-navigation-only')) {
     await require('./app-browser-navigation-checks.cjs')(reviewContext);
     assert.deepEqual(reports.filter(report => !report.ok), [], 'background browser navigation failures');
+    assert.deepEqual(errors, [], 'renderer errors');
+    return;
+  }
+  if (process.argv.includes('--trajectory-only')) {
+    await require('./app-trajectory-checks.cjs')(reviewContext);
+    assert.deepEqual(reports.filter(report => !report.ok), [], 'model trajectory failures');
     assert.deepEqual(errors, [], 'renderer errors');
     return;
   }
@@ -395,7 +594,7 @@ app.whenReady().then(async () => {
     await waitFor('!!document.querySelector(".monaco-editor .view-lines")', 'Monaco editor');
     await waitFor('document.querySelector(".monaco-editor .active-line-number")?.textContent.trim() === "3"', 'editor line three');
     assert.match(await text('.editor-tabs'), /session.ts/);
-    assert.equal(await evaluate(`document.querySelector('.rail button[aria-label="文件"]').getAttribute('aria-pressed')`), 'true');
+    assert.equal(await exists('.monaco-editor'), true, 'file source remains available without a permanent files entry');
     await capture('editor-line-three');
   });
   await check('HTML line navigation opens source code rather than a rendered preview', async () => {
@@ -505,7 +704,7 @@ app.whenReady().then(async () => {
     try { await evaluate('window.zcodeDesktop?.composerDraft?.flush()'); }
     catch (error) { console.error(error.stack || error); process.exitCode = 1; }
   }
-  fs.writeFileSync(path.join(output, 'results.json'), JSON.stringify({ mode: process.argv.includes('--attach-only') ? 'attach-only' : process.argv.includes('--context-only') ? 'context-only' : process.argv.includes('--newtab-only') ? 'newtab-only' : process.argv.includes('--copy-only') ? 'copy-only' : process.argv.includes('--tasks-only') ? 'tasks-only' : process.argv.includes('--cancel-only') ? 'cancel-only' : process.argv.includes('--background-only') ? 'background-only' : process.argv.includes('--background') ? 'full-workflows' : process.argv.includes('--sync-only') ? 'sync-only' : process.argv.includes('--writes-only') ? 'writes-only' : process.argv.includes('--sync') ? process.argv.includes('--writes') ? 'all-git' : 'read-and-sync' : process.argv.includes('--writes') ? 'read-and-writes' : 'read-only', reports, errors, fixture, profile }, null, 2));
+  fs.writeFileSync(path.join(output, 'results.json'), JSON.stringify({ invocation: process.argv.slice(2), mode: process.argv.includes('--workspace-tools-only') ? 'workspace-tools-only' : process.argv.includes('--toast-session-only') ? 'toast-session-only' : process.argv.includes('--navigation-only') ? 'navigation-only' : process.argv.includes('--trajectory-only') ? 'trajectory-only' : process.argv.includes('--attach-only') ? 'attach-only' : process.argv.includes('--context-only') ? 'context-only' : process.argv.includes('--newtab-only') ? 'newtab-only' : process.argv.includes('--copy-only') ? 'copy-only' : process.argv.includes('--tasks-only') ? 'tasks-only' : process.argv.includes('--cancel-only') ? 'cancel-only' : process.argv.includes('--background-only') ? 'background-only' : process.argv.includes('--background') ? 'full-workflows' : process.argv.includes('--sync-only') ? 'sync-only' : process.argv.includes('--writes-only') ? 'writes-only' : process.argv.includes('--sync') ? process.argv.includes('--writes') ? 'all-git' : 'read-and-sync' : process.argv.includes('--writes') ? 'read-and-writes' : 'read-only', reports, errors, fixture, profile }, null, 2));
   if (errors.length) console.error(errors.map(message => message.slice(0, 360)).join('\n'));
   if (previewWindow && !previewWindow.isDestroyed()) previewWindow.destroy();
   app.exit(process.exitCode || 0);

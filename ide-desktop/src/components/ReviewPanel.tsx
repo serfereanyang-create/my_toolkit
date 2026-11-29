@@ -145,7 +145,13 @@ export function ReviewPanel({
       </div>
 
       <header className="review-head">
-        <div className="review-filter">
+        <div className="review-filter" onKeyDown={(event) => {
+          if (event.key !== 'Escape' || !filterOpen) return;
+          event.preventDefault();
+          event.stopPropagation();
+          setFilterOpen(false);
+          event.currentTarget.querySelector<HTMLButtonElement>('.review-filter-button')?.focus();
+        }}>
           <button
             type="button"
             className="review-filter-button"
