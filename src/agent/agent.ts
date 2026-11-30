@@ -2168,8 +2168,15 @@ async function executeToolAction(
   }
   runtime.ui.toolResult(action.tool, result, action.callId);
   const recoveryHint = result.ok || cancelled ? undefined : recoveryHintForToolFailure(action.tool, result.output);
+  // Health is advisory here. The tracker is process-wide for diagnostics, so
+  // it must never hard-disable a tool in another session. Once a tool has
+  // tripped its consecutive-failure threshold, however, the current model
+  // should be told to change route instead of blindly trying more variants.
+  const healthHint = result.ok || cancelled || !globalToolHealth.inCooldown(action.tool)
+    ? undefined
+    : globalToolHealth.cooldownMessage(action.tool);
   const successHint = result.ok && !cancelled ? nextStepHint(action.tool, result.output, result.output?.length ?? 0) : undefined;
-  const hint = recoveryHint || successHint;
+  const hint = recoveryHint || healthHint || successHint;
   const output = hint
     ? `${result.output}\n${locale === 'zh' ? (result.ok ? '建议' : '恢复提示') : (result.ok ? 'Hint' : 'Recovery hint')}: ${hint}`
     : result.output;

@@ -402,7 +402,8 @@ export function nextStepHint(tool: string, output: string, outputLength: number)
   }
   
   // Write operations → suggest verification
-  if ((tool === 'write_file' || tool === 'apply_patch' || tool === 'edit_lines') && normalized.includes('patched') || normalized.includes('wrote')) {
+  if ((tool === 'write_file' || tool === 'apply_patch' || tool === 'edit_lines')
+    && (normalized.includes('patched') || normalized.includes('wrote'))) {
     return 'File modified. Consider: read_file to verify changes, or run_command to test the code.';
   }
   

@@ -4,7 +4,7 @@ import type { AgentMessage } from '../src/providers/types.js';
 import { createAnthropicProvider } from '../src/providers/anthropic.js';
 import { createOpenAIProvider } from '../src/providers/openai.js';
 import { buildToolSystemPrompt, buildToolSystemPromptParts } from '../src/providers/protocol.js';
-import { formatToolStrategy, planToolStrategy, recentToolResultsFromSession, recoveryHintForToolFailure } from '../src/agent/toolStrategy.js';
+import { formatToolStrategy, nextStepHint, planToolStrategy, recentToolResultsFromSession, recoveryHintForToolFailure } from '../src/agent/toolStrategy.js';
 import { runCommandTool } from '../src/tools/shell.js';
 
 test('recentToolResultsFromSession uses structured status and preserves duplicate tool order', () => {
@@ -607,4 +607,9 @@ test('run_command tells the model which shell it gets and what that shell lacks'
   // The failure class that actually cost calls: POSIX filters and PowerShell
   // cmdlets under cmd.exe, answered by naming the dedicated tools instead.
   assert.match(description, /head_tail|read_lines|search_text|list_files/);
+});
+test('write-result hints are restricted to tools that can modify files', () => {
+  assert.equal(nextStepHint('read_file', 'wrote a report to stdout', 24), undefined);
+  assert.match(nextStepHint('write_file', 'wrote a report to disk', 24) ?? '', /File modified/);
+  assert.match(nextStepHint('apply_patch', 'patched 2 lines', 24) ?? '', /File modified/);
 });

@@ -91,6 +91,40 @@ test('an ordinary tool failure does not end the turn; the model gets another ste
   }
 });
 
+test('three failures of one tool surface health cooldown guidance without ending the turn early', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'aicode-recover-health-hint-'));
+  const toolName = 'fails_health_hint_same_tool';
+  let calls = 0;
+  const provider: Provider = {
+    name: 'openai',
+    model: 'test-model',
+    async complete() {
+      calls += 1;
+      if (calls <= 3) return { actions: [{ type: 'tool', tool: toolName, input: { candidate: calls }, callId: `health-${calls}` }] };
+      return { actions: [{ type: 'message', content: 'Changed route after the tool health warning.' }] };
+    },
+  };
+  const tool: ToolDefinition<Record<string, unknown>> = {
+    name: toolName,
+    description: 'fails with distinct inputs so route history remains meaningful',
+    inputHint: '{"candidate":"number"}',
+    risk: 'read',
+    validate: (input) => (input ?? {}) as Record<string, unknown>,
+    async execute() { return { ok: false, output: 'temporary backend read failure' }; },
+  };
+
+  try {
+    const runtime = await makeRuntime(root, provider, tool);
+    const result = await runAgentTurn(runtime, 'Try the candidate routes and continue after failures.');
+    assert.equal(result.ok, true);
+    assert.equal(calls, 4);
+    assert.match(runtime.session.toolCalls[2]?.output ?? '', /熔断|cooldown/i);
+    assert.match(result.finalAnswer ?? '', /Changed route/);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test('a structured ordinary failure is not mistaken for a policy block by its text', async () => {
   const root = await mkdtemp(join(tmpdir(), 'aicode-recover-structured-'));
   let calls = 0;
