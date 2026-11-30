@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { applicationDiscoveryGateMessage } from '../src/agent/agent.js';
 import { createDefaultToolRegistry } from '../src/tools/index.js';
-import { formatApplicationDiscovery, parseApplicationDiscoveryPayload } from '../src/tools/applicationDiscovery.js';
+import { formatApplicationDiscovery, parseApplicationDiscoveryPayload, type ApplicationDiscoveryPayload } from '../src/tools/applicationDiscovery.js';
 import { nextStepHint, planToolStrategy } from '../src/agent/toolStrategy.js';
 
 test('application discovery parses local evidence and selects a control route', () => {
@@ -50,6 +50,20 @@ test('discover_application is registered as a read-only built-in', () => {
   assert.ok(tool);
   assert.equal(tool?.risk, 'read');
   assert.match(tool?.description ?? '', /processes/i);
+});
+
+test('discover_application returns quick local evidence without the installed-app deep scan', async () => {
+  if (process.platform !== 'win32') return;
+  const tool = createDefaultToolRegistry().get('discover_application');
+  assert.ok(tool);
+  const result = await Promise.race([
+    tool.execute({ target: 'node' }, { workspaceRoot: process.cwd(), approval: 'auto', locale: 'en' }),
+    new Promise<never>((_, reject) => setTimeout(() => reject(new Error('discover_application quick path timed out')), 8_000)),
+  ]);
+  assert.equal(result.ok, true, result.output);
+  const data = result.data as ApplicationDiscoveryPayload;
+  assert.equal(data.localEvidence, true);
+  assert.ok(data.commands.length >= 1 || data.processes.length >= 1);
 });
 
 test('software-control strategy requires discovery before control and keeps web research available', () => {
