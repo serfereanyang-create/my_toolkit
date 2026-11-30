@@ -186,9 +186,9 @@ export type DesktopSettings = {
 
 export type SessionMeta = {
   id: string;
-  /** Display title; clashes carry a timestamp suffix so rows stay pickable. */
+  /** Display title; timestamps stay metadata and are not appended to it. */
   title: string;
-  /** The title without the disambiguation suffix, for the rename box. */
+  /** Canonical title supplied by older listing responses, if present. */
   baseTitle?: string;
   pinned: boolean;
   archived?: boolean;

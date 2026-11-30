@@ -175,36 +175,10 @@ function createWorkspaceService() {
     // and, because the cap is applied after sorting, pushed real conversations
     // out of the 50 shown. Pinned is kept: an explicit pin is the user's call.
     const real = metas.filter((m) => !m.archived && (m.messageCount > 0 || m.pinned)).slice(0, 50);
-    return disambiguateTitles(real);
-  }
-
-  /**
-   * Make same-titled conversations tell themselves apart.
-   *
-   * The title is the first user prompt, so "你好" typed eighteen times produced
-   * eighteen identical rows — picking the right one was guesswork. Only the
-   * clashing rows get a timestamp appended: a unique title is left exactly as
-   * it was, so the list stays quiet until there is something to disambiguate.
-   */
-  function disambiguateTitles(metas) {
-    const counts = new Map();
-    for (const meta of metas) counts.set(meta.title, (counts.get(meta.title) || 0) + 1);
-    return metas.map((meta) => {
-      if ((counts.get(meta.title) || 0) < 2) return meta;
-      const at = meta.updatedAt || meta.createdAt || '';
-      // `2026-10-17T15:28:50.881Z` → `10-17 15:28`, the same stamp the
-      // untitled fallback uses.
-      const stamp = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})/.exec(at);
-      if (!stamp) return meta;
-      const [, , month, day, hour, minute] = stamp;
-      return {
-        ...meta,
-        // The rename box must show the real title, not the disambiguated one —
-        // otherwise confirming a rename would write the timestamp into it.
-        baseTitle: meta.title,
-        title: `${meta.title} · ${month}-${day} ${hour}:${minute}`,
-      };
-    });
+    // Keep the conversation label exactly as the user wrote it. Timestamps
+    // remain metadata for sorting and persistence, but are not injected into
+    // the visible title when two sessions share the same first prompt.
+    return real;
   }
 
   async function listArchivedSessions() {

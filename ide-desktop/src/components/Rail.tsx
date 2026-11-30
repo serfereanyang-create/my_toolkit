@@ -70,9 +70,10 @@ function SessionItem({ session, active, running, approvals, onOpen, onOpenAction
   onRename: (title: string) => void;
 }) {
   const [editing, setEditing] = useState(false);
-  // The rename box edits the real title: a clashing row carries a timestamp
-  // suffix for display only, and confirming the box must not bake it in.
-  const editableTitle = session.baseTitle ?? session.title;
+  // Older session listing responses may carry a canonical baseTitle; never
+  // persist a display-only label when that compatibility field is present.
+  const displayTitle = session.baseTitle ?? session.title;
+  const editableTitle = displayTitle;
   const [draft, setDraft] = useState(editableTitle);
   const inputRef = useRef<HTMLInputElement>(null);
   const titleRef = useRef<HTMLSpanElement>(null);
@@ -146,8 +147,8 @@ function SessionItem({ session, active, running, approvals, onOpen, onOpenAction
     <button
       type="button"
       className={`rail-convo ${active ? 'active' : ''}`}
-      title={session.title}
-      aria-label={`${session.title}${statusLabel ? `，${statusLabel}` : ''}`}
+      title={displayTitle}
+      aria-label={`${displayTitle}${statusLabel ? `，${statusLabel}` : ''}`}
       aria-current={active ? 'page' : undefined}
       onClick={onOpen}
       onDoubleClick={() => setEditing(true)}
@@ -169,12 +170,12 @@ function SessionItem({ session, active, running, approvals, onOpen, onOpenAction
           data-title-overflow={titleOverflow > 0 ? 'true' : undefined}
           style={{ '--rail-title-distance': `${titleOverflow}px` } as React.CSSProperties}
         >
-          <span className="rail-convo-title-text">{session.title}</span>
+          <span className="rail-convo-title-text">{displayTitle}</span>
         </span>
         {statusLabel && <span className={`rail-session-status ${approvals > 0 ? 'waiting' : 'working'}`}>{statusLabel}</span>}
       </span>
     </button>
-    <button type="button" className="rail-convo-more" aria-label={`更多操作：${session.title}`} title="更多操作" onClick={showActions}>
+    <button type="button" className="rail-convo-more" aria-label={`更多操作：${displayTitle}`} title="更多操作" onClick={showActions}>
       <MoreHorizontal size={15} />
     </button>
     </div>

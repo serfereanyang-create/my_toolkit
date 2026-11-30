@@ -150,10 +150,9 @@ test('a pinned session with no messages stays listed', async () => {
   await rm(root, { recursive: true, force: true });
 });
 
-test('sessions sharing a title are stamped so the rows stay distinguishable', async () => {
-  // "你好" typed eighteen times produced eighteen identical rows in the
-  // sidebar; there was no way to tell which one to open. Only the clashing
-  // rows get a stamp, and the rename box keeps the original title.
+test('sessions sharing a title keep the clean user label', async () => {
+  // Duplicate titles remain duplicate in the visible rail. Timestamps are
+  // metadata only and must not be appended to the user-facing label.
   const root = await mkdtemp(path.join(tmpdir(), 'zcode-sess-'));
   const service = createWorkspaceService();
   service.setRoot(root);
@@ -171,10 +170,9 @@ test('sessions sharing a title are stamped so the rows stay distinguishable', as
   const list = await service.listSessions();
   const byId = new Map(list.map((s) => [s.id, s]));
 
-  assert.equal(byId.get('sess_hi_1').title, '你好 · 10-17 15:28');
-  assert.equal(byId.get('sess_hi_2').title, '你好 · 10-18 09:05');
-  assert.equal(byId.get('sess_hi_1').baseTitle, '你好');
-  // A title with no clash is left exactly as it was.
+  assert.equal(byId.get('sess_hi_1').title, '你好');
+  assert.equal(byId.get('sess_hi_2').title, '你好');
+  assert.equal(byId.get('sess_hi_1').baseTitle, undefined);
   assert.equal(byId.get('sess_unique').title, '重构登录模块');
   assert.equal(byId.get('sess_unique').baseTitle, undefined);
 

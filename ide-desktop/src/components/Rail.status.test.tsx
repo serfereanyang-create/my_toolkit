@@ -6,9 +6,10 @@ import { initialState } from '../lib/state';
 import type { AppState } from '../types';
 import type { SessionMeta } from '../types';
 
-const session = (id: string, title: string): SessionMeta => ({
+const session = (id: string, title: string, baseTitle?: string): SessionMeta => ({
   id,
   title,
+  ...(baseTitle ? { baseTitle } : {}),
   pinned: false,
   updatedAt: '2026-09-25T00:00:00.000Z',
   messageCount: 1,
@@ -79,5 +80,28 @@ describe('Rail status glyphs', () => {
     const html = renderRail({});
     expect(html).not.toContain('rail-status-spin');
     expect(html).not.toContain('rail-status-dot');
+  });
+
+  it('does not render a legacy timestamp suffix from an older session listing', () => {
+    const state = { ...initialState, activeSessionId: null } as AppState;
+    const html = renderToStaticMarkup(createElement(Rail, {
+      state,
+      sessions: [session('sess_legacy', '帮我修一个 bug · 11-29 02:08', '帮我修一个 bug')],
+      sessionTags: {},
+      recentFiles: [],
+      mainView: 'chat',
+      runningIds: [],
+      approvals: {},
+      onNewChat: () => {},
+      onOpenWorkspace: () => {},
+      onSelectView: () => {},
+      onHelpAction: () => {},
+      onConvoAction: () => {},
+      onOpenSession: () => {},
+      onOpenRecent: () => {},
+      onSetTags: () => {},
+    } as never));
+    expect(html).toContain('帮我修一个 bug');
+    expect(html).not.toContain('11-29 02:08');
   });
 });

@@ -1843,8 +1843,8 @@ export default function App() {
           try {
             const record = await desktop.sessions.load(sessionId);
             const markdown = transcriptToMarkdown(sessionToChat(record), {
-              // Not the disambiguated label: a timestamp added to tell two
-              // same-named chats apart does not belong in the exported document.
+              // Prefer the canonical title when an older session listing
+              // response includes the compatibility field.
               title: meta?.baseTitle ?? meta?.title,
               workspaceRoot: stateRef.current.workspaceRoot,
             });
