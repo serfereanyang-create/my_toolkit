@@ -1,5 +1,7 @@
 import type { CommandJobSnapshot } from '../safety/commandJobs.js';
 import type { ToolDefinition } from './types.js';
+import { utf8Prefix } from '../utils/utf8.js';
+import { abortableDelay } from '../utils/cancellation.js';
 
 type PollCommandInput = { jobId: string; waitMs?: number; maxBytes?: number };
 
@@ -17,12 +19,12 @@ export const pollCommandTool: ToolDefinition<PollCommandInput> = {
     return {
       jobId: record.jobId.trim(),
       waitMs: typeof record.waitMs === 'number' ? Math.min(Math.floor(record.waitMs), 5000) : undefined,
-      maxBytes: typeof record.maxBytes === 'number' ? Math.min(Math.floor(record.maxBytes), 1024 * 1024) : undefined,
+      maxBytes: typeof record.maxBytes === 'number' ? Math.max(1, Math.min(Math.floor(record.maxBytes), 1024 * 1024)) : undefined,
     };
   },
   async execute(input, context) {
     if (input.waitMs && input.waitMs > 0) {
-      await new Promise((resolve) => setTimeout(resolve, input.waitMs));
+      await abortableDelay(input.waitMs, context.signal);
     }
     const snapshot = context.commandJobs?.poll(input.jobId);
     if (!snapshot) {
@@ -41,8 +43,9 @@ export const pollCommandTool: ToolDefinition<PollCommandInput> = {
 };
 
 function formatPollOutput(snapshot: CommandJobSnapshot, maxBytes = 1024 * 1024) {
-  const output = [snapshot.stdout.trim(), snapshot.stderr.trim()].filter(Boolean).join('\n').slice(0, maxBytes);
-  const truncated = snapshot.truncated ? ' (output truncated)' : '';
+  const fullOutput = [snapshot.stdout.trim(), snapshot.stderr.trim()].filter(Boolean).join('\n');
+  const output = utf8Prefix(fullOutput, maxBytes);
+  const truncated = snapshot.truncated || output.length < fullOutput.length ? ' (output truncated)' : '';
   return [
     `Job ${snapshot.jobId}: ${snapshot.status}`,
     `exitCode=${snapshot.code ?? 'null'}${snapshot.signal ? ` signal=${snapshot.signal}` : ''}${truncated}`,

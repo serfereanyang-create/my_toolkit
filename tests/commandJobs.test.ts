@@ -18,8 +18,8 @@ async function waitForDone(manager: CommandJobManager, jobId: string, timeoutMs 
   throw new Error(`job ${jobId} did not finish in time`);
 }
 
-function context(workspaceRoot: string, commandJobs: CommandJobManager) {
-  return { workspaceRoot, approval: 'ask' as const, confirm: async () => true, commandJobs };
+function context(workspaceRoot: string, commandJobs: CommandJobManager, signal?: AbortSignal) {
+  return { workspaceRoot, approval: 'ask' as const, confirm: async () => true, commandJobs, signal };
 }
 
 test('command job manager starts and polls a completed job without exposing a pid', async () => {
@@ -45,6 +45,25 @@ test('command job manager starts and polls a completed job without exposing a pi
   }
 });
 
+test('command job manager bounds retained snapshots in a long-lived runtime', async () => {
+  const workspace = await mkdtemp(join(tmpdir(), 'aicode-command-job-retention-'));
+  const manager = new CommandJobManager({ maxRetainedJobs: 2 });
+  try {
+    const first = manager.start({ command: "node -e \"console.log('one')\"", cwd: workspace, timeoutMs: 5000 });
+    await waitForDone(manager, first.jobId);
+    const second = manager.start({ command: "node -e \"console.log('two')\"", cwd: workspace, timeoutMs: 5000 });
+    await waitForDone(manager, second.jobId);
+    const third = manager.start({ command: "node -e \"console.log('three')\"", cwd: workspace, timeoutMs: 5000 });
+    await waitForDone(manager, third.jobId);
+    assert.equal(manager.poll(first.jobId), undefined, 'old completed snapshots should be evicted');
+    assert.equal(manager.poll(second.jobId)?.status, 'completed');
+    assert.equal(manager.poll(third.jobId)?.status, 'completed');
+  } finally {
+    await manager.close();
+    await rm(workspace, { recursive: true, force: true });
+  }
+});
+
 test('command job manager enforces a total output cap and reports truncation', async () => {
   const workspace = await mkdtemp(join(tmpdir(), 'aicode-command-job-output-'));
   const manager = new CommandJobManager();
@@ -59,6 +78,26 @@ test('command job manager enforces a total output cap and reports truncation', a
     assert.equal(result.status, 'completed');
     assert.equal(result.truncated, true);
     assert.ok(Buffer.byteLength(result.stdout) + Buffer.byteLength(result.stderr) <= 128);
+  } finally {
+    await manager.close();
+    await rm(workspace, { recursive: true, force: true });
+  }
+});
+
+test('command job output truncation preserves UTF-8 boundaries', async () => {
+  const workspace = await mkdtemp(join(tmpdir(), 'aicode-command-job-utf8-'));
+  const manager = new CommandJobManager();
+  try {
+    const started = manager.start({
+      command: "node -e \"process.stdout.write('界'.repeat(200))\"",
+      cwd: workspace,
+      timeoutMs: 5000,
+      maxOutputBytes: 7,
+    });
+    const result = await waitForDone(manager, started.jobId);
+    assert.equal(result.status, 'completed');
+    assert.equal(result.stdout.includes('\uFFFD'), false);
+    assert.ok(Buffer.byteLength(result.stdout, 'utf8') <= 7);
   } finally {
     await manager.close();
     await rm(workspace, { recursive: true, force: true });
@@ -112,6 +151,53 @@ test('run_command background starts a job and poll_command reads it through Tool
     assert.match(polled.output, /completed/);
     assert.match(polled.output, /tool job/);
   } finally {
+    await manager.close();
+    await rm(workspace, { recursive: true, force: true });
+  }
+});
+
+test('poll_command maxBytes truncates by UTF-8 bytes and reports the poll truncation', async () => {
+  const workspace = await mkdtemp(join(tmpdir(), 'aicode-command-job-poll-utf8-'));
+  const manager = new CommandJobManager();
+  try {
+    const started = manager.start({
+      command: "node -e \"process.stdout.write('界'.repeat(200))\"",
+      cwd: workspace,
+      timeoutMs: 5000,
+    });
+    await waitForDone(manager, started.jobId);
+    const polled = await pollCommandTool.execute(
+      { jobId: started.jobId, maxBytes: 5 },
+      context(workspace, manager),
+    );
+    assert.equal(polled.ok, true);
+    assert.equal(polled.output.includes('\uFFFD'), false);
+    assert.match(polled.output, /output truncated/);
+  } finally {
+    await manager.close();
+    await rm(workspace, { recursive: true, force: true });
+  }
+});
+
+test('poll_command wait can be cancelled before its delay completes', async () => {
+  const workspace = await mkdtemp(join(tmpdir(), 'aicode-command-job-poll-cancel-'));
+  const manager = new CommandJobManager();
+  const controller = new AbortController();
+  try {
+    const started = manager.start({ command: 'echo ready', cwd: workspace, timeoutMs: 5000 });
+    await waitForDone(manager, started.jobId);
+    const registry = ToolRegistry.fromTools([pollCommandTool]);
+    const pending = registry.execute(
+      'poll_command',
+      { jobId: started.jobId, waitMs: 5000 },
+      context(workspace, manager, controller.signal),
+    );
+    setTimeout(() => controller.abort(), 30);
+    const result = await pending;
+    assert.equal(result.ok, false);
+    assert.equal(result.outcome, 'cancelled');
+  } finally {
+    controller.abort();
     await manager.close();
     await rm(workspace, { recursive: true, force: true });
   }

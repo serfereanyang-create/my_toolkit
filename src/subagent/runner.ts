@@ -17,6 +17,7 @@ import { ToolRegistry } from '../tools/registry.js';
 import { isResolvedToolScope, limitProviderTools, MAX_PROVIDER_TOOLS, selectScopedTools, widestScope, type ResolvedToolScope } from '../tools/scope.js';
 import type { ToolDefinition } from '../tools/types.js';
 import { TerminalUI } from '../ui/terminal.js';
+import { ToolHealthTracker } from '../agent/toolHealth.js';
 import { formatHandoff, runSubAgentWithRollover, type RolloverSegment } from './rollover.js';
 import type { SubAgentResult, SubAgentSpec } from './types.js';
 
@@ -659,6 +660,9 @@ async function runSubAgentInner(
       toolScope: childScope,
       resolvedToolScope: childScope,
       ui: subUI,
+      // A child is a separate session. It must not inherit the parent's
+      // failure streak and it must not poison the parent with its own probes.
+      toolHealth: new ToolHealthTracker(),
       // 子 agent 不继承 git safety 单元（避免嵌套 unit 污染父 session）
       gitSafety: undefined,
       gitRollback: undefined,

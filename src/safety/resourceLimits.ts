@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, wri
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { utf8PrefixBuffer } from '../utils/utf8.js';
 
 /**
  * 资源上限（沙箱第二档）。
@@ -654,7 +655,7 @@ export async function runWithResourceLimits(options: LimitedRunOptions): Promise
     try {
       const raw = readFileSync(file);
       if (raw.length <= cap) return { text: raw.toString('utf8'), truncated: false };
-      return { text: raw.subarray(0, cap).toString('utf8'), truncated: true };
+      return { text: utf8PrefixBuffer(raw, cap).toString('utf8'), truncated: true };
     } catch {
       return { text: '', truncated: false };
     }

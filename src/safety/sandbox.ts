@@ -1,6 +1,8 @@
 import { spawn, type ChildProcessWithoutNullStreams, type SpawnOptions } from 'node:child_process';
+import { StringDecoder } from 'node:string_decoder';
 import { join, resolve } from 'node:path';
 import { resolveResourceLimits, runWithResourceLimits, wrapWithUlimits } from './resourceLimits.js';
+import { utf8Prefix } from '../utils/utf8.js';
 
 /**
  * The limits layer can degrade (no PowerShell, or the CLI already runs inside a
@@ -320,8 +322,21 @@ export async function runSandboxedCommand(options: SandboxOptions): Promise<Sand
     let cancelled = false;
     let killPromise: Promise<void> | undefined;
     let settled = false;
-    let stdoutBytes = 0;
-    let stderrBytes = 0;
+    let stdoutTruncated = false;
+    let stderrTruncated = false;
+    const stdoutDecoder = new StringDecoder('utf8');
+    const stderrDecoder = new StringDecoder('utf8');
+
+    const append = (stream: 'stdout' | 'stderr', text: string) => {
+      const current = stream === 'stdout' ? stdout : stderr;
+      const kept = utf8Prefix(text, Math.max(0, maxBuffer - Buffer.byteLength(current, 'utf8')));
+      if (kept.length < text.length) {
+        if (stream === 'stdout') stdoutTruncated = true;
+        else stderrTruncated = true;
+      }
+      if (stream === 'stdout') stdout += kept;
+      else stderr += kept;
+    };
 
     const finish = async (result: SandboxResult) => {
       if (settled) return;
@@ -344,14 +359,8 @@ export async function runSandboxedCommand(options: SandboxOptions): Promise<Sand
     options.signal?.addEventListener('abort', abort, { once: true });
     if (options.signal?.aborted) abort();
 
-    child.stdout?.on('data', (chunk: Buffer) => {
-      stdoutBytes += chunk.length;
-      if (stdoutBytes <= maxBuffer) stdout += chunk.toString('utf8');
-    });
-    child.stderr?.on('data', (chunk: Buffer) => {
-      stderrBytes += chunk.length;
-      if (stderrBytes <= maxBuffer) stderr += chunk.toString('utf8');
-    });
+    child.stdout?.on('data', (chunk: Buffer) => append('stdout', stdoutDecoder.write(chunk)));
+    child.stderr?.on('data', (chunk: Buffer) => append('stderr', stderrDecoder.write(chunk)));
     child.on('error', (error) => {
       if (settled) return;
       settled = true;
@@ -360,7 +369,9 @@ export async function runSandboxedCommand(options: SandboxOptions): Promise<Sand
       rejectPromise(error);
     });
     child.on('close', async (code, signal) => {
-      if (stdoutBytes > maxBuffer || stderrBytes > maxBuffer) {
+      append('stdout', stdoutDecoder.end());
+      append('stderr', stderrDecoder.end());
+      if (stdoutTruncated || stderrTruncated) {
         stderr = `${stderr}\n(output truncated: maxBuffer ${maxBuffer} bytes)`.trim();
       }
       await finish({

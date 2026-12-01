@@ -25,7 +25,7 @@ import { loadGlobalMemorySummary } from '../memory/global.js';
 import { buildMemoryDetailBlock, buildMemoryIndexBlock } from '../memory/context.js';
 import { compactMessagesForModel } from './contextBudget.js';
 import { autoCompactTokenLimit, resolveModelContextWindow } from './modelWindows.js';
-import { globalToolHealth } from './toolHealth.js';
+import { ToolHealthTracker } from './toolHealth.js';
 import { buildToolSystemPrompt, buildToolSystemPromptParts } from '../providers/protocol.js';
 import { planLocalFallback } from './fallback.js';
 import { isExplicitCreateReadback, PLANNING_TURN_INSTRUCTION } from '../tasks/planner.js';
@@ -65,6 +65,7 @@ type PromptCacheBasis = {
 };
 const activeTurnControllers = new WeakMap<AgentRuntime, Set<AbortController>>();
 const preparedToolActions = new WeakMap<AgentAction, { registry: ToolRegistry; call: PreparedToolCall; fingerprint: string }>();
+const runtimeToolHealth = new WeakMap<AgentRuntime, ToolHealthTracker>();
 
 /** Maximum tool actions accepted from one provider response. */
 export const DEFAULT_MAX_ACTIONS_PER_RESPONSE = 64;
@@ -118,6 +119,8 @@ export type AgentRuntime = {
   lastContextStats?: Record<string, unknown>;
   /** Last provider snapshot with cacheReadTokens > 0, used after a cold restart. */
   lastCacheStats?: Record<string, unknown>;
+  /** Tool failure health belongs to this runtime/session, never the process. */
+  toolHealth?: ToolHealthTracker;
   /** Runtime prompt detectors shared by turns in this agent session. */
   promptRuntime?: PromptRuntimeController;
   /** Audits the stable prompt prefix without changing provider behavior. */
@@ -426,6 +429,16 @@ export class CancelledError extends Error {
 /** Abort the turn at the current checkpoint when a cancel was requested. */
 export function throwIfCancelled(runtime: AgentRuntime): void {
   if (runtime.cancelRequested?.() || runtime.requestSignal?.aborted) throw new CancelledError();
+}
+
+function healthFor(runtime: AgentRuntime): ToolHealthTracker {
+  const explicit = runtime.toolHealth;
+  if (explicit) return explicit;
+  const existing = runtimeToolHealth.get(runtime);
+  if (existing) return existing;
+  const created = new ToolHealthTracker();
+  runtimeToolHealth.set(runtime, created);
+  return created;
 }
 
 export async function runAgentTurn(runtime: AgentRuntime, prompt: string, options: AgentTurnOptions = {}): Promise<AgentTurnResult> {
@@ -2163,8 +2176,9 @@ async function executeToolAction(
   const unparsedArguments = isRecord(action.input) && typeof action.input.raw === 'string';
   const invalidInput = isRecord(result.data) && result.data.invalidInput === true;
   const policyBlocked = result.outcome === 'blocked' || (!result.outcome && isTerminalToolFailure(result.output));
+  const toolHealth = healthFor(runtime);
   if (!cancelled && !approvalDeclined && !policyBlocked && result.outcome !== 'cancelled' && !unparsedArguments && !invalidInput) {
-    globalToolHealth.observe(action.tool, result.ok === true);
+    toolHealth.observe(action.tool, result.ok === true);
   }
   runtime.ui.toolResult(action.tool, result, action.callId);
   const recoveryHint = result.ok || cancelled ? undefined : recoveryHintForToolFailure(action.tool, result.output);
@@ -2172,9 +2186,9 @@ async function executeToolAction(
   // it must never hard-disable a tool in another session. Once a tool has
   // tripped its consecutive-failure threshold, however, the current model
   // should be told to change route instead of blindly trying more variants.
-  const healthHint = result.ok || cancelled || !globalToolHealth.inCooldown(action.tool)
+  const healthHint = result.ok || cancelled || !toolHealth.inCooldown(action.tool)
     ? undefined
-    : globalToolHealth.cooldownMessage(action.tool);
+    : toolHealth.cooldownMessage(action.tool);
   const successHint = result.ok && !cancelled ? nextStepHint(action.tool, result.output, result.output?.length ?? 0) : undefined;
   const hint = recoveryHint || healthHint || successHint;
   const output = hint

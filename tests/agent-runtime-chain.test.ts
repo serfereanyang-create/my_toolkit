@@ -115,6 +115,46 @@ test('missing files in other sessions cannot disable the same read implementatio
   } finally { await rm(root, { recursive: true, force: true }); }
 });
 
+test('tool health streaks do not leak between runtime sessions', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'yoy-chain-health-isolation-'));
+  const toolName = 'chain_health_isolated_read';
+  const tool: ToolDefinition<Record<string, unknown>> = {
+    name: toolName,
+    description: 'health isolation fixture',
+    inputHint: '{}',
+    risk: 'read',
+    validate: (input) => (input ?? {}) as Record<string, unknown>,
+    async execute() { return { ok: false, output: 'temporary fixture failure' }; },
+  };
+  try {
+    let firstCalls = 0;
+    const first = await runtime(root, {
+      name: 'openai', model: 'test-model', async complete() {
+        firstCalls += 1;
+        return firstCalls <= 3
+          ? call(toolName, { candidate: firstCalls })
+          : { actions: [{ type: 'message', content: 'first session stopped' }] };
+      },
+    }, [tool]);
+    await runAgentTurn(first, 'exercise the first session failure streak');
+
+    let secondCalls = 0;
+    const second = await runtime(root, {
+      name: 'openai', model: 'test-model', async complete() {
+        secondCalls += 1;
+        return secondCalls === 1
+          ? call(toolName, { candidate: 'new-session' })
+          : { actions: [{ type: 'message', content: 'second session continued' }] };
+      },
+    }, [tool]);
+    await runAgentTurn(second, 'try the same tool in a new session');
+    assert.equal(second.session.toolCalls[0]?.output.includes('熔断'), false);
+    assert.equal(second.session.toolCalls[0]?.output.includes('cooldown'), false);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test('alternating a suppressed failed call with an unchanged read stops without unbounded retries', async () => {
   const root = await mkdtemp(join(tmpdir(), 'yoy-chain-stuck-'));
   await writeFile(join(root, 'stable.txt'), 'unchanged', 'utf8');

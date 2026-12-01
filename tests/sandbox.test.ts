@@ -182,6 +182,27 @@ test('runSandboxedCommand executes in workspace with scrubbed env', async () => 
   }
 });
 
+test('runSandboxedCommand output truncation preserves UTF-8 boundaries', async () => {
+  const workspace = await mkdtemp(join(tmpdir(), 'aicode-sandbox-utf8-'));
+  const script = join(workspace, 'utf8-output.cjs');
+  await writeFile(script, "process.stdout.write('界'.repeat(200));\n", 'utf8');
+  try {
+    const result = await runSandboxedCommand({
+      command: `"${process.execPath}" "${script}"`,
+      cwd: workspace,
+      timeoutMs: 10_000,
+      maxBuffer: 5,
+      env: { ...process.env, AICODE_SANDBOX_LIMITS: '0' },
+    });
+    assert.equal(result.code, 0);
+    assert.equal(result.stdout.includes('\uFFFD'), false);
+    assert.ok(Buffer.byteLength(result.stdout, 'utf8') <= 5);
+    assert.match(result.stderr, /output truncated/);
+  } finally {
+    await rm(workspace, { recursive: true, force: true });
+  }
+});
+
 test('runSandboxedCommand times out and kills hanging process', async () => {
   const workspace = await mkdtemp(join(tmpdir(), 'aicode-sandbox-timeout-'));
   try {

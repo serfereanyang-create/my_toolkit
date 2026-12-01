@@ -1,5 +1,6 @@
 import { spawn, type ChildProcessWithoutNullStreams, type SpawnOptions } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { StringDecoder } from 'node:string_decoder';
 import { join, resolve } from 'node:path';
 import type { ApprovalMode } from '../providers/types.js';
 import { decideApproval } from './policy.js';
@@ -10,6 +11,7 @@ import {
   validateSandboxCommand,
 } from './sandbox.js';
 import { resolveResourceLimits, wrapWithUlimits } from './resourceLimits.js';
+import { utf8Prefix } from '../utils/utf8.js';
 
 /** States retained by the in-process command job manager. */
 export type CommandJobStatus = 'running' | 'completed' | 'failed' | 'timed_out' | 'killed';
@@ -70,12 +72,20 @@ type JobRecord = {
   resolveClose: () => void;
   closeRequested: boolean;
   killPromise?: Promise<void>;
+  stdoutDecoder: StringDecoder;
+  stderrDecoder: StringDecoder;
 };
 
 export const DEFAULT_COMMAND_JOB_TIMEOUT_MS = 30_000;
 export const DEFAULT_COMMAND_JOB_MAX_OUTPUT_BYTES = 1024 * 1024;
+export const DEFAULT_COMMAND_JOB_MAX_RETAINED = 256;
 const MAX_COMMAND_JOB_TIMEOUT_MS = 120_000;
 const MAX_COMMAND_JOB_OUTPUT_BYTES = 16 * 1024 * 1024;
+
+export type CommandJobManagerOptions = {
+  /** Maximum number of completed or running snapshots kept for polling. */
+  maxRetainedJobs?: number;
+};
 
 /**
  * Owns background command processes for one runtime/process.
@@ -86,7 +96,15 @@ const MAX_COMMAND_JOB_OUTPUT_BYTES = 16 * 1024 * 1024;
  */
 export class CommandJobManager implements CommandJobService {
   private readonly jobs = new Map<string, JobRecord>();
+  private readonly maxRetainedJobs: number;
   private closed = false;
+
+  constructor(options: CommandJobManagerOptions = {}) {
+    const value = options.maxRetainedJobs;
+    this.maxRetainedJobs = Number.isFinite(value) && (value ?? 0) > 0
+      ? Math.max(1, Math.floor(value!))
+      : DEFAULT_COMMAND_JOB_MAX_RETAINED;
+  }
 
   start(options: StartCommandJobOptions): CommandJobStart {
     options.signal?.throwIfAborted();
@@ -157,8 +175,11 @@ export class CommandJobManager implements CommandJobService {
       closePromise,
       resolveClose,
       closeRequested: false,
+      stdoutDecoder: new StringDecoder('utf8'),
+      stderrDecoder: new StringDecoder('utf8'),
     };
     this.jobs.set(jobId, record);
+    this.trimCompletedJobs();
     const abort = () => {
       if (record.snapshot.finishedAt) return;
       record.closeRequested = true;
@@ -169,13 +190,15 @@ export class CommandJobManager implements CommandJobService {
     options.signal?.addEventListener('abort', abort, { once: true });
     if (options.signal?.aborted) abort();
 
-    child.stdout?.on('data', (chunk: Buffer) => appendOutput(record.snapshot, 'stdout', chunk));
-    child.stderr?.on('data', (chunk: Buffer) => appendOutput(record.snapshot, 'stderr', chunk));
+    child.stdout?.on('data', (chunk: Buffer) => appendOutput(record.snapshot, 'stdout', record.stdoutDecoder.write(chunk)));
+    child.stderr?.on('data', (chunk: Buffer) => appendOutput(record.snapshot, 'stderr', record.stderrDecoder.write(chunk)));
     child.on('error', () => {
       if (!record.snapshot.finishedAt) record.snapshot.status = record.closeRequested ? 'killed' : 'failed';
     });
     child.on('close', async (code, signal) => {
       options.signal?.removeEventListener('abort', abort);
+      appendOutput(record.snapshot, 'stdout', record.stdoutDecoder.end());
+      appendOutput(record.snapshot, 'stderr', record.stderrDecoder.end());
       if (record.snapshot.finishedAt) return;
       clearTimeout(record.timer);
       record.snapshot.code = code;
@@ -218,6 +241,15 @@ export class CommandJobManager implements CommandJobService {
     await Promise.all(active.map((record) => record.closePromise));
     this.jobs.clear();
   }
+
+  /** Keep a long-lived desktop runtime from retaining every completed job forever. */
+  private trimCompletedJobs() {
+    while (this.jobs.size > this.maxRetainedJobs) {
+      const oldestCompleted = [...this.jobs.values()].find((record) => Boolean(record.snapshot.finishedAt));
+      if (!oldestCompleted) break;
+      this.jobs.delete(oldestCompleted.snapshot.jobId);
+    }
+  }
 }
 
 function normalizeTimeout(value: number | undefined) {
@@ -230,16 +262,16 @@ function normalizeMaxOutput(value: number | undefined) {
   return Math.min(Math.floor(value!), MAX_COMMAND_JOB_OUTPUT_BYTES);
 }
 
-function appendOutput(snapshot: CommandJobSnapshot, stream: 'stdout' | 'stderr', chunk: Buffer) {
+function appendOutput(snapshot: CommandJobSnapshot, stream: 'stdout' | 'stderr', text: string) {
   const currentBytes = Buffer.byteLength(snapshot.stdout, 'utf8') + Buffer.byteLength(snapshot.stderr, 'utf8');
   const available = snapshot.maxOutputBytes - currentBytes;
   if (available <= 0) {
-    snapshot.truncated = true;
+    if (text.length > 0) snapshot.truncated = true;
     return;
   }
-  if (chunk.length > available) snapshot.truncated = true;
-  const kept = chunk.subarray(0, available);
-  snapshot[stream] += kept.toString('utf8');
+  const kept = utf8Prefix(text, available);
+  if (kept.length < text.length) snapshot.truncated = true;
+  snapshot[stream] += kept;
 }
 
 function killProcessTree(pid: number | undefined, isWin: boolean): Promise<void> {
